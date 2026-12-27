@@ -1,0 +1,29 @@
+[package]
+name = "bh-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bh-checkin = { workspace = true }
+bh-domain = { workspace = true }
+bh-engine = { workspace = true }
+bh-history = { workspace = true }
+bh-history-events = { workspace = true }
+bh-provenance = { workspace = true }
+bh-record = { workspace = true }
+bh-source = { workspace = true }
+bh-store = { workspace = true }
+bh-timelines = { workspace = true }
+bh-query = { workspace = true }
+bh-output = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+zip = { workspace = true }
+
+[[bin]]
+name = "bhistorian"
+path = "src/main.rs"

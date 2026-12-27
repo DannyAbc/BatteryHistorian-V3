@@ -1,0 +1,188 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "power-use-v1",
+  "description": "bhistorian 单快照 per-app 耗电排名（power-use/v1，P43a/B4；AOSP on-device per-uid 估算 pwi uid 行直消，DataNature=Estimated 非实测；自本次充电以来累计，非最近消耗；全 uid 忠实排名，app_power_sum 为 Top 截断前全量和，与 power.use.app cross-check）",
+  "type": "object",
+  "required": [
+    "app_count",
+    "app_power_sum",
+    "apps",
+    "model",
+    "nature",
+    "schema_version",
+    "source_id",
+    "top_n",
+    "window"
+  ],
+  "properties": {
+    "app_count": {
+      "description": "截断前 uid 实体总数。",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "app_power_sum": {
+      "description": "截断前全量和（uid 升序确定性求和；与 power.use.app cross-check）。",
+      "type": "number",
+      "format": "double"
+    },
+    "apps": {
+      "description": "Top-N 排名（consumed 降序＋entity_key 升序）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PowerUseApp"
+      }
+    },
+    "model": {
+      "description": "估算模型标识。",
+      "type": "string"
+    },
+    "nature": {
+      "description": "数据性质（estimated＝AOSP 功耗模型估算，非实测）。",
+      "type": "string"
+    },
+    "schema_version": {
+      "description": "报告版本，必须为 \"power-use/v1\"。",
+      "type": "string",
+      "enum": [
+        "power-use/v1"
+      ]
+    },
+    "skipped": {
+      "description": "跳过（无 pwi uid 行→显式登记，不猜 0）。",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/PowerUseSkipped"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "source_id": {
+      "description": "来源身份（extract source_id）。",
+      "type": "string"
+    },
+    "top_n": {
+      "description": "请求的 top-N。",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "window": {
+      "description": "观测窗（累计语义自描述）。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/PowerUseWindow"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "PowerUseApp": {
+      "description": "单应用耗电行（全 uid 忠实，含系统消费者）。",
+      "type": "object",
+      "required": [
+        "consumed_power_mah",
+        "entity_key",
+        "packages",
+        "rank",
+        "uid"
+      ],
+      "properties": {
+        "consumed_power_mah": {
+          "description": "AOSP 模型估算消耗（mAh；Estimated，非实测；含比例分摊分量）。",
+          "type": "number",
+          "format": "double"
+        },
+        "entity_key": {
+          "description": "raw 实体键（`uid|<app_id>|<user_id>`；uid 0 为空串）。",
+          "type": "string"
+        },
+        "packages": {
+          "description": "包名（checkin.uid 按 (app_id,user_id) join，字典序；无匹配为空）。",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rank": {
+          "description": "名次（1 起；consumed 降序＋entity_key 升序）。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "uid": {
+          "description": "归一 uid（app_id＋user_id×100000；uid 0＝0；shared GID 归一口径）。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "PowerUseSkipped": {
+      "description": "跳过登记（无 pwi uid 行→显式，不猜 0）。",
+      "type": "object",
+      "required": [
+        "detail",
+        "reason_code"
+      ],
+      "properties": {
+        "detail": {
+          "description": "固定模板说明。",
+          "type": "string"
+        },
+        "reason_code": {
+          "description": "登记原因码（复用 INSUFFICIENT_SAMPLES）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PowerUseWindow": {
+      "description": "观测窗（单快照累计语义自描述）。",
+      "type": "object",
+      "required": [
+        "description",
+        "kind"
+      ],
+      "properties": {
+        "description": {
+          "description": "显著语义描述（累计，非最近）。",
+          "type": "string"
+        },
+        "dumpstate_utc_us": {
+          "description": "dumpstate 时间（UTC µs；缺失为 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "kind": {
+          "description": "窗类型（since_charged＝自本次充电以来累计）。",
+          "type": "string"
+        },
+        "report_version": {
+          "description": "checkin report version（缺失为 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "total_realtime_msec": {
+          "description": "bt total_realtime_msec（缺失为 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,15 @@
+# Build outputs
+target/
+
+# Local web server default output
+bh-web-reports/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Native binary / debug artifacts (attach release builds via GitHub Releases instead)
+*.exe
+*.dll
+*.pdb
+*.dSYM/

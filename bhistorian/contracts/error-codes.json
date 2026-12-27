@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "bhistorian stable error codes",
+  "description": "设计文档 §11 的 V1 稳定错误码登记。错误级别、capabilities、退出码和 JSON Schema 同步维护；业务代码不得发明未登记的自由文本错误码。定稿口径（D4=1，2026-11-04）：INPUT_IO 与 AMBIGUOUS_MAIN_ENTRY 已完成 registry／schema／Rust 映射／CLI 错误出口／一致性测试同步（bh-source error.rs 一致性测试 + bh-cli tests/cli_errors.rs 真实 CLI 出口测试），视为已定稿；两码退出码按 exit_codes 约定（INPUT_IO=2，AMBIGUOUS_MAIN_ENTRY=2）。",
+  "schema_version": 1,
+  "codes": [
+    { "code": "INPUT_CORRUPT", "severity": "error", "meaning": "容器或内容损坏" },
+    { "code": "INPUT_LIMIT", "severity": "error", "meaning": "超出文件、条目、行或解压预算" },
+    { "code": "INPUT_IO", "severity": "error", "meaning": "输入读取等 I/O 失败" },
+    { "code": "AMBIGUOUS_MAIN_ENTRY", "severity": "error", "meaning": "多个高置信主报告候选或主条目声明冲突，不得静默选择" },
+    { "code": "UNSUPPORTED_FORMAT", "severity": "error", "meaning": "输入类型未实现" },
+    { "code": "UNSUPPORTED_VERSION", "severity": "error", "meaning": "版本未登记或高于支持范围" },
+    { "code": "UNSUPPORTED_REPORT_VERSION", "severity": "error", "meaning": "checkin 只能 restricted 或不能解析" },
+    { "code": "SCHEMA_FINGERPRINT_MISMATCH", "severity": "error", "meaning": "厂商 schema 未登记" },
+    { "code": "DUPLICATE_SOURCE_ROLE", "severity": "error", "meaning": "同一角色存在多个主输入" },
+    { "code": "MISSING_REQUIRED_SOURCE", "severity": "error", "meaning": "分析模式缺少依赖输入" },
+    { "code": "PARTIAL_PARSE", "severity": "warning", "meaning": "部分字段或 section 未完成解析" },
+    { "code": "FIELD_UNKNOWN", "severity": "warning", "meaning": "字段或枚举未知" },
+    { "code": "TIME_ALIGNMENT_FAILED", "severity": "error", "meaning": "无法建立可信时间关系" },
+    { "code": "ENTITY_CONFLICT", "severity": "warning", "meaning": "实体映射冲突" },
+    { "code": "CORRECTION_REJECTED", "severity": "warning", "meaning": "纠正证据不足、歧义或策略不允许" },
+    { "code": "ADAPTER_INTERNAL", "severity": "error", "meaning": "适配器违约或内部错误" },
+    { "code": "RESOURCE_LIMIT", "severity": "error", "meaning": "内存、时间、输出或查询预算耗尽" },
+    { "code": "INTERNAL", "severity": "error", "meaning": "核心内部错误" }
+  ],
+  "exit_codes": {
+    "0": "已生成请求结果；降级和警告由结构化状态表达",
+    "2": "输入损坏、I/O 失败或输入约束不满足",
+    "3": "无可分析来源，或明确要求的格式/版本不支持",
+    "4": "使用 --fail-on-partial 且结果存在部分解析或能力缺失",
+    "5": "内部错误",
+    "64": "命令行用法错误"
+  }
+}

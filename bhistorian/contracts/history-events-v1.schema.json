@@ -1,0 +1,672 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "HistoryEventsLine",
+  "description": "NDJSON 行（internally tagged `type`）。",
+  "oneOf": [
+    {
+      "description": "首行：契约/来源/版本门。",
+      "type": "object",
+      "required": [
+        "contract",
+        "report_version",
+        "source_id",
+        "type",
+        "version_gate"
+      ],
+      "properties": {
+        "contract": {
+          "description": "恒 \"history-events/v1\"。",
+          "type": "string"
+        },
+        "report_version": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "source_id": {
+          "description": "主报告内容域分离哈希（与 extract-records 同口径）。",
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "header"
+          ]
+        },
+        "version_gate": {
+          "$ref": "#/definitions/VersionGate"
+        }
+      }
+    },
+    {
+      "description": "hsp 池定义行（顺序消解；后定义覆盖＋notice）。",
+      "type": "object",
+      "required": [
+        "index",
+        "line_no",
+        "replaced",
+        "string",
+        "type",
+        "uid"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "line_no": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "replaced": {
+          "description": "同 idx 后定义覆盖前定义（冻结 idx_map.insert 口径；notice POOL_DUPLICATE）。",
+          "type": "boolean"
+        },
+        "string": {
+          "description": "引号剥离后字符串（`\"\"` 逃逸还原；MIUI 包名＝数据非词法键，P47 keep 政策）。",
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "pool_entry"
+          ]
+        },
+        "uid": {
+          "type": "integer",
+          "format": "int64"
+        }
+      }
+    },
+    {
+      "description": "h 事件行。",
+      "type": "object",
+      "required": [
+        "delta_ms",
+        "kind",
+        "line_no",
+        "notices",
+        "seq",
+        "tokens",
+        "type"
+      ],
+      "properties": {
+        "delta_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "kind": {
+          "$ref": "#/definitions/EventKind"
+        },
+        "line_no": {
+          "description": "1 起始物理行号。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "notices": {
+          "description": "行内 notice（空列显式 []）。",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Notice"
+          }
+        },
+        "seq": {
+          "description": "0 起始发射序（确定）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "time_ms": {
+          "description": "锚点＋delta 重建（首个 RESET:TIME/TIME 前 null；start/overflow 不加 delta， data/shutdown wrapping_add——冻结 analyze_data 口径；简锚点语义非 fix_timeline）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "tokens": {
+          "description": "结构化 token 列（空列显式 []——schema required 一致性，schemars 0.8 对 Vec skip 不降 required；显式空列与面「空值显式」哲学一致）。",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Token"
+          }
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "event"
+          ]
+        }
+      }
+    },
+    {
+      "description": "末行：计数＋notice 汇总（有界 samples）。",
+      "type": "object",
+      "required": [
+        "counts",
+        "notices",
+        "type"
+      ],
+      "properties": {
+        "counts": {
+          "$ref": "#/definitions/Counts"
+        },
+        "notices": {
+          "$ref": "#/definitions/NoticeSummary"
+        },
+        "time_anchor_ms": {
+          "description": "首个 RESET:TIME/TIME 锚点（无则省略）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "time_end_ms": {
+          "description": "末事件时刻（无锚点则省略）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "summary"
+          ]
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "Counts": {
+      "description": "计数（确定序）。",
+      "type": "object",
+      "required": [
+        "events",
+        "h_lines",
+        "hsp_lines",
+        "pool_entries",
+        "skipped_history_lines",
+        "tokens_emitted"
+      ],
+      "properties": {
+        "events": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "h_lines": {
+          "description": "匹配 `^9,h,\\d+` 的行数（含发射的全部事件行）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "hsp_lines": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "pool_entries": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "skipped_history_lines": {
+          "description": "`9,h,`/`9,hsp,` 前缀但词法/字段解析失败（负 delta/畸形/溢出；V4 根因口径）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "tokens_emitted": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "EventKind": {
+      "description": "h 行事件类别（冻结 lex.rs HistoryEvent 对应）。",
+      "type": "string",
+      "enum": [
+        "data",
+        "reset_time",
+        "time",
+        "start",
+        "shutdown",
+        "overflow"
+      ]
+    },
+    "Notice": {
+      "description": "行内 notice（注册码集合见 lib.rs；零新错误码——notice 非错误出口）。",
+      "type": "object",
+      "required": [
+        "code",
+        "detail"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
+    "NoticeSample": {
+      "description": "notice 样本（有界）。",
+      "type": "object",
+      "required": [
+        "code",
+        "detail",
+        "line_no"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "line_no": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "NoticeSummary": {
+      "description": "notice 汇总（counts 全量＋samples 前 20＋omitted）。",
+      "type": "object",
+      "required": [
+        "counts",
+        "omitted",
+        "samples"
+      ],
+      "properties": {
+        "counts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        },
+        "omitted": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "samples": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/NoticeSample"
+          }
+        }
+      }
+    },
+    "PoolInline": {
+      "description": "池溢出内联标签（A14+ checkin 写出：`<uid>:\"<string>\"`，\"\" 逃逸； BatteryStats-lineage21 :6856-6864/:7122-7126/:7157-7160 主源）。 uid_raw 保留 wire 词素（UserHandle.formatUid 可产 u0a123 形，不反推整数）。",
+      "type": "object",
+      "required": [
+        "string",
+        "uid_raw"
+      ],
+      "properties": {
+        "string": {
+          "type": "string"
+        },
+        "uid_raw": {
+          "type": "string"
+        }
+      }
+    },
+    "PoolRef": {
+      "description": "池引用消解结果。",
+      "type": "object",
+      "required": [
+        "string",
+        "uid"
+      ],
+      "properties": {
+        "string": {
+          "type": "string"
+        },
+        "uid": {
+          "type": "integer",
+          "format": "int64"
+        }
+      }
+    },
+    "StepCpu": {
+      "description": "Dcpu 步详情（user:system[/uid:u:s]*）。",
+      "type": "object",
+      "required": [
+        "apps",
+        "system_time",
+        "user_time"
+      ],
+      "properties": {
+        "apps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/StepCpuApp"
+          }
+        },
+        "system_time": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "user_time": {
+          "type": "integer",
+          "format": "int64"
+        }
+      }
+    },
+    "StepCpuApp": {
+      "description": "Dcpu per-uid 项。",
+      "type": "object",
+      "required": [
+        "system_time",
+        "uid",
+        "user_time"
+      ],
+      "properties": {
+        "system_time": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "uid": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "user_time": {
+          "type": "integer",
+          "format": "int64"
+        }
+      }
+    },
+    "StepPower": {
+      "description": "Dpst 步详情（6 int＋可选 subsystem 尾串；续值整 part i64 含负号—— wire 保真口径，冻结状态机 key-parse 符号码属冻结 lane 零改动，registry 登记）。",
+      "type": "object",
+      "required": [
+        "idle_time",
+        "io_wait_time",
+        "irq_time",
+        "soft_irq_time",
+        "system_time",
+        "user_time"
+      ],
+      "properties": {
+        "idle_time": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "io_wait_time": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "irq_time": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "soft_irq_time": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "subsystem": {
+          "description": "subsystem 尾串 raw（\"Empty\" 或 \"SubsystemPowerState …\"；无则省略）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "system_time": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "unparsed_tail": {
+          "description": "续值解析失败/不足时的剩余 raw（notice 伴生；显式安全分歧）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user_time": {
+          "type": "integer",
+          "format": "int64"
+        }
+      }
+    },
+    "Token": {
+      "description": "结构化 token（未登记 key 不入列——UNKNOWN_TOKEN notice＋skip）。",
+      "type": "object",
+      "required": [
+        "cat",
+        "key",
+        "name",
+        "raw",
+        "tr"
+      ],
+      "properties": {
+        "cat": {
+          "$ref": "#/definitions/TokenCat"
+        },
+        "key": {
+          "type": "string"
+        },
+        "name": {
+          "description": "AOSP 长名（token 表主源锚点）。",
+          "type": "string"
+        },
+        "num": {
+          "description": "int_detail 解析值（失败省略＋notice）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "pool": {
+          "description": "池消解结果（未解析省略＋UNRESOLVED_POOL/POOL_OVERFLOW_SENTINEL notice）。",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PoolRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pool_idx": {
+          "description": "池索引（pool_event/wake_reason/w 带值；解析失败省略＋notice）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "pool_inline": {
+          "description": "池溢出内联标签（A14+ wire 自带 uid:\"string\"；完整消解，无 notice）。",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PoolInline"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "raw": {
+          "description": "原始 part 词素（保真）。",
+          "type": "string"
+        },
+        "step_cpu": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepCpu"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "step_power": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepPower"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tr": {
+          "description": "迁移符号 \"\"/\"+\"//\"-\"。",
+          "type": "string"
+        },
+        "val": {
+          "description": "=值 raw 词素（无值省略）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "TokenCat": {
+      "description": "token 类别（face 自描述；语义解码属 P62 投影批）。",
+      "oneOf": [
+        {
+          "description": "state 位（+/- 迁移；w 可带池索引值）。",
+          "type": "string",
+          "enum": [
+            "state_flag"
+          ]
+        },
+        {
+          "description": "state2 位（+/- 迁移）。",
+          "type": "string",
+          "enum": [
+            "state2_flag"
+          ]
+        },
+        {
+          "description": "state 掩码值（=短名/数字）。",
+          "type": "string",
+          "enum": [
+            "state_value"
+          ]
+        },
+        {
+          "description": "state2 掩码值（=短名/数字）。",
+          "type": "string",
+          "enum": [
+            "state2_value"
+          ]
+        },
+        {
+          "description": "电池枚举（Bs/Bh/Bp 短名）。",
+          "type": "string",
+          "enum": [
+            "battery_enum"
+          ]
+        },
+        {
+          "description": "整数详情（附 num:i64）。",
+          "type": "string",
+          "enum": [
+            "int_detail"
+          ]
+        },
+        {
+          "description": "十进制详情（Mrc/Wrc；raw 词素保真，不做 float 往返）。",
+          "type": "string",
+          "enum": [
+            "decimal_detail"
+          ]
+        },
+        {
+          "description": "事件（值=字符串池索引）。",
+          "type": "string",
+          "enum": [
+            "pool_event"
+          ]
+        },
+        {
+          "description": "唤醒原因（值=字符串池索引）。",
+          "type": "string",
+          "enum": [
+            "wake_reason"
+          ]
+        },
+        {
+          "description": "CPU 步详情（user:system[/uid:u:s]*）。",
+          "type": "string",
+          "enum": [
+            "step_cpu"
+          ]
+        },
+        {
+          "description": "功耗步详情（6 int 逗号续值＋subsystem 尾串）。",
+          "type": "string",
+          "enum": [
+            "step_power"
+          ]
+        },
+        {
+          "description": "subsystem 空态哨兵（Empty）。",
+          "type": "string",
+          "enum": [
+            "subsystem_empty"
+          ]
+        },
+        {
+          "description": "空事件（null）。",
+          "type": "string",
+          "enum": [
+            "null_event"
+          ]
+        },
+        {
+          "description": "遗留事件（Esm，无值）。",
+          "type": "string",
+          "enum": [
+            "legacy_event"
+          ]
+        },
+        {
+          "description": "低功耗状态串片段（state_1；值取整 part，冻结口径）。",
+          "type": "string",
+          "enum": [
+            "power_state_fragment"
+          ]
+        }
+      ]
+    },
+    "VersionGate": {
+      "description": "版本门（D2 保守政策：vers≥35 起步；P26 登记上界 36）。",
+      "type": "object",
+      "required": [
+        "max",
+        "min",
+        "passed"
+      ],
+      "properties": {
+        "max": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "min": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "passed": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

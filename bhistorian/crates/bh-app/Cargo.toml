@@ -1,0 +1,17 @@
+[package]
+name = "bh-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bh-engine = { workspace = true }
+bh-cli = { workspace = true }
+bh-adapter-api = { workspace = true }
+bh-domain = { workspace = true }
+bh-record = { workspace = true }
+bh-source = { workspace = true }
+bh-extract = { workspace = true }
+aosp-bugreport = { workspace = true }
+vendor-input = { workspace = true }
+bh-vendor = { workspace = true }

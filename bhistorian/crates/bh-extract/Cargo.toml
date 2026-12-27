@@ -1,0 +1,18 @@
+[package]
+name = "bh-extract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bh-domain = { workspace = true }
+bh-provenance = { workspace = true }
+bh-record = { workspace = true }
+bh-source = { workspace = true }
+bh-checkin = { workspace = true }
+bh-history = { workspace = true }
+bh-vendor = { workspace = true }
+vendor-input = { workspace = true }
+
+[dev-dependencies]
+zip = { workspace = true }

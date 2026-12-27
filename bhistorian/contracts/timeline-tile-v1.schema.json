@@ -1,0 +1,511 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "TileCache",
+  "description": "timeline-tile/v1：可选展示缓存，不属于 case/v1 事实三元组。 身份含已校验 manifest 的 records_sha256 与 query/frame/tile schema 版本。",
+  "type": "object",
+  "required": [
+    "frame_schema_version",
+    "query_schema_version",
+    "records_sha256",
+    "schema_version",
+    "tile_schema_version",
+    "tiles"
+  ],
+  "properties": {
+    "frame_schema_version": {
+      "description": "必须为 \"timeline-frame/v1\"。",
+      "type": "string",
+      "enum": [
+        "timeline-frame/v1"
+      ]
+    },
+    "query_schema_version": {
+      "description": "必须为 \"timeline-query/v1\"。",
+      "type": "string",
+      "enum": [
+        "timeline-query/v1"
+      ]
+    },
+    "records_sha256": {
+      "description": "已校验 manifest 原样 records_sha256。",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "schema_version": {
+      "description": "必须为 \"timeline-tile/v1\"。",
+      "type": "string",
+      "enum": [
+        "timeline-tile/v1"
+      ]
+    },
+    "tile_schema_version": {
+      "description": "必须为 \"timeline-tile/v1\"。",
+      "type": "string",
+      "enum": [
+        "timeline-tile/v1"
+      ]
+    },
+    "tiles": {
+      "description": "key 含 axis、完整 selector、aggregation、bucket_us、index；值只存 accumulator。",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/AggregationValue"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AggNumber": {
+      "description": "聚合数值：整数保持 i64 精确，浮点只接受有限 f64；整数/浮点混合统一转 f64。",
+      "anyOf": [
+        {
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "type": "number",
+          "format": "double"
+        }
+      ]
+    },
+    "AggregationValue": {
+      "description": "类型化聚合值。bucket 与 window total 共用同一形状；tile 缓存也存此形状， 其中 numerator/denominator 等分子分母保持精确，average 为最终派生字段。",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "aggregation",
+            "count",
+            "durations_us",
+            "gaps"
+          ],
+          "properties": {
+            "aggregation": {
+              "type": "string",
+              "enum": [
+                "state"
+              ]
+            },
+            "count": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "durations_us": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "first_state": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "gaps": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/Gap"
+              }
+            },
+            "last_state": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "aggregation",
+            "count"
+          ],
+          "properties": {
+            "aggregation": {
+              "type": "string",
+              "enum": [
+                "event"
+              ]
+            },
+            "count": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "first_us": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "last_us": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "aggregation",
+            "count",
+            "sum"
+          ],
+          "properties": {
+            "aggregation": {
+              "type": "string",
+              "enum": [
+                "sample"
+              ]
+            },
+            "average": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "count": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "first_us": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "last_us": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "max": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AggNumber"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AggNumber"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "sum": {
+              "$ref": "#/definitions/AggNumber"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "aggregation",
+            "count",
+            "covered_us",
+            "denominator_us",
+            "gaps",
+            "numerator"
+          ],
+          "properties": {
+            "aggregation": {
+              "type": "string",
+              "enum": [
+                "interval"
+              ]
+            },
+            "average": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "count": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "covered_us": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "denominator_us": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "gaps": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/Gap"
+              }
+            },
+            "max": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AggNumber"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AggNumber"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "numerator": {
+              "$ref": "#/definitions/AggNumber"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "aggregation",
+            "count",
+            "covered_us",
+            "denominator_us",
+            "energy_us_units",
+            "gaps",
+            "numerator"
+          ],
+          "properties": {
+            "aggregation": {
+              "type": "string",
+              "enum": [
+                "energy"
+              ]
+            },
+            "average": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "count": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "covered_us": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "denominator_us": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "energy_us_units": {
+              "$ref": "#/definitions/AggNumber"
+            },
+            "gaps": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/Gap"
+              }
+            },
+            "max": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AggNumber"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AggNumber"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "numerator": {
+              "$ref": "#/definitions/AggNumber"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "aggregation",
+            "count",
+            "jump_us",
+            "jumps"
+          ],
+          "properties": {
+            "aggregation": {
+              "type": "string",
+              "enum": [
+                "battery"
+              ]
+            },
+            "count": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "first": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AggNumber"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "first_us": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "jump_us": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "jumps": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "last": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AggNumber"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "last_us": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "max": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AggNumber"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AggNumber"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "aggregation",
+            "count",
+            "durations_us",
+            "gaps"
+          ],
+          "properties": {
+            "aggregation": {
+              "type": "string",
+              "enum": [
+                "categorical"
+              ]
+            },
+            "count": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "dominant": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "durations_us": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "gaps": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/Gap"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Gap": {
+      "description": "缺失覆盖区间（半开）。",
+      "type": "object",
+      "required": [
+        "end_us",
+        "start_us"
+      ],
+      "properties": {
+        "end_us": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "start_us": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

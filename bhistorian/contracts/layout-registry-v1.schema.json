@@ -1,0 +1,310 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "LayoutRegistry",
+  "description": "`layouts:` 段顶层契约。",
+  "type": "object",
+  "required": [
+    "categories",
+    "schema"
+  ],
+  "properties": {
+    "categories": {
+      "description": "逐类别布局登记（bt/st/wl/gble/控制器五类）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/LayoutCategory"
+      }
+    },
+    "schema": {
+      "description": "契约标识，恒 `layout-registry/v1`。",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AospSource": {
+      "description": "AOSP 源码锚点。",
+      "type": "object",
+      "required": [
+        "anchor",
+        "commit",
+        "path",
+        "repo",
+        "tag"
+      ],
+      "properties": {
+        "anchor": {
+          "description": "写出点描述（函数/行号/本地副本位置）。",
+          "type": "string"
+        },
+        "commit": {
+          "description": "commit hash（已锁定基线；tag commit 未联网复核时沿用已锁定 commit，见 notes）。",
+          "type": "string"
+        },
+        "path": {
+          "description": "文件路径。",
+          "type": "string"
+        },
+        "repo": {
+          "description": "仓库（platform/frameworks/base）。",
+          "type": "string"
+        },
+        "tag": {
+          "description": "release tag（android-7.1.2_r36 等；master=当前基线）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ColumnKind": {
+      "description": "列角色。",
+      "oneOf": [
+        {
+          "description": "入值列。",
+          "type": "string",
+          "enum": [
+            "value"
+          ]
+        },
+        {
+          "description": "标记列（只验证不入值）。",
+          "type": "string",
+          "enum": [
+            "marker"
+          ]
+        },
+        {
+          "description": "名称列（wl name）。",
+          "type": "string",
+          "enum": [
+            "name"
+          ]
+        }
+      ]
+    },
+    "EvidenceStatus": {
+      "description": "证据状态。",
+      "oneOf": [
+        {
+          "description": "有 AOSP 写出点锚点。",
+          "type": "string",
+          "enum": [
+            "verified"
+          ]
+        },
+        {
+          "description": "写出点未取证（显式声明，不冒充已取证）。",
+          "type": "string",
+          "enum": [
+            "unverified"
+          ]
+        }
+      ]
+    },
+    "LayoutCategory": {
+      "description": "单类别布局登记。",
+      "type": "object",
+      "required": [
+        "category",
+        "metric",
+        "version_source",
+        "windows"
+      ],
+      "properties": {
+        "category": {
+          "description": "checkin 类别标签（bt/st/wl/gble/ble/mcd/wfcd/gmcd/gwfcd）。",
+          "type": "string"
+        },
+        "metric": {
+          "description": "raw metric 名（checkin.<类别>）。",
+          "type": "string"
+        },
+        "unregistered_fallback": {
+          "description": "仅控制器五类：未登记版本（含无有效 vers/<11/>36）的显式回退布局（C0）。 回退只是兼容现状，不登记支持、不进 records/v1 投影、不发 RestrictedVersion。",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version_source": {
+          "description": "布局版本来源：streaming_stats=流式 stats.report_version（bt）； prescan=整文件预扫描首个结构有效整数 vers（其余类别）。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/VersionSource"
+            }
+          ]
+        },
+        "windows": {
+          "description": "版本窗口列表（按 report_version_range 升序、互不重叠）。",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/LayoutWindow"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "LayoutColumn": {
+      "description": "单列登记（列序、类型、单位）。",
+      "type": "object",
+      "required": [
+        "index",
+        "kind",
+        "name",
+        "type",
+        "unit"
+      ],
+      "properties": {
+        "index": {
+          "description": "0 基列位。",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "kind": {
+          "description": "列角色：value=入值；marker=只验证不入值（wl f/p/w）；name=名称列。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ColumnKind"
+            }
+          ]
+        },
+        "name": {
+          "description": "raw 键名（标记列为 <token>_marker 登记名，不入值）。",
+          "type": "string"
+        },
+        "token": {
+          "description": "标记列词素（仅 kind=marker：f/p/w）。",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "description": "声明类型（int/str/marker）——AOSP 写出形态证据，不构成解析约束 （raw 数值一律走 parse_field 宽容口径）。",
+          "type": "string"
+        },
+        "unit": {
+          "description": "单位（ms/mAh/uAh/count/name/none）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "LayoutWindow": {
+      "description": "单个版本窗口的布局数据。",
+      "type": "object",
+      "required": [
+        "columns",
+        "evidence_status",
+        "introduced_in_vers",
+        "report_version_range"
+      ],
+      "properties": {
+        "aosp_source": {
+          "description": "AOSP 锚点（tag+commit+写出点）；unverified 窗口显式 null。",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AospSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "columns": {
+          "description": "固定列序（定长=全部列；变长=固定前缀列，tx 尾部由 tx_index_base 表达）。 wl 的标记列（kind=marker）与 name 列（kind=name）也在列序中登记。",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/LayoutColumn"
+          }
+        },
+        "evidence_status": {
+          "description": "verified=窗口列形态有已登记 AOSP 写出点锚点；unverified=写出点未取证 （语义锚点为冻结 BH/proto），不得进入 aosp-current。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/EvidenceStatus"
+            }
+          ]
+        },
+        "expected_columns": {
+          "description": "定长布局的期望列数（bt/st/wl/gble fixed4）。",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "introduced_in_vers": {
+          "description": "该窗口布局引入版本（变更点）。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "layout": {
+          "description": "窗口布局标签（控制器 C0/C1；gble fixed4/prefix_tx；定长类别可省略）。",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "min_columns": {
+          "description": "变长布局的最少列数（gble prefix_tx/控制器 C0/C1）。",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "notes": {
+          "description": "插值/出现性/已知限制等边界说明。",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "report_version_range": {
+          "description": "版本范围：\"11..17\"（闭区间）或 \"21\"（单版本）。",
+          "type": "string"
+        },
+        "tx_index_base": {
+          "description": "变长 tx 尾部起始列位（tx_i = 列位 tx_index_base+i）。",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "VersionSource": {
+      "description": "布局版本来源。",
+      "oneOf": [
+        {
+          "description": "流式 stats.report_version（bt 专用）。",
+          "type": "string",
+          "enum": [
+            "streaming_stats"
+          ]
+        },
+        {
+          "description": "整文件预扫描首个结构有效整数 vers。",
+          "type": "string",
+          "enum": [
+            "prescan"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "bh-powermonitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bh-domain = { workspace = true }
+bh-provenance = { workspace = true }
+bh-record = { workspace = true }

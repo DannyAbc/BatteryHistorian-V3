@@ -1,0 +1,125 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "TimelineQuery",
+  "description": "视口查询请求（timeline-query/v1）。",
+  "type": "object",
+  "required": [
+    "axis",
+    "from_us",
+    "schema_version",
+    "series",
+    "target_width_px",
+    "to_us"
+  ],
+  "properties": {
+    "axis": {
+      "$ref": "#/definitions/TimeAxis"
+    },
+    "from_us": {
+      "description": "半开窗口 [from_us, to_us)。",
+      "type": "integer",
+      "format": "int64"
+    },
+    "schema_version": {
+      "description": "必须为 \"timeline-query/v1\"。",
+      "type": "string",
+      "enum": [
+        "timeline-query/v1"
+      ]
+    },
+    "series": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/SeriesRequest"
+      }
+    },
+    "target_width_px": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "to_us": {
+      "type": "integer",
+      "format": "int64"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AggregationKind": {
+      "description": "七类聚合族（设计 §9.2）。",
+      "type": "string",
+      "enum": [
+        "state",
+        "event",
+        "sample",
+        "interval",
+        "energy",
+        "battery",
+        "categorical"
+      ]
+    },
+    "SeriesRequest": {
+      "description": "单条 series 的完整 selector。所有字段均为精确匹配，不模糊、不回填。",
+      "type": "object",
+      "required": [
+        "aggregation",
+        "entity_key",
+        "metric_name",
+        "scope_key",
+        "segment_id",
+        "series_id",
+        "source_id",
+        "value_key"
+      ],
+      "properties": {
+        "aggregation": {
+          "$ref": "#/definitions/AggregationKind"
+        },
+        "end_value_key": {
+          "description": "仅 interval 族必填：values 中的区间结束时间键（Int，微秒）。 其余族必须为空。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "entity_key": {
+          "type": "string"
+        },
+        "metric_name": {
+          "type": "string"
+        },
+        "scope_key": {
+          "type": "string"
+        },
+        "segment_id": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "series_id": {
+          "description": "请求内唯一且非空；frame 的 series 按此字典序输出，而非请求顺序。",
+          "type": "string"
+        },
+        "source_id": {
+          "description": "64 位十六进制 source_id。",
+          "type": "string"
+        },
+        "value_key": {
+          "description": "values 中的值键。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TimeAxis": {
+      "description": "查询时间轴（设计 §4.1：不同时间域不得互相替代）。",
+      "type": "string",
+      "enum": [
+        "wall_clock",
+        "elapsed_realtime",
+        "uptime",
+        "kernel_monotonic"
+      ]
+    }
+  }
+}

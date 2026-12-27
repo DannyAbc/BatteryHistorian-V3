@@ -1,0 +1,6 @@
+# Keep LF bytes for schemas embedded verbatim via include_str! and hashed for schema fingerprints.
+bhistorian/contracts/*.json text eol=lf
+
+# Embedded verbatim into report HTML; keep LF regardless of core.autocrlf.
+bhistorian/crates/bh-output/src/bh_tables_ui.css text eol=lf
+bhistorian/crates/bh-output/src/bh_tables_ui.js text eol=lf

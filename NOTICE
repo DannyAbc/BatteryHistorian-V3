@@ -1,0 +1,61 @@
+BH-Restructure (bhistorian)
+Copyright 2026 CXL
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+this file except in compliance with the License. You may obtain a copy of the
+License in the LICENSE file or at http://www.apache.org/licenses/LICENSE-2.0.
+
+Third-party notices
+===================
+
+1. Battery Historian
+--------------------
+This project is an independent Rust reimplementation of the Battery Historian
+analysis workflow and checkin/report semantics. Protocol layouts, scrubbing
+semantics, model structures, and reference behavior are derived in part from
+Google Battery Historian (https://github.com/google/battery-historian).
+
+Battery Historian is licensed under the Apache License, Version 2.0.
+Copyright 2015 Google Inc. / The Battery Historian Authors.
+
+2. Go standard library
+----------------------
+Portions of local-time / timestamp formatting semantics in
+bhistorian/crates/bh-cli/src/main.rs are ported from the Go standard library
+(time/zoneinfo_windows.go, time/time.go). Go is licensed under the BSD 3-Clause
+License:
+
+Copyright (c) 2009 The Go Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+     copyright notice, this list of conditions and the following disclaimer
+     in the documentation and/or other materials provided with the
+     distribution.
+   * Neither the name of Google LLC nor the names of its
+     contributors may be used to endorse or promote products derived from
+     this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+3. Rust dependencies
+--------------------
+Rust third-party crates (serde, serde_json, zip, chrono, chrono-tz, sha2,
+schemars, proptest and their transitive dependencies) remain under their
+respective licenses (MIT / Apache-2.0 and compatible terms). Their license
+texts are available from their respective crate distributions.

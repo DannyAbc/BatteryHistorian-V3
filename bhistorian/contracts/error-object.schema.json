@@ -1,0 +1,44 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ErrorObject",
+  "description": "统一错误对象（设计 §11 / R3-09）：CLI 与 API 的错误输出形态。 code 必须为 contracts/error-codes.json 登记值；severity 与登记一致。",
+  "type": "object",
+  "required": [
+    "code",
+    "message",
+    "severity",
+    "source"
+  ],
+  "properties": {
+    "code": {
+      "description": "登记错误码（如 \"INPUT_CORRUPT\"）。",
+      "type": "string"
+    },
+    "details": {
+      "description": "附加细节。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "locator": {
+      "description": "定位（文件/条目/行），可缺失。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "message": {
+      "description": "人类可读消息。",
+      "type": "string"
+    },
+    "severity": {
+      "description": "错误级别（error / warning），与 registry 一致。",
+      "type": "string"
+    },
+    "source": {
+      "description": "来源子系统（如 \"bh-source\"）。",
+      "type": "string"
+    }
+  }
+}

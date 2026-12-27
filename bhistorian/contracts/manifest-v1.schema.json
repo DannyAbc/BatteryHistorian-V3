@@ -1,0 +1,42 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "manifest-v1",
+  "description": "bhistorian case 清单（manifest/v1）",
+  "type": "object",
+  "required": [
+    "layout",
+    "projection",
+    "record_count",
+    "records_sha256",
+    "schema_version"
+  ],
+  "properties": {
+    "layout": {
+      "description": "case 布局版本。",
+      "type": "string"
+    },
+    "projection": {
+      "description": "记录序列化投影。",
+      "type": "string"
+    },
+    "record_count": {
+      "description": "记录数。",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "records_sha256": {
+      "description": "records.jsonl 内容的 SHA-256（64 位小写十六进制）。",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "schema_version": {
+      "description": "清单版本，必须为 \"manifest/v1\"（CaseReader 校验）。",
+      "type": "string",
+      "enum": [
+        "manifest/v1"
+      ]
+    }
+  },
+  "additionalProperties": false
+}

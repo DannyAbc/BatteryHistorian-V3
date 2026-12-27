@@ -1,0 +1,87 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bh-domain",
+    "crates/bh-provenance",
+    "crates/bh-source",
+    "crates/bh-adapter-api",
+    "crates/bh-record",
+    "crates/bh-vendor",
+    "crates/bh-checkin",
+    "crates/bh-history",
+    "crates/bh-history-events",
+    "crates/bh-delta",
+    "crates/bh-kernel",
+    "crates/bh-powermonitor",
+    "crates/bh-timelines",
+    "crates/bh-extract",
+    "crates/bh-engine",
+    "crates/bh-store",
+    "crates/bh-query",
+    "crates/bh-output",
+    "crates/bh-cli",
+    "crates/bh-app",
+    "crates/bh-vendor-convert",
+    "adapters/aosp-bugreport",
+    "adapters/vendor-input",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/DannyAbc/BatteryHistorian-V3"
+rust-version = "1.90"
+
+[workspace.dependencies]
+bh-domain = { path = "crates/bh-domain" }
+bh-provenance = { path = "crates/bh-provenance" }
+bh-source = { path = "crates/bh-source" }
+bh-adapter-api = { path = "crates/bh-adapter-api" }
+bh-record = { path = "crates/bh-record" }
+bh-vendor = { path = "crates/bh-vendor" }
+bh-checkin = { path = "crates/bh-checkin" }
+bh-history = { path = "crates/bh-history" }
+bh-history-events = { path = "crates/bh-history-events" }
+bh-delta = { path = "crates/bh-delta" }
+bh-kernel = { path = "crates/bh-kernel" }
+bh-powermonitor = { path = "crates/bh-powermonitor" }
+bh-timelines = { path = "crates/bh-timelines" }
+bh-extract = { path = "crates/bh-extract" }
+bh-engine = { path = "crates/bh-engine" }
+bh-store = { path = "crates/bh-store" }
+bh-query = { path = "crates/bh-query" }
+bh-output = { path = "crates/bh-output" }
+bh-cli = { path = "crates/bh-cli" }
+aosp-bugreport = { path = "adapters/aosp-bugreport" }
+vendor-input = { path = "adapters/vendor-input" }
+sha2 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "0.8"
+
+# 分层依赖方向约束：
+#   bh-domain        -> 基础类型，无内部 crate 依赖
+#   bh-provenance    -> bh-domain
+#   bh-record        -> bh-domain, bh-provenance
+#   bh-source        -> bh-domain, bh-provenance
+#   bh-adapter-api   -> bh-domain, bh-provenance, bh-record, bh-source
+#   bh-vendor        -> bh-domain（vendor-extension/v1 契约、校验与 canonical 序列化）
+#   bh-vendor-convert -> bh-domain, bh-vendor（契约外参考转换器，独立二进制，禁止被 engine/store/query/output/cli/adapters 依赖）
+#   bh-checkin / bh-history / bh-delta / bh-kernel / bh-powermonitor -> 基础层 crate
+#   bh-history-events -> bh-history 只读词法复用 + 基础层 crate
+#   bh-extract       -> 解析层与 vendor-input（不依赖 engine/store/query/UI）
+#   bh-engine        -> 分析流水线各内部 crate（不含 bh-query / bh-history-events）
+#   bh-store         -> bh-domain, bh-provenance, bh-record, bh-vendor
+#   bh-query         -> bh-domain, bh-record, bh-store, bh-vendor
+#   bh-output        -> 解析/查询/存储/契约层 crate（不依赖 bh-engine / bh-cli）
+#   bh-cli           -> 各功能内部 crate（不依赖 bh-app）
+#   bh-app           -> 组装内置适配器与应用配置
+#   adapters/*       -> bh-adapter-api + 解析层（不依赖 engine/store/query/UI）
+
+[profile.release]
+lto = "thin"

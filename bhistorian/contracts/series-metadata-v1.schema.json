@@ -1,0 +1,105 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "series-metadata-v1",
+  "description": "bhistorian series 元数据（series-metadata/v1，timeline-frame/v1 旁路；ADR-D6）",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "series"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "报告版本，必须为 \"series-metadata/v1\"。",
+      "type": "string",
+      "enum": [
+        "series-metadata/v1"
+      ]
+    },
+    "series": {
+      "description": "series 元数据（按 series_id 字典序）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/SeriesMetadataEntry"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "SeriesMetadataEntry": {
+      "description": "单条 series 元数据（ADR-D6 最小字段集）。",
+      "type": "object",
+      "required": [
+        "adapter_ref",
+        "calibrated",
+        "nature",
+        "schema_fingerprint",
+        "series_id",
+        "source_id"
+      ],
+      "properties": {
+        "adapter_ref": {
+          "description": "适配器标识（内置第 1 适配器 aosp-bugreport；vendor-input 属 M4）。",
+          "type": "string"
+        },
+        "calibrated": {
+          "description": "是否经独立校准（工具不做独立校准 → false；厂商一律 false）。",
+          "type": "boolean"
+        },
+        "nature": {
+          "description": "数据性质（DataNature 四态）。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeriesNature"
+            }
+          ]
+        },
+        "schema_fingerprint": {
+          "description": "投影契约指纹（records-v1.schema.json 内容 SHA-256）。",
+          "type": "string"
+        },
+        "series_id": {
+          "description": "series 标识：\"<metric_name>|<source_id>\"（确定性约定）。",
+          "type": "string"
+        },
+        "source_id": {
+          "description": "来源 ID（64 位十六进制；厂商数据为独立 source_id → 独立 series）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SeriesNature": {
+      "description": "series 数据性质（复用 bh-domain DataNature 四态口径；ADR-D6）。",
+      "oneOf": [
+        {
+          "description": "设备计数器/硬件直接观测（不自动代表已校准）。",
+          "type": "string",
+          "enum": [
+            "measured"
+          ]
+        },
+        {
+          "description": "AOSP/BH 功耗模型等估算。",
+          "type": "string",
+          "enum": [
+            "estimated"
+          ]
+        },
+        {
+          "description": "厂商提供、尚未独立校准（一律 calibrated=false）。",
+          "type": "string",
+          "enum": [
+            "vendor_reported"
+          ]
+        },
+        {
+          "description": "本工具确定性算法计算。",
+          "type": "string",
+          "enum": [
+            "derived"
+          ]
+        }
+      ]
+    }
+  }
+}

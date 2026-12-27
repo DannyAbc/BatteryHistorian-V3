@@ -1,0 +1,195 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "capability-detail-v1",
+  "description": "bhistorian case 字段级能力详情（capability-detail/v1，capabilities/v1 旁路）",
+  "type": "object",
+  "required": [
+    "entries",
+    "schema_version"
+  ],
+  "properties": {
+    "entries": {
+      "description": "能力项（构造序确定：container/device → 布局相关 10 类 → 固定布局类别）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/CapabilityDetailEntry"
+      }
+    },
+    "schema_version": {
+      "description": "报告版本，必须为 \"capability-detail/v1\"。",
+      "type": "string",
+      "enum": [
+        "capability-detail/v1"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "CapabilityDetailEntry": {
+      "description": "单条能力声明（ADR-D7 决定二契约字段）。",
+      "type": "object",
+      "required": [
+        "compat_profile",
+        "evidence",
+        "field",
+        "name",
+        "reason_code",
+        "report_version",
+        "status"
+      ],
+      "properties": {
+        "compat_profile": {
+          "description": "兼容档案。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/CompatProfile"
+            }
+          ]
+        },
+        "evidence": {
+          "description": "AOSP 锚点或显式 unverified。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/CapabilityEvidence"
+            }
+          ]
+        },
+        "field": {
+          "description": "受影响字段：类别级=`<category>`，字段级=`<category>.<field>`； 无字段级信息显式 null（不用空字符串；必填字段，不得省略）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "能力名（capabilities/v1 词表）。",
+          "type": "string"
+        },
+        "reason_code": {
+          "description": "登记原因码（RegisteredReason）；complete 且无解释需要时 null。",
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "PARTIAL_DATA",
+            "ESTIMATED_TIMESTAMP",
+            "TIMEZONE_DEFAULTED",
+            "UNSUPPORTED_FORMAT",
+            "TRUNCATED",
+            "VENDOR_EXTENSION",
+            "DERIVED_COMPUTATION",
+            "INSUFFICIENT_SAMPLES",
+            "UNCALIBRATED",
+            "VERSION_INFERRED",
+            "VERSION_UNREGISTERED",
+            "LAYOUT_UNVERIFIED",
+            null
+          ]
+        },
+        "report_version": {
+          "description": "观测到的 reportVersion；无有效 vers 显式 null（必填字段，不得省略）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "status": {
+          "description": "complete / partial / unsupported。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/CapabilityStatus"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "CapabilityEvidence": {
+      "description": "证据：AOSP 锚点或显式 unverified（ADR-D6/D7 证据分级）。",
+      "oneOf": [
+        {
+          "description": "已登记 AOSP 写出点锚点。",
+          "type": "object",
+          "required": [
+            "anchor",
+            "commit",
+            "status",
+            "tag"
+          ],
+          "properties": {
+            "anchor": {
+              "description": "写出点描述。",
+              "type": "string"
+            },
+            "commit": {
+              "description": "commit hash。",
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "verified"
+              ]
+            },
+            "tag": {
+              "description": "release tag。",
+              "type": "string"
+            }
+          }
+        },
+        {
+          "description": "显式未取证（不冒充已取证）。",
+          "type": "object",
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "unverified"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "CapabilityStatus": {
+      "description": "能力状态（capabilities/v1）：complete / partial / unsupported。",
+      "type": "string",
+      "enum": [
+        "complete",
+        "partial",
+        "unsupported"
+      ]
+    },
+    "CompatProfile": {
+      "description": "兼容档案（Design §5.4）：bh-compat 11..21 / aosp-current 22..36 / restricted 未登记。",
+      "oneOf": [
+        {
+          "description": "vers 11..21（旧 BH 语义 oracle 域）。",
+          "type": "string",
+          "enum": [
+            "bh-compat"
+          ]
+        },
+        {
+          "description": "vers 22..36（AOSP 源码锚点域）。",
+          "type": "string",
+          "enum": [
+            "aosp-current"
+          ]
+        },
+        {
+          "description": "未登记版本（无有效 vers / <11 / >36）：安全降级。",
+          "type": "string",
+          "enum": [
+            "restricted"
+          ]
+        }
+      ]
+    }
+  }
+}

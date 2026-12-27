@@ -1,0 +1,826 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "power-window-v1",
+  "description": "bhistorian 时窗 per-app mAh 矩阵（power-window/v1，P43b/B4；N≥2 同放电会话快照 raw pwi uid 行 delta，DataNature=Estimated 非实测；冻结 subtract_entry 语义忠实复刻（round2 抑制门＋非零未舍入 diff／later-only 原值／earlier-only 负值）；每窗 Top＋全程 Top 同表；负窗＝估算重分摊注解；不可归因窗显式 null PARTIAL_DATA；app_power_sum 为 Top 截断前全量和）",
+  "type": "object",
+  "required": [
+    "bucketing",
+    "buckets",
+    "description",
+    "drain",
+    "identity_mode",
+    "model",
+    "nature",
+    "schema_version",
+    "snapshot_count",
+    "snapshots",
+    "top_n",
+    "total",
+    "window_count",
+    "windows"
+  ],
+  "properties": {
+    "bucketing": {
+      "description": "P58/57B：分桶方案（自描述；P41 同口径 fixed_hour/utc_epoch/window_start）。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/PowerWindowBucketing"
+        }
+      ]
+    },
+    "buckets": {
+      "description": "P58/57B：小时桶（时间序；仅相邻窗放置，total 不放置；dumpstate 缺失/溢出防御→空列，不猜时间）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PowerWindowBucket"
+      }
+    },
+    "description": {
+      "description": "负窗注解固定模板（报告级自描述）。",
+      "type": "string"
+    },
+    "drain": {
+      "description": "P65：B-APP-DRAIN 加性节（per-app 大值 drain 异常规则；率唯一输入红线； 绝对 500 mAh/h 单档 high＋统计/份额 observation；skip 六向量计数；D7 车道）。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/DrainReport"
+        }
+      ]
+    },
+    "identity_mode": {
+      "description": "身份判定模式（device_id＝DeviceID 精确相等；fingerprint_fallback＝DeviceID 全缺时 Build fingerprint 精确相等＋start_clock 锚点；CLI 门判定传入，P49/D8）。",
+      "type": "string"
+    },
+    "model": {
+      "description": "估算模型标识。",
+      "type": "string"
+    },
+    "nature": {
+      "description": "数据性质（estimated＝AOSP 功耗模型估算，非实测）。",
+      "type": "string"
+    },
+    "schema_version": {
+      "description": "报告版本，必须为 \"power-window/v1\"。",
+      "type": "string",
+      "enum": [
+        "power-window/v1"
+      ]
+    },
+    "snapshot_count": {
+      "description": "快照数（N≥2）。",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "snapshots": {
+      "description": "快照元信息（时间序）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PowerWindowSnapshot"
+      }
+    },
+    "top_n": {
+      "description": "请求的 top-N。",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "total": {
+      "description": "全程窗（首→末，index＝W）。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/PowerWindow"
+        }
+      ]
+    },
+    "window_count": {
+      "description": "相邻时窗数（W=N−1；全程窗另见 total）。",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "windows": {
+      "description": "相邻时窗（快照序，index 0..W−1）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PowerWindow"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AggNumber": {
+      "description": "聚合数值：整数保持 i64 精确，浮点只接受有限 f64；整数/浮点混合统一转 f64。",
+      "anyOf": [
+        {
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "type": "number",
+          "format": "double"
+        }
+      ]
+    },
+    "DrainEvidence": {
+      "description": "窗证据（下钻锚点；无 records/v1 record ID——多快照 extract 车道）。",
+      "type": "object",
+      "required": [
+        "from_source_id",
+        "to_source_id",
+        "window_index"
+      ],
+      "properties": {
+        "from_source_id": {
+          "description": "起点快照来源身份。",
+          "type": "string"
+        },
+        "to_source_id": {
+          "description": "止点快照来源身份。",
+          "type": "string"
+        },
+        "window_index": {
+          "description": "相邻窗索引（0..W−1）。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "window_start_us": {
+          "description": "窗起点（µs；＝from_dumpstate_utc_us；缺失为 null，finding_id 回退 w<窗索引>）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DrainFinding": {
+      "description": "单条 B-APP-DRAIN finding（绝对档 high；事实比较＋窗证据，非因果）。",
+      "type": "object",
+      "required": [
+        "consecutive_windows",
+        "entity_key",
+        "evidence",
+        "finding_id",
+        "metric_name",
+        "nature",
+        "note",
+        "observed",
+        "reason_code",
+        "rule_id",
+        "severity",
+        "threshold",
+        "uid"
+      ],
+      "properties": {
+        "consecutive_windows": {
+          "description": "持续度注解（同 entity 连续相邻窗触发 run 长度，≥1；非触发条件，D4）。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "entity_key": {
+          "description": "raw 实体键（`uid|<app_id>|<user_id>`；uid 0 为空串，保真不虚构占位）。",
+          "type": "string"
+        },
+        "evidence": {
+          "description": "窗证据（下钻锚点）。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/DrainEvidence"
+            }
+          ]
+        },
+        "finding_id": {
+          "description": "确定性 ID：`B-APP-DRAIN-<entity_key>-<window_start_us>`（null→w<窗索引>）。",
+          "type": "string"
+        },
+        "metric_name": {
+          "description": "主 metric（登记常量）。",
+          "type": "string"
+        },
+        "nature": {
+          "description": "数据性质（一律 derived）。",
+          "type": "string"
+        },
+        "note": {
+          "description": "固定注解（Estimated 非因果）。",
+          "type": "string"
+        },
+        "observed": {
+          "description": "观测值（rate/consumed/duration/窗Σrate 原值保真）。",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/AggNumber"
+          }
+        },
+        "reason_code": {
+          "description": "登记原因码（DERIVED_COMPUTATION）。",
+          "type": "string"
+        },
+        "rule_id": {
+          "description": "规则 ID（登记常量 B-APP-DRAIN）。",
+          "type": "string"
+        },
+        "severity": {
+          "description": "严重度（绝对档恒 high；owner D1 单档）。",
+          "type": "string"
+        },
+        "threshold": {
+          "description": "applied 阈值（min_rate_mah_per_hour=500）。",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/AggNumber"
+          }
+        },
+        "uid": {
+          "description": "归一 uid。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "DrainObservation": {
+      "description": "observation（统计 MAD/份额信号；不产 finding，无 severity/finding_id）。",
+      "type": "object",
+      "required": [
+        "entity_key",
+        "evidence",
+        "kind",
+        "note",
+        "rate_mah_per_hour",
+        "signal",
+        "uid",
+        "window_index",
+        "window_rate_sum"
+      ],
+      "properties": {
+        "entity_key": {
+          "description": "raw 实体键。",
+          "type": "string"
+        },
+        "evidence": {
+          "description": "窗证据。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/DrainEvidence"
+            }
+          ]
+        },
+        "kind": {
+          "description": "信号类型（mad＝modified z-score；share＝窗内份额）。",
+          "type": "string"
+        },
+        "note": {
+          "description": "固定注解。",
+          "type": "string"
+        },
+        "rate_mah_per_hour": {
+          "description": "小时率（mAh/h；原值保真）。",
+          "type": "number",
+          "format": "double"
+        },
+        "signal": {
+          "description": "信号值（mad＝modified z；share＝rate/窗Σrate）。",
+          "type": "number",
+          "format": "double"
+        },
+        "uid": {
+          "description": "归一 uid。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "window_index": {
+          "description": "相邻窗索引。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "window_rate_sum": {
+          "description": "窗Σrate（全 union 有限率和；下钻）。",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DrainReport": {
+      "description": "power-window/v1 加性 drain 节（报告级恒在，自描述；D7）。",
+      "type": "object",
+      "required": [
+        "findings",
+        "observations",
+        "rule",
+        "skip_counts"
+      ],
+      "properties": {
+        "findings": {
+          "description": "绝对档 findings（稳定序 window_index/entity_key）。",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DrainFinding"
+          }
+        },
+        "observations": {
+          "description": "统计/份额 observations（稳定序 window_index/kind/entity_key；不产 finding）。",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DrainObservation"
+          }
+        },
+        "rule": {
+          "description": "规则声明。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/DrainRuleDecl"
+            }
+          ]
+        },
+        "skip_counts": {
+          "description": "skip 六向量计数。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/DrainSkipCounts"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "DrainRuleDecl": {
+      "description": "规则声明（阈值常量登记＋口径/skip 政策自描述）。",
+      "type": "object",
+      "required": [
+        "description",
+        "rule_id",
+        "skip_policy",
+        "thresholds"
+      ],
+      "properties": {
+        "description": {
+          "description": "固定口径描述。",
+          "type": "string"
+        },
+        "rule_id": {
+          "description": "规则 ID。",
+          "type": "string"
+        },
+        "skip_policy": {
+          "description": "skip 政策固定文案。",
+          "type": "string"
+        },
+        "thresholds": {
+          "description": "登记阈值常量。",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/AggNumber"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "DrainSkipCounts": {
+      "description": "skip 六向量显式计数（不猜值；total 构造性排除见 skip_policy 文案）。",
+      "type": "object",
+      "required": [
+        "mad_degenerate_windows",
+        "negative_rate_rows",
+        "null_rate_rows",
+        "partial_windows",
+        "small_queue_windows",
+        "zero_rate_rows"
+      ],
+      "properties": {
+        "mad_degenerate_windows": {
+          "description": "MAD=0 退化窗数。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "negative_rate_rows": {
+          "description": "负率行数（重分摊忠实，非负异常）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "null_rate_rows": {
+          "description": "rate None 行数（窗长 None/≤0；除零/负时间无定义）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "partial_windows": {
+          "description": "PARTIAL_DATA 窗数（整窗不可归因）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "small_queue_windows": {
+          "description": "队列 n<5 窗数（MAD 不适用）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "zero_rate_rows": {
+          "description": "零率行数（抑制门 0.0）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "PowerWindow": {
+      "description": "时窗（相邻快照对或首末全程；元数据＋Top-N＋截断前全量和）。",
+      "type": "object",
+      "required": [
+        "app_count",
+        "description",
+        "from_snapshot",
+        "from_source_id",
+        "index",
+        "kind",
+        "status",
+        "to_snapshot",
+        "to_source_id"
+      ],
+      "properties": {
+        "app_count": {
+          "description": "union 实体总数（截断前；PARTIAL_DATA 窗仍登记 union 计数）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "app_power_sum": {
+          "description": "截断前全量和（uid 升序确定性求和；PARTIAL_DATA→null）。",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "apps": {
+          "description": "Top-N 排名（consumed 降序＋entity_key 升序；PARTIAL_DATA→null，不猜 0）。",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/PowerWindowApp"
+          }
+        },
+        "description": {
+          "description": "负窗注解固定模板（重分摊语义＋设备舍入界 L2 注解）。",
+          "type": "string"
+        },
+        "duration_realtime_msec": {
+          "description": "窗长（bt total_realtime_msec 差 to−from；任一端缺失为 null；忠实不钳零）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "from_dumpstate_utc_us": {
+          "description": "起点 dumpstate 时间（UTC µs；缺失为 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "from_snapshot": {
+          "description": "起点快照索引。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "from_source_id": {
+          "description": "起点来源身份。",
+          "type": "string"
+        },
+        "index": {
+          "description": "窗索引（相邻窗 0..W−1；全程窗＝W）。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "kind": {
+          "description": "窗类型（adjacent_delta＝相邻快照对；total_delta＝首末全程）。",
+          "type": "string"
+        },
+        "skipped": {
+          "description": "跳过（PARTIAL_DATA 窗显式登记；ok→null）。",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PowerWindowSkipped"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "description": "窗状态（ok＝可归因；PARTIAL_DATA＝端点快照无 pwi uid 数据）。",
+          "type": "string"
+        },
+        "to_dumpstate_utc_us": {
+          "description": "止点 dumpstate 时间（UTC µs；缺失为 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "to_snapshot": {
+          "description": "止点快照索引。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "to_source_id": {
+          "description": "止点来源身份。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PowerWindowApp": {
+      "description": "单应用时窗 delta 行（全 uid 忠实，含系统消费者；负值＝重分摊）。",
+      "type": "object",
+      "required": [
+        "consumed_power_mah",
+        "entity_key",
+        "packages",
+        "rank",
+        "uid"
+      ],
+      "properties": {
+        "bucket_conservation": {
+          "description": "P58/57B：桶守恒（任一相邻窗 null→None；Σ桶值 vs total consumed，容差 0.005×(W+1)，W＝相邻窗数）。",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PowerWindowBucketConservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bucket_unattributable_reason": {
+          "description": "P58/57B：桶不可归因原因码（复用 PARTIAL_DATA，零新码；ok→None 不序列化）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bucket_values": {
+          "description": "P58/57B：小时桶值（平行 report.buckets；仅 total.apps 幸存行携值，windows[].apps 行 None 不序列化→窗面字节零漂移；null＝放置窗 PARTIAL_DATA 或该窗无此 app 记录 （P41 移植）；Some(0.0)＝空桶空集和；桶值＝放置窗 delta 之和，非小时消耗估算；Top-N 后计算）。",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          }
+        },
+        "consumed_power_mah": {
+          "description": "窗 delta（mAh；Estimated；冻结 subtract_entry 语义：未舍入 diff＋round2 抑制门； 负值＝估算重分摊，非负消耗；0.0＝unchanged 显式）。",
+          "type": "number",
+          "format": "double"
+        },
+        "entity_key": {
+          "description": "raw 实体键（`uid|<app_id>|<user_id>`；uid 0 为空串）。",
+          "type": "string"
+        },
+        "packages": {
+          "description": "包名（later 快照 checkin.uid 按 (app_id,user_id) join，字典序；无匹配为空）。",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rank": {
+          "description": "名次（1 起；consumed 降序＋entity_key 升序）。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "rate_mah_per_hour": {
+          "description": "小时率（mAh/h；P57 加性派生＝consumed_power_mah ÷（duration_realtime_msec/3_600_000）， realtime 口径（owner 决策 2026-11-22 #7）；全精度 f64 不舍入；负值＝重分摊忠实负率； 窗长 None/≤0 → null 显式不猜 0（除零/负时间无定义）；PARTIAL_DATA 窗无 apps 行。",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "uid": {
+          "description": "归一 uid（app_id＋user_id×100000；uid 0＝0；shared GID 归一口径）。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "PowerWindowBucket": {
+      "description": "P58/57B：小时桶（时间序；放置溯源 window_indices 升序；仅相邻窗，total 不放置）。",
+      "type": "object",
+      "required": [
+        "from_us",
+        "index",
+        "to_us",
+        "window_indices"
+      ],
+      "properties": {
+        "from_us": {
+          "description": "桶起（µs，UTC 整点对齐）。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "index": {
+          "description": "桶索引（0 起）。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "to_us": {
+          "description": "桶止（µs，不含）。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "window_indices": {
+          "description": "放置于本桶的相邻窗索引（升序；整窗放置，每窗恰放置一次）。",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PowerWindowBucketConservation": {
+      "description": "P58/57B：桶守恒（Σ桶值 vs total consumed；P41 同口径容差 0.005×(W+1)，W＝相邻窗数； 抑制非线性＋f64 结合律噪声，P55 真机实证 per-entity max 0.0053@W=3 界内）。",
+      "type": "object",
+      "required": [
+        "diff",
+        "pass",
+        "sum",
+        "tolerance"
+      ],
+      "properties": {
+        "diff": {
+          "description": "|sum − total consumed|。",
+          "type": "number",
+          "format": "double"
+        },
+        "pass": {
+          "description": "diff ≤ tolerance。",
+          "type": "boolean"
+        },
+        "sum": {
+          "description": "桶值之和。",
+          "type": "number",
+          "format": "double"
+        },
+        "tolerance": {
+          "description": "登记容差（0.005×(W+1)）。",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PowerWindowBucketing": {
+      "description": "P58/57B：分桶方案（自描述；桶值＝放置窗 delta 之和，非小时消耗估算；P41 同口径）。",
+      "type": "object",
+      "required": [
+        "alignment",
+        "bucket_us",
+        "kind",
+        "placement"
+      ],
+      "properties": {
+        "alignment": {
+          "description": "对齐（utc_epoch＝UTC epoch 整点对齐）。",
+          "type": "string"
+        },
+        "bucket_us": {
+          "description": "桶宽（µs）。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "kind": {
+          "description": "桶类型（fixed_hour＝固定小时桶）。",
+          "type": "string"
+        },
+        "placement": {
+          "description": "放置约定（window_start＝窗起点整窗放置，不拆分）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PowerWindowSkipped": {
+      "description": "跳过登记（不可归因窗显式，不猜 0）。",
+      "type": "object",
+      "required": [
+        "detail",
+        "reason_code"
+      ],
+      "properties": {
+        "detail": {
+          "description": "固定模板说明。",
+          "type": "string"
+        },
+        "reason_code": {
+          "description": "登记原因码（复用 PARTIAL_DATA）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PowerWindowSnapshot": {
+      "description": "快照元信息（时间序）。",
+      "type": "object",
+      "required": [
+        "has_pwi_uid",
+        "index",
+        "skipped_power_rows",
+        "source_id"
+      ],
+      "properties": {
+        "build_fingerprint": {
+          "description": "头部 Build fingerprint（缺失为 null；身份回退证据自描述，P49/D8）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "device_id": {
+          "description": "头部 DeviceID（缺失为 null；身份证据自描述，P49/D8）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dumpstate_utc_us": {
+          "description": "dumpstate 时间（UTC µs；缺失为 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "has_pwi_uid": {
+          "description": "是否有 pwi uid 数据（false→涉该快照窗 PARTIAL_DATA）。",
+          "type": "boolean"
+        },
+        "index": {
+          "description": "时间序索引（0 起）。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "report_version": {
+          "description": "checkin report version（缺失为 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "skipped_power_rows": {
+          "description": "非有限/缺失功耗值忠实跳过行数（计数登记，不补 0）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "source_id": {
+          "description": "来源身份（extract source_id）。",
+          "type": "string"
+        },
+        "total_realtime_msec": {
+          "description": "bt total_realtime_msec（缺失为 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

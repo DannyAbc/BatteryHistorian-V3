@@ -1,0 +1,13 @@
+[package]
+name = "aosp-bugreport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bh-adapter-api = { workspace = true }
+bh-domain = { workspace = true }
+bh-provenance = { workspace = true }
+bh-record = { workspace = true }
+bh-source = { workspace = true }
+bh-extract = { workspace = true }

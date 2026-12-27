@@ -1,0 +1,363 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "JbcDiagnostics",
+  "description": "jbc-diagnostics/v1 单文档（字段声明序即序列化序）。",
+  "type": "object",
+  "required": [
+    "calibration",
+    "evidence_grade",
+    "face",
+    "metrics",
+    "pair_summary",
+    "source_id",
+    "stop_reason_share",
+    "table",
+    "universe"
+  ],
+  "properties": {
+    "calibration": {
+      "description": "校准状态。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/JbcCalibration"
+        }
+      ]
+    },
+    "evidence_grade": {
+      "description": "证据等级三分量。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/JbcEvidenceGrade"
+        }
+      ]
+    },
+    "face": {
+      "description": "契约面（jbc-diagnostics/v1）。",
+      "type": "string"
+    },
+    "metrics": {
+      "description": "恰 5 键（字母序）：pair_coverage/completion_validity/ completion_drop_ratio/stop_reason_share/success_finish_share。",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/JbcMetric"
+      }
+    },
+    "pair_summary": {
+      "description": "配对摘要六值（与 job-pairs 同源；不由诊断行重算）。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/JobPairsSummary"
+        }
+      ]
+    },
+    "report_version": {
+      "description": "观测 reportVersion。",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64"
+    },
+    "source_id": {
+      "description": "输入 source_id（loader hex）。",
+      "type": "string"
+    },
+    "stop_reason_share": {
+      "description": "逐索引观测（index 升序 0..K_obs；k=null 时空数组）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/JbcStopIndex"
+      }
+    },
+    "table": {
+      "description": "码表装配状态。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/JbcTable"
+        }
+      ]
+    },
+    "universe": {
+      "description": "pair 记录数与 completion 观测计数。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/JbcUniverse"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "JbcCalibration": {
+      "description": "校准状态（样本不足，恒定 uncalibrated）。",
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "description": "恒 \"uncalibrated\"（不产出阈值/结论）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "JbcEvidenceGrade": {
+      "description": "证据等级三分量（本 PLAN 冻结）。",
+      "type": "object",
+      "required": [
+        "code_table",
+        "index_mapping",
+        "metrics"
+      ],
+      "properties": {
+        "code_table": {
+          "description": "code_table：A（resolved，P69 包实读）| unregistered。",
+          "type": "string"
+        },
+        "index_mapping": {
+          "description": "index_mapping：T16（K=15）与 T17（K=16）=A（BatteryStats＋JobParameters 源码直证）；其余=B（registry:591 引 BatteryStats.java，写出源不在包内）。",
+          "type": "string"
+        },
+        "metrics": {
+          "description": "metrics：恒 A（pair 记录值直接派生）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "JbcMetric": {
+      "description": "单个指标（num/den/ppm + 零分母原因；整数口径）。",
+      "type": "object",
+      "properties": {
+        "den": {
+          "description": "分母（零分母亦照实写 0）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "num": {
+          "description": "分子（无分母语义时为 null，如逐索引份额总指标）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "ppm": {
+          "description": "百万分率（den=0 或非比例指标为 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "zero_denominator_reason": {
+          "description": "零分母／不适用原因（no_pair_keys/no_completion_groups/no_stop_events/table_unresolved）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "JbcStopIndex": {
+      "description": "逐索引停止原因观测（零计数桶照列；未 resolved 不输出猜测码名）。",
+      "type": "object",
+      "required": [
+        "count",
+        "index",
+        "name_state"
+      ],
+      "properties": {
+        "code": {
+          "description": "码常量（仅 table.state=resolved；否则 null）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "count": {
+          "description": "该索引计数（completion_present 行求和）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "index": {
+          "description": "wire 索引（0-based，升序 0..K_obs）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "name_state": {
+          "description": "resolved|unresolved（与 table.state 一致）。",
+          "type": "string"
+        },
+        "ppm": {
+          "description": "count/STOP_TOTAL 的 ppm（STOP_TOTAL=0 时 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "JbcTable": {
+      "description": "码表装配状态（状态机唯一出口；顺序不可换）。",
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "index_set": {
+          "description": "`S` 恰 1 个元素时该索引集升序（含 partial），否则 null。",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        },
+        "k": {
+          "description": "样本级 K_obs（无任何 jbc stop_reason_count_* 键时 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "reason": {
+          "description": "未 resolved／ambiguous 的结构化原因；resolved 为 null。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "description": "resolved|ambiguous|unresolved。",
+          "type": "string"
+        },
+        "table_id": {
+          "description": "命中的码表 id（仅 resolved）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "JbcUniverse": {
+      "description": "universe：pair 记录数与 completion 观测/有效/丢弃/归并计数（loader 口径）。",
+      "type": "object",
+      "required": [
+        "completion_valid_records",
+        "dropped",
+        "merged",
+        "observed",
+        "pair_records",
+        "source"
+      ],
+      "properties": {
+        "completion_valid_records": {
+          "description": "state∈{paired,completion_only} 的记录数。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "dropped": {
+          "description": "Σ 各行 completion_dropped_count。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "merged": {
+          "description": "completion_merged=true 的记录数。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "observed": {
+          "description": "Σ 各行 completion_observed_count。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "pair_records": {
+          "description": "pair 记录数（= rows.len()）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "source": {
+          "description": "Σ 各行 completion_source_count。",
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    },
+    "JobPairsSummary": {
+      "description": "6 项审计计数（与 P71 loader 摘要同口径）。",
+      "type": "object",
+      "required": [
+        "completion_only",
+        "dropped_completion_groups",
+        "invalid_only",
+        "merged_groups",
+        "paired",
+        "scheduled_only"
+      ],
+      "properties": {
+        "completion_only": {
+          "description": "仅 completion 侧组数。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "dropped_completion_groups": {
+          "description": "含被丢弃 completion 的组数（dropped>0）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "invalid_only": {
+          "description": "双侧均无效的审计组数。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "merged_groups": {
+          "description": "多 valid 原名归并组数（merged=true）。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "paired": {
+          "description": "双侧有效配对组数。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "scheduled_only": {
+          "description": "仅 scheduled 侧组数。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

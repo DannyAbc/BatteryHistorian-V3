@@ -1,0 +1,430 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "attribution-v1",
+  "description": "bhistorian Top 应用时窗归因（attribution/v1，F-01；多快照 checkin-delta 口径，时段之和＝总量守恒，不可归因显式 null；P41/B2 固定小时桶：UTC 整点对齐、窗起点整窗放置不拆分，桶之和＝总量守恒，空桶 Some(0) 非缺失）",
+  "type": "object",
+  "required": [
+    "bucketing",
+    "buckets",
+    "metrics",
+    "mode",
+    "schema_version",
+    "skipped_metrics",
+    "snapshots",
+    "top_n",
+    "warnings",
+    "windows"
+  ],
+  "properties": {
+    "bucketing": {
+      "description": "P41/B2：分桶方案（固定小时桶）。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/BucketingInfo"
+        }
+      ]
+    },
+    "buckets": {
+      "description": "P41/B2：小时桶（时间序，覆盖 [首快照, 末快照] 含端点）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/BucketInfo"
+      }
+    },
+    "metrics": {
+      "description": "指标归因（(metric_name, value_key) 升序）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/MetricAttribution"
+      }
+    },
+    "mode": {
+      "description": "归因模式（仅 delta 合格）。",
+      "type": "string"
+    },
+    "schema_version": {
+      "description": "报告版本，必须为 \"attribution/v1\"。",
+      "type": "string",
+      "enum": [
+        "attribution/v1"
+      ]
+    },
+    "skipped_metrics": {
+      "description": "跳过指标（metric_name 升序）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/SkippedMetric"
+      }
+    },
+    "snapshots": {
+      "description": "快照（时间序）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/SnapshotInfo"
+      }
+    },
+    "top_n": {
+      "description": "请求的 top-N。",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "warnings": {
+      "description": "delta 警告聚合（code 升序）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/WarningCount"
+      }
+    },
+    "windows": {
+      "description": "时窗（相邻快照）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/WindowInfo"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AggNumber": {
+      "description": "聚合数值：整数保持 i64 精确，浮点只接受有限 f64；整数/浮点混合统一转 f64。",
+      "anyOf": [
+        {
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "type": "number",
+          "format": "double"
+        }
+      ]
+    },
+    "AppAttribution": {
+      "description": "单应用归因行。",
+      "type": "object",
+      "required": [
+        "bucket_values",
+        "entity_key",
+        "window_values"
+      ],
+      "properties": {
+        "bucket_conservation": {
+          "description": "P41/B2：桶守恒（任一窗 null → null；容差同窗守恒，W=窗数）。",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Conservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bucket_values": {
+          "description": "P41/B2：小时桶值（与 report.buckets 平行；null＝含不可归因窗； Some(0)＝无放置窗（空集和，类型随 total）；Top-N 后计算）。",
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/AggNumber"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "conservation": {
+          "description": "守恒校验（任一窗 null → null）。",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Conservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entity_key": {
+          "description": "实体键（package|name|uid）。",
+          "type": "string"
+        },
+        "total": {
+          "description": "首末 delta 总量（None＝首末均无该 app，不入榜）。",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AggNumber"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unattributable_reason": {
+          "description": "不可归因原因码（有 null 窗 → PARTIAL_DATA）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "window_values": {
+          "description": "逐窗值（null＝该窗 delta 无记录，不可归因；Some(0)＝unchanged）。",
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/AggNumber"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "BucketInfo": {
+      "description": "P41/B2：小时桶（时间序；放置溯源 window_indices 升序）。",
+      "type": "object",
+      "required": [
+        "from_us",
+        "index",
+        "to_us",
+        "window_indices"
+      ],
+      "properties": {
+        "from_us": {
+          "description": "桶起（µs，UTC 整点对齐）。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "index": {
+          "description": "桶索引（0 起）。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "to_us": {
+          "description": "桶止（µs，不含）。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "window_indices": {
+          "description": "放置于本桶的窗索引（升序；整窗放置，每窗恰放置一次）。",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "BucketingInfo": {
+      "description": "P41/B2：分桶方案（自描述；桶值＝放置窗 delta 之和，非小时消耗估算）。",
+      "type": "object",
+      "required": [
+        "alignment",
+        "bucket_us",
+        "kind",
+        "placement"
+      ],
+      "properties": {
+        "alignment": {
+          "description": "对齐（utc_epoch＝UTC epoch 整点对齐）。",
+          "type": "string"
+        },
+        "bucket_us": {
+          "description": "桶宽（µs）。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "kind": {
+          "description": "桶类型（fixed_hour＝固定小时桶）。",
+          "type": "string"
+        },
+        "placement": {
+          "description": "放置约定（window_start＝窗起点整窗放置，不拆分）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Conservation": {
+      "description": "守恒校验（全窗可归因时）。",
+      "type": "object",
+      "required": [
+        "diff",
+        "pass",
+        "sum",
+        "tolerance"
+      ],
+      "properties": {
+        "diff": {
+          "description": "|sum − total|。",
+          "type": "number",
+          "format": "double"
+        },
+        "pass": {
+          "description": "diff ≤ tolerance。",
+          "type": "boolean"
+        },
+        "sum": {
+          "description": "时窗值之和。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/AggNumber"
+            }
+          ]
+        },
+        "tolerance": {
+          "description": "登记容差（Int 0；Float 0.005×(W+1)）。",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false
+    },
+    "MetricAttribution": {
+      "description": "单指标（metric×value_key）归因。",
+      "type": "object",
+      "required": [
+        "apps",
+        "metric_name",
+        "nature",
+        "value_key"
+      ],
+      "properties": {
+        "apps": {
+          "description": "Top-N 应用（total 降序＋entity 升序）。",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AppAttribution"
+          }
+        },
+        "metric_name": {
+          "description": "metric 名。",
+          "type": "string"
+        },
+        "nature": {
+          "description": "数据性质（白名单全 measured）。",
+          "type": "string"
+        },
+        "value_key": {
+          "description": "值键。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SkippedMetric": {
+      "description": "跳过指标（白名单内但 total 无记录/无键）。",
+      "type": "object",
+      "required": [
+        "detail",
+        "metric_name",
+        "reason_code"
+      ],
+      "properties": {
+        "detail": {
+          "description": "固定模板说明。",
+          "type": "string"
+        },
+        "metric_name": {
+          "description": "metric 名。",
+          "type": "string"
+        },
+        "reason_code": {
+          "description": "登记原因码。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotInfo": {
+      "description": "快照元信息（CLI 从 ExtractOutcome 填充）。",
+      "type": "object",
+      "required": [
+        "dumpstate_utc_us",
+        "envelope_id",
+        "index"
+      ],
+      "properties": {
+        "dumpstate_utc_us": {
+          "description": "dumpstate 时间（UTC µs；缺失为 0）。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "envelope_id": {
+          "description": "快照 envelope 身份。",
+          "type": "string"
+        },
+        "index": {
+          "description": "时间序索引（0 起）。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "total_realtime_msec": {
+          "description": "bt total_realtime_msec（缺失为 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    },
+    "WarningCount": {
+      "description": "警告聚合（delta 警告码计数）。",
+      "type": "object",
+      "required": [
+        "code",
+        "count"
+      ],
+      "properties": {
+        "code": {
+          "description": "登记警告码。",
+          "type": "string"
+        },
+        "count": {
+          "description": "计数。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "WindowInfo": {
+      "description": "时窗（相邻快照 dumpstate 时间）。",
+      "type": "object",
+      "required": [
+        "from_us",
+        "index",
+        "to_us"
+      ],
+      "properties": {
+        "from_us": {
+          "description": "窗起（µs）。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "index": {
+          "description": "窗索引（0 起）。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "to_us": {
+          "description": "窗止（µs）。",
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

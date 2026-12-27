@@ -1,0 +1,22 @@
+[package]
+name = "bh-vendor-convert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bh-domain = { workspace = true }
+bh-vendor = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+zip = { workspace = true }
+
+[lib]
+name = "bh_vendor_convert"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bh-vendor-convert"
+path = "src/main.rs"

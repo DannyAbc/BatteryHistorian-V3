@@ -1,0 +1,70 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "capabilities-v1",
+  "description": "bhistorian case 能力报告（capabilities/v1）",
+  "type": "object",
+  "required": [
+    "capabilities",
+    "parse",
+    "schema_version"
+  ],
+  "properties": {
+    "capabilities": {
+      "description": "能力项（按 name 稳定排序）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/CapabilityEntry"
+      }
+    },
+    "parse": {
+      "description": "整体 parse（任一记录 partial 或 checkin 投影 partial 即 partial）。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/CapabilityStatus"
+        }
+      ]
+    },
+    "schema_version": {
+      "description": "报告版本，必须为 \"capabilities/v1\"。",
+      "type": "string",
+      "enum": [
+        "capabilities/v1"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "CapabilityEntry": {
+      "description": "能力项（只含 name 与 status，不携带自由文本）。",
+      "type": "object",
+      "required": [
+        "name",
+        "status"
+      ],
+      "properties": {
+        "name": {
+          "description": "能力名（如 container.metadata / device.metadata / checkin.records）。",
+          "type": "string"
+        },
+        "status": {
+          "description": "该项能力状态。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/CapabilityStatus"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "CapabilityStatus": {
+      "description": "能力状态（capabilities/v1）：complete / partial / unsupported。",
+      "type": "string",
+      "enum": [
+        "complete",
+        "partial",
+        "unsupported"
+      ]
+    }
+  }
+}

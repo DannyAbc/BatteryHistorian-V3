@@ -1,0 +1,336 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "records-v1",
+  "description": "bhistorian 标准记录信封（records/v1 投影）",
+  "type": "object",
+  "required": [
+    "envelope_id",
+    "projection",
+    "records"
+  ],
+  "properties": {
+    "envelope_id": {
+      "description": "信封 ID（记录内容 SHA-256，十六进制）。",
+      "type": "string"
+    },
+    "projection": {
+      "description": "投影版本，必须为 \"records/v1\"。",
+      "type": "string"
+    },
+    "records": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/StandardRecordDto"
+      }
+    }
+  },
+  "definitions": {
+    "AggregationScopeDto": {
+      "description": "聚合范围 DTO。锚点两端若均存在必须同 clock、同 segment、start <= end （转换时经 `AggregationScope::try_custom` 验证）。",
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "end_anchor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TimePointDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "$ref": "#/definitions/AggregationScopeKindDto"
+        },
+        "label": {
+          "description": "自定义范围标签（kind=custom 时必填且非空白）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start_anchor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TimePointDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "AggregationScopeKindDto": {
+      "type": "string",
+      "enum": [
+        "since_reset",
+        "since_charged",
+        "since_unplugged",
+        "custom"
+      ]
+    },
+    "CanonicalOrderKeyDto": {
+      "description": "规范排序键 DTO。ID 为 64 位十六进制（完整 32 字节，不截断）。",
+      "type": "object",
+      "required": [
+        "clock",
+        "entity_key",
+        "metric_name",
+        "record_id",
+        "record_kind",
+        "scope_key",
+        "segment_id",
+        "source_id"
+      ],
+      "properties": {
+        "clock": {
+          "$ref": "#/definitions/ClockDto"
+        },
+        "entity_key": {
+          "description": "无实体记录为空字符串。",
+          "type": "string"
+        },
+        "metric_name": {
+          "type": "string"
+        },
+        "optional_time": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "record_id": {
+          "type": "string"
+        },
+        "record_kind": {
+          "$ref": "#/definitions/RecordKindDto"
+        },
+        "scope_key": {
+          "type": "string"
+        },
+        "segment_id": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "source_id": {
+          "type": "string"
+        }
+      }
+    },
+    "ClockDto": {
+      "type": "string",
+      "enum": [
+        "wall_clock",
+        "elapsed_realtime",
+        "uptime",
+        "kernel_monotonic"
+      ]
+    },
+    "EvidenceStrengthDto": {
+      "type": "string",
+      "enum": [
+        "high",
+        "medium",
+        "low",
+        "unknown"
+      ]
+    },
+    "ParseQualityDto": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "partial",
+        "unsupported"
+      ]
+    },
+    "QualityDto": {
+      "description": "质量标记 DTO。原因代码只接受登记值（`RegisteredReason`）。",
+      "type": "object",
+      "required": [
+        "evidence",
+        "parse"
+      ],
+      "properties": {
+        "evidence": {
+          "$ref": "#/definitions/EvidenceStrengthDto"
+        },
+        "evidence_reason": {
+          "description": "登记原因代码字符串（如 \"PARTIAL_DATA\"）。evidence != high 时必填。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parse": {
+          "$ref": "#/definitions/ParseQualityDto"
+        }
+      }
+    },
+    "RecordKindDto": {
+      "type": "string",
+      "enum": [
+        "interval",
+        "sample",
+        "aggregate",
+        "entity",
+        "annotation"
+      ]
+    },
+    "RecordValueDto": {
+      "description": "记录值 DTO。外部标签枚举：`{\"int\":3}` / `{\"float\":1.5}` / `{\"str\":\"x\"}` / `{\"bool\":true}` / `\"missing\"` / `\"unknown\"` / `\"unavailable\"`。 缺失保持缺失，不填 0。",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "missing",
+            "unknown",
+            "unavailable"
+          ]
+        },
+        {
+          "type": "object",
+          "required": [
+            "int"
+          ],
+          "properties": {
+            "int": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "float"
+          ],
+          "properties": {
+            "float": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "str"
+          ],
+          "properties": {
+            "str": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "bool"
+          ],
+          "properties": {
+            "bool": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "StandardRecordDto": {
+      "description": "标准记录 DTO（records/v1 投影的序列化形态）。",
+      "type": "object",
+      "required": [
+        "id",
+        "order_key",
+        "quality",
+        "scope",
+        "values",
+        "warnings"
+      ],
+      "properties": {
+        "id": {
+          "description": "64 位十六进制，必须等于 order_key.record_id。",
+          "type": "string"
+        },
+        "order_key": {
+          "$ref": "#/definitions/CanonicalOrderKeyDto"
+        },
+        "quality": {
+          "$ref": "#/definitions/QualityDto"
+        },
+        "scope": {
+          "$ref": "#/definitions/AggregationScopeDto"
+        },
+        "time": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TimePointDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "values": {
+          "description": "指标名 → 值（BTreeMap 规范排序）。",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/RecordValueDto"
+          }
+        },
+        "warnings": {
+          "description": "警告码（records/v1 正式契约，D3-F=1 于 2026-11-05 冻结；C2 语义保留）： 序列化必填，缺失即输入错误，不得以默认空数组掩盖缺失输入。",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "TimePointDto": {
+      "description": "时间点 DTO。墙上时间 value_us 为 UTC 微秒。",
+      "type": "object",
+      "required": [
+        "clock",
+        "quality",
+        "segment_id",
+        "value_us"
+      ],
+      "properties": {
+        "clock": {
+          "$ref": "#/definitions/ClockDto"
+        },
+        "quality": {
+          "$ref": "#/definitions/TimeQualityDto"
+        },
+        "segment_id": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "value_us": {
+          "type": "integer",
+          "format": "int64"
+        }
+      }
+    },
+    "TimeQualityDto": {
+      "type": "string",
+      "enum": [
+        "exact",
+        "anchored",
+        "estimated",
+        "unresolved"
+      ]
+    }
+  }
+}

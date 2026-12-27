@@ -1,0 +1,22 @@
+[package]
+name = "bh-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bh-domain = { workspace = true }
+bh-provenance = { workspace = true }
+bh-record = { workspace = true }
+bh-vendor = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }
+sha2 = { workspace = true }
+# duckdb: ADR-D1（2026-11-04 选项 2）缓议未引入；当前生产封存后端为 records.jsonl
+# （原缓议原因：需 cmake + C++ toolchain，当前 Windows 无 MSVC 环境；重启需 owner 立项）
+# duckdb = { version = "1", optional = true }
+
+[features]
+default = []
+# duckdb-backend = ["dep:duckdb"]

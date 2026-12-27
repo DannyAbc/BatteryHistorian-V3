@@ -1,0 +1,72 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ValidationReport",
+  "type": "object",
+  "required": [
+    "checks",
+    "errors",
+    "record_count",
+    "schema_version",
+    "status",
+    "warnings"
+  ],
+  "properties": {
+    "checks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/CheckEntry"
+      }
+    },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "record_count": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "schema_version": {
+      "description": "必须为 validation-report/v1。",
+      "type": "string",
+      "enum": [
+        "validation-report/v1"
+      ]
+    },
+    "status": {
+      "description": "\"valid\" / \"invalid\"；降级与警告走 warnings，不用自由文本状态。",
+      "type": "string"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "CheckEntry": {
+      "type": "object",
+      "required": [
+        "detail",
+        "name",
+        "ok"
+      ],
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

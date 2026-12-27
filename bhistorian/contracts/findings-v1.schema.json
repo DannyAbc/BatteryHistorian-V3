@@ -1,0 +1,246 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "findings-v1",
+  "description": "bhistorian 异常信号报告（findings/v1，A 类聚合值比较规则；结构化信号＋证据引用，非因果断言）",
+  "type": "object",
+  "required": [
+    "case",
+    "findings",
+    "rules",
+    "schema_version",
+    "skipped",
+    "truncated",
+    "window"
+  ],
+  "properties": {
+    "case": {
+      "description": "case 身份摘要。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/FindingsCase"
+        }
+      ]
+    },
+    "findings": {
+      "description": "异常信号（稳定序：rule_id/entity_key/metric_name/首证据 record_id；≤MAX_FINDINGS）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Finding"
+      }
+    },
+    "rules": {
+      "description": "规则声明（固定 3 项，rule_id 字典序）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/RuleDecl"
+      }
+    },
+    "schema_version": {
+      "description": "报告版本，必须为 \"findings/v1\"。",
+      "type": "string",
+      "enum": [
+        "findings/v1"
+      ]
+    },
+    "skipped": {
+      "description": "跳过规则（rule_id 字典序；前置不满足显式登记）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/SkippedRule"
+      }
+    },
+    "truncated": {
+      "description": "是否发生 findings 截断。",
+      "type": "boolean"
+    },
+    "window": {
+      "description": "观测窗口（summary 口径；仅上下文，不参与规则阈值）。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/SummaryWindow"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AggNumber": {
+      "description": "聚合数值：整数保持 i64 精确，浮点只接受有限 f64；整数/浮点混合统一转 f64。",
+      "anyOf": [
+        {
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "type": "number",
+          "format": "double"
+        }
+      ]
+    },
+    "Finding": {
+      "description": "单条异常信号（事实比较＋证据引用；不携带自由因果文本）。",
+      "type": "object",
+      "required": [
+        "entity_key",
+        "evidence_record_ids",
+        "finding_id",
+        "metric_name",
+        "nature",
+        "observed",
+        "reason_code",
+        "rule_id",
+        "threshold"
+      ],
+      "properties": {
+        "entity_key": {
+          "description": "实体键（无实体为空串）。",
+          "type": "string"
+        },
+        "evidence_record_ids": {
+          "description": "证据 record ID（canonical 序，≤FINDING_EVIDENCE_LIMIT）。",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "finding_id": {
+          "description": "确定性 ID：\"<rule_id>-<NNN>\"（稳定序内每规则 001 起）。",
+          "type": "string"
+        },
+        "metric_name": {
+          "description": "主 metric。",
+          "type": "string"
+        },
+        "nature": {
+          "description": "数据性质（一律 derived：工具确定性算法）。",
+          "type": "string"
+        },
+        "observed": {
+          "description": "观测值（记录原类型保真；派生值整型化）。",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/AggNumber"
+          }
+        },
+        "reason_code": {
+          "description": "登记原因码（DERIVED_COMPUTATION）。",
+          "type": "string"
+        },
+        "rule_id": {
+          "description": "规则 ID（登记常量）。",
+          "type": "string"
+        },
+        "threshold": {
+          "description": "applied 阈值。",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/AggNumber"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "FindingsCase": {
+      "description": "case 身份摘要（确定性）。",
+      "type": "object",
+      "required": [
+        "record_count",
+        "records_sha256"
+      ],
+      "properties": {
+        "record_count": {
+          "description": "记录数。",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "records_sha256": {
+          "description": "records.jsonl 内容 SHA-256（manifest 原样值）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuleDecl": {
+      "description": "规则声明（登记阈值随报告输出，供 AI 消费口径）。",
+      "type": "object",
+      "required": [
+        "description",
+        "rule_id",
+        "thresholds"
+      ],
+      "properties": {
+        "description": {
+          "description": "固定口径描述（启发式阈值·事实比较·非因果断言）。",
+          "type": "string"
+        },
+        "rule_id": {
+          "description": "规则 ID。",
+          "type": "string"
+        },
+        "thresholds": {
+          "description": "登记阈值常量。",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/AggNumber"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "SkippedRule": {
+      "description": "规则跳过（前置不满足；显式登记，不猜值）。",
+      "type": "object",
+      "required": [
+        "detail",
+        "reason_code",
+        "rule_id"
+      ],
+      "properties": {
+        "detail": {
+          "description": "固定模板说明（metric 名为登记常量，无自由数据文本）。",
+          "type": "string"
+        },
+        "reason_code": {
+          "description": "登记原因码（INSUFFICIENT_SAMPLES/PARTIAL_DATA）。",
+          "type": "string"
+        },
+        "rule_id": {
+          "description": "规则 ID。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SummaryWindow": {
+      "description": "summary 观测窗口（P27）：from/to 为记录时间点 min/max（微秒），axis 为时间域。 多时钟域不混算（Design §4.1）：axis=\"mixed\" 且 from/to=null；无时间记录全 null。",
+      "type": "object",
+      "properties": {
+        "axis": {
+          "description": "时间域（wall_clock/elapsed_realtime/uptime/kernel_monotonic）； 多域=\"mixed\"；无时间记录=null。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from": {
+          "description": "窗口起点（微秒；混域/无时间记录为 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "to": {
+          "description": "窗口终点（微秒；混域/无时间记录为 null）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

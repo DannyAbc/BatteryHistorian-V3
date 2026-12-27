@@ -1,0 +1,26 @@
+[package]
+name = "bh-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bh-domain = { workspace = true }
+bh-provenance = { workspace = true }
+bh-record = { workspace = true }
+bh-store = { workspace = true }
+bh-source = { workspace = true }
+bh-adapter-api = { workspace = true }
+bh-extract = { workspace = true }
+bh-vendor = { workspace = true }
+bh-checkin = { workspace = true }
+bh-history = { workspace = true }
+bh-delta = { workspace = true }
+bh-kernel = { workspace = true }
+bh-powermonitor = { workspace = true }
+bh-timelines = { workspace = true }
+bh-output = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+zip = { workspace = true }

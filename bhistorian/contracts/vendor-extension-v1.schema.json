@@ -1,0 +1,319 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "vendor-extension-v1",
+  "description": "bhistorian 厂商扩展数据契约（vendor-extension/v1，ADR-D6 选项 3；厂商产物是数据不是代码）",
+  "type": "object",
+  "required": [
+    "adapter_version",
+    "calibrated",
+    "format",
+    "nature",
+    "provenance",
+    "schema_fingerprint",
+    "series",
+    "vendor_id"
+  ],
+  "properties": {
+    "adapter_version": {
+      "description": "vendor-input 适配器版本（整数主版本语义）。",
+      "type": "string"
+    },
+    "calibrated": {
+      "description": "是否经独立校准（强制 false；ADR-D6）。",
+      "type": "boolean"
+    },
+    "format": {
+      "description": "契约版本，必须为 \"vendor-extension/v1\"。",
+      "type": "string",
+      "enum": [
+        "vendor-extension/v1"
+      ]
+    },
+    "nature": {
+      "description": "数据性质（一律 vendor_reported）。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/VendorNature"
+        }
+      ]
+    },
+    "provenance": {
+      "description": "必填 provenance。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/VendorProvenance"
+        }
+      ]
+    },
+    "schema_fingerprint": {
+      "description": "工具当前契约指纹（vendor-extension-v1.schema.json 内容 SHA-256，64 位小写 hex）。",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "series": {
+      "description": "厂商 series（非空，≤VENDOR_MAX_SERIES；metric_name 唯一）。",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/VendorSeries"
+      }
+    },
+    "vendor_id": {
+      "description": "厂商标识（稳定非空，如 huawei/xiaomi/synthetic-vendor）。",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "SourceForm": {
+      "description": "来源形态（ADR-D6：bugreport 内厂商私有 section 或随报告 sidecar 文件）。",
+      "oneOf": [
+        {
+          "description": "bugreport 内厂商私有 section（section_name 必填）。",
+          "type": "string",
+          "enum": [
+            "bugreport_section"
+          ]
+        },
+        {
+          "description": "随报告提供的 sidecar 文件。",
+          "type": "string",
+          "enum": [
+            "sidecar_file"
+          ]
+        }
+      ]
+    },
+    "VendorClock": {
+      "description": "时间域（bh-domain::time::Clock 四态词表；不同时间域不得互相替代，Design §4.1）。",
+      "oneOf": [
+        {
+          "description": "墙上时间（UTC 微秒）。",
+          "type": "string",
+          "enum": [
+            "wall_clock"
+          ]
+        },
+        {
+          "description": "Android elapsedRealtime（含深度睡眠）。",
+          "type": "string",
+          "enum": [
+            "elapsed_realtime"
+          ]
+        },
+        {
+          "description": "Android uptime（不含深度睡眠）。",
+          "type": "string",
+          "enum": [
+            "uptime"
+          ]
+        },
+        {
+          "description": "内核单调时钟。",
+          "type": "string",
+          "enum": [
+            "kernel_monotonic"
+          ]
+        }
+      ]
+    },
+    "VendorEpoch": {
+      "description": "时间纪元（固定 unix 微秒；i64，Design §4.1 L4）。",
+      "oneOf": [
+        {
+          "description": "Unix 纪元微秒（i64）。",
+          "type": "string",
+          "enum": [
+            "unix_us"
+          ]
+        }
+      ]
+    },
+    "VendorGap": {
+      "description": "缺口声明（禁填 0 冒充；reason_code 取 RegisteredReason 登记值）。",
+      "type": "object",
+      "required": [
+        "from",
+        "reason_code",
+        "to"
+      ],
+      "properties": {
+        "from": {
+          "description": "缺口起（epoch 微秒）。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "reason_code": {
+          "description": "登记原因码（RegisteredReason，禁自由文本）。",
+          "type": "string"
+        },
+        "to": {
+          "description": "缺口止（epoch 微秒）。",
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    },
+    "VendorNature": {
+      "description": "数据性质（ADR-D6：厂商一律 VendorReported；单 variant 枚举在 schema 层强制）。",
+      "oneOf": [
+        {
+          "description": "厂商提供、尚未独立校准（calibrated 强制 false）。",
+          "type": "string",
+          "enum": [
+            "vendor_reported"
+          ]
+        }
+      ]
+    },
+    "VendorProvenance": {
+      "description": "必填 provenance（ADR-D6 两层接口对外行；证据等级＝VendorReported＋指纹＋适配器版本＋样本来源）。",
+      "type": "object",
+      "required": [
+        "collected_at",
+        "sample_origin",
+        "section_name",
+        "source_form"
+      ],
+      "properties": {
+        "collected_at": {
+          "description": "采集时间（确定日期字符串；禁当前时间/随机值，Design §8.1）。",
+          "type": "string"
+        },
+        "sample_origin": {
+          "description": "样本来源（synthetic_sanitized 或真机机型标识；禁空）。",
+          "type": "string"
+        },
+        "section_name": {
+          "description": "厂商私有 section 名（source_form=bugreport_section 时必填；否则显式 null）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_form": {
+          "description": "来源形态。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/SourceForm"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "VendorSample": {
+      "description": "单个采样点（value＝声明单位下整数；禁 f64 累加，Design §14）。",
+      "type": "object",
+      "required": [
+        "t",
+        "value"
+      ],
+      "properties": {
+        "t": {
+          "description": "时间戳（epoch 微秒，i64）。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "value": {
+          "description": "值（声明单位下整数）。",
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    },
+    "VendorSeries": {
+      "description": "单条厂商 series（独立 source_id → 独立 series，ADR-D6；查询契约无需改动）。",
+      "type": "object",
+      "required": [
+        "clock",
+        "entity_ref",
+        "epoch",
+        "gaps",
+        "metric_name",
+        "reason_code",
+        "samples",
+        "unit",
+        "valid_from",
+        "valid_to"
+      ],
+      "properties": {
+        "clock": {
+          "description": "时间域。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/VendorClock"
+            }
+          ]
+        },
+        "entity_ref": {
+          "description": "实体引用（hardware:battery／package:<name>／uid:<n>）。",
+          "type": "string"
+        },
+        "epoch": {
+          "description": "时间纪元（固定 unix_us）。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/VendorEpoch"
+            }
+          ]
+        },
+        "gaps": {
+          "description": "缺口声明（可空；reason_code 登记制）。",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/VendorGap"
+          }
+        },
+        "metric_name": {
+          "description": "指标名（series_id=\"<metric_name>|<source_id>\" 确定性约定，派生非输入）。",
+          "type": "string"
+        },
+        "reason_code": {
+          "description": "series 级登记原因码（VENDOR_EXTENSION/UNCALIBRATED 等）。",
+          "type": "string"
+        },
+        "samples": {
+          "description": "采样点（非空；t 单调不减且落在有效区间）。",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/VendorSample"
+          }
+        },
+        "unit": {
+          "description": "单位（登记词表 VENDOR_UNITS）。",
+          "type": "string",
+          "enum": [
+            "uA",
+            "mA",
+            "mAh",
+            "uAh",
+            "uV",
+            "mV",
+            "mOhm",
+            "deci_celsius",
+            "percent",
+            "deci_percent",
+            "centi_percent",
+            "count",
+            "us",
+            "ms",
+            "s"
+          ]
+        },
+        "valid_from": {
+          "description": "有效区间起（epoch 微秒）。",
+          "type": "integer",
+          "format": "int64"
+        },
+        "valid_to": {
+          "description": "有效区间止（epoch 微秒；from≤to）。",
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

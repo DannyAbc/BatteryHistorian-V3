@@ -1,0 +1,14 @@
+[package]
+name = "bh-history-events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bh-domain = { workspace = true }
+bh-history = { workspace = true }
+bh-provenance = { workspace = true }
+bh-record = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }

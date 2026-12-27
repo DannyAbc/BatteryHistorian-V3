@@ -1,0 +1,42 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ExportManifest",
+  "type": "object",
+  "required": [
+    "format",
+    "ndjson_sha256",
+    "output_file",
+    "record_count",
+    "records_sha256",
+    "schema_version"
+  ],
+  "properties": {
+    "format": {
+      "description": "固定 \"ndjson\"；HTML 静态报告属 M2，未实现。",
+      "type": "string"
+    },
+    "ndjson_sha256": {
+      "type": "string"
+    },
+    "output_file": {
+      "type": "string"
+    },
+    "record_count": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "records_sha256": {
+      "description": "case 的 manifest 原样 records_sha256。",
+      "type": "string"
+    },
+    "schema_version": {
+      "description": "必须为 export-manifest/v1。",
+      "type": "string",
+      "enum": [
+        "export-manifest/v1"
+      ]
+    }
+  },
+  "additionalProperties": false
+}
