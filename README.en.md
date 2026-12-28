@@ -210,7 +210,7 @@ The script builds the Rust release binaries and Swift shell, then produces:
 
 #### Build and publish macOS packages via GitHub Actions
 
-Workflow file: `.github/workflows/release-macos.yml`. It builds **universal2 (arm64 + x86_64)** packages on GitHub-hosted `macos-14` runners and authenticates release uploads with GitHub's built-in `GITHUB_TOKEN` — no personal access token is ever shared with an AI or stored in the repo.
+Workflow file: `.github/workflows/release-macos.yml`. It builds **universal2 (arm64 + x86_64)** packages on GitHub-hosted `macos-13` (Intel x86_64 host) runners and authenticates release uploads with GitHub's built-in `GITHUB_TOKEN` — no personal access token is ever shared with an AI or stored in the repo.
 
 - **Test build (never touches Releases)**: pushing to `develop` or `main` automatically runs a `publish=false` CI test build (universal2 DMG/ZIP, checksums and synthetic smoke test) uploaded only to that workflow run's Artifacts — no GitHub Release is modified. You can also trigger it manually in `Actions → Release macOS (BH-V3) → Run workflow` with `publish=false`.
 - **Formal release (tag must already be pushed and merged into `main`)**: push a `v...` tag (for example `v0.2.0-preview`), which triggers the workflow automatically, or run it manually with `publish=true` and an existing `tag`. The workflow verifies the tag commit is an ancestor of `origin/main`, runs `cargo test -p bh-cli` plus a synthetic-bugreport CLI smoke test, then creates/updates that tag's GitHub Release with the universal2 `.dmg`, `.zip`, `SHA256SUMS.txt`, and `BUILD-INFO.json` (tags containing `-` are marked prerelease). It does not modify the existing Windows `v0.1.0-preview` release and links to it for Windows users.
