@@ -39,42 +39,133 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
       DO_PUBLISH: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+      SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish && inputs.source_ref || '' }}
+      EVENT_SHA: ${{ github.sha }}
       HAS_SIGN_CERT: ${{ secrets.MACOS_DEVELOPER_ID_CERT_P12_BASE64 != '' && secrets.MACOS_DEVELOPER_ID_CERT_PASSWORD != '' }}
       HAS_NOTARY_KEY: ${{ secrets.APPSTORE_API_KEY_P8_BASE64 != '' && secrets.APPSTORE_API_KEY_ID != '' && secrets.APPSTORE_API_ISSUER != '' }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish && inputs.source_ref || github.ref }}
+      - name: Download source archive and verify release ancestry via REST API
+        shell: bash
+        env:
+          GH_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, shutil, tarfile, time, urllib.error, urllib.parse, urllib.request
+          from pathlib import Path, PurePosixPath
 
-      - name: Validate release mode and checkout release tag
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_API_TOKEN"]
+          do_publish = os.environ["DO_PUBLISH"] == "true"
+          tag = os.environ["RELEASE_TAG"]
+          source_ref = os.environ["SOURCE_REF"]
+          event_sha = os.environ["EVENT_SHA"]
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+
+          if do_publish and not re.fullmatch(r"v[A-Za-z0-9._-]+", tag or ""):
+              raise SystemExit(f"Invalid release tag format: {tag!r}")
+
+          def api_get(path):
+              req = urllib.request.Request(
+                  "https://api.github.com" + path,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "User-Agent": "BH-V3-source-fetcher",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as resp:
+                          return json.loads(resp.read().decode("utf-8"))
+                  except urllib.error.HTTPError as exc:
+                      if exc.code in (500, 502, 503, 504) and attempt < 3:
+                          time.sleep(3 * (attempt + 1))
+                          continue
+                      raise SystemExit(f"GitHub API GET {path} failed HTTP {exc.code}: {exc.read()[:400].decode('utf-8', 'replace')}")
+                  except Exception as exc:
+                      if attempt < 3:
+                          time.sleep(3 * (attempt + 1))
+                          continue
+                      raise
+
+          if do_publish:
+              commit = api_get(f"/commits/{urllib.parse.quote(tag, safe='')}")["sha"]
+              cmp = api_get(f"/compare/{commit}...main")
+              mb = cmp.get("merge_base_commit", {}).get("sha")
+              if cmp.get("status") not in ("ahead", "identical") or mb != commit:
+                  raise SystemExit(f"Release tag {tag} ({commit}) is not an ancestor of main (status={cmp.get('status')}, merge_base={mb})")
+              print(f"Verified tag {tag} commit {commit} is merged into main")
+          else:
+              ref = source_ref or event_sha
+              commit = api_get(f"/commits/{urllib.parse.quote(ref, safe='')}")["sha"]
+              print(f"Test build mode (DO_PUBLISH=false): source commit {commit} from {ref}")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"BHV3_GIT_COMMIT={commit}\n")
+
+          tar_path = runner_temp / "source.tar.gz"
+          # codeload serves public tarballs directly without REST quota or token redirects.
+          for attempt in range(4):
+              try:
+                  req = urllib.request.Request(
+                      f"https://codeload.github.com/{repo}/tar.gz/{commit}",
+                      headers={"User-Agent": "BH-V3-source-fetcher"},
+                  )
+                  with urllib.request.urlopen(req, timeout=180) as resp, open(tar_path, "wb") as out:
+                      shutil.copyfileobj(resp, out)
+                  break
+              except Exception as exc:
+                  if attempt < 3:
+                      time.sleep(3 * (attempt + 1))
+                      continue
+                  raise SystemExit(f"Failed to download source archive: {type(exc).__name__}: {exc}")
+
+          extract_root = runner_temp / "source-extract"
+          if extract_root.exists():
+              shutil.rmtree(extract_root)
+          extract_root.mkdir(parents=True)
+
+          with tarfile.open(tar_path, "r:gz") as tf:
+              members = tf.getmembers()
+              tops = {PurePosixPath(m.name).parts[0] for m in members if PurePosixPath(m.name).parts}
+              if len(tops) != 1:
+                  raise SystemExit(f"Unexpected archive root entries: {tops}")
+              top = next(iter(tops))
+              for m in members:
+                  parts = PurePosixPath(m.name).parts
+                  if not parts or parts[0] != top or ".." in parts or PurePosixPath(m.name).is_absolute():
+                      raise SystemExit(f"Unsafe archive member path: {m.name}")
+                  if (m.issym() or m.islnk()) and (".." in PurePosixPath(m.linkname).parts or PurePosixPath(m.linkname).is_absolute()):
+                      raise SystemExit(f"Unsafe link target in archive: {m.name} -> {m.linkname}")
+              tf.extractall(extract_root)
+
+          src_dir = extract_root / top
+          workspace.mkdir(parents=True, exist_ok=True)
+          for child in list(workspace.iterdir()):
+              if child.is_dir():
+                  shutil.rmtree(child)
+              else:
+                  child.unlink()
+          for child in src_dir.iterdir():
+              dest = workspace / child.name
+              if child.is_dir() and not child.is_symlink():
+                  shutil.copytree(child, dest, symlinks=True)
+              else:
+                  shutil.copy2(child, dest, follow_symlinks=False)
+          print(f"Extracted source for {commit} into {workspace} ({len(list(workspace.iterdir()))} top-level entries)")
+          PY
+
+      - name: Validate signing secrets consistency
         shell: bash
         run: |
           set -euo pipefail
           if [ "${HAS_SIGN_CERT}" != "${HAS_NOTARY_KEY}" ]; then
-            echo "::error::Developer ID signing and notarization secrets must be configured together (all 5 secrets or none). Check MACOS_DEVELOPER_ID_CERT_* and APPSTORE_API_* secrets."
+            echo "::error::Developer ID signing and notarization secrets must be configured together (all 5 secrets or none)."
             exit 1
-          fi
-          if [ "${DO_PUBLISH}" = "true" ]; then
-            if [[ ! "${RELEASE_TAG}" =~ ^v[A-Za-z0-9._-]+$ ]]; then
-              echo "::error::Invalid release tag format '${RELEASE_TAG}'. Expected v... (letters, digits, dot, underscore, hyphen)."
-              exit 1
-            fi
-            git fetch origin main --no-tags
-            if ! git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
-              git fetch origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
-            fi
-            TAG_COMMIT="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
-            git checkout --detach "${TAG_COMMIT}"
-            if ! git merge-base --is-ancestor "${TAG_COMMIT}" origin/main; then
-              echo "::error::Tag ${RELEASE_TAG} points to ${TAG_COMMIT}, which is not merged into origin/main. Merge develop into main before releasing."
-              exit 1
-            fi
-            echo "Building formal release from tag ${RELEASE_TAG} (${TAG_COMMIT}) on main"
-          else
-            echo "Test build mode (DO_PUBLISH=false): packages will only be uploaded as GitHub Actions artifacts."
           fi
 
       - name: Prepare Rust targets and toolchain
@@ -230,43 +321,36 @@ jobs:
             --arch universal \
             --signing-mode "${SIGN_MODE}" \
             --notarized "${NOTARIZED}" \
-            --commit "$(git rev-parse HEAD)" \
+            --commit "${BHV3_GIT_COMMIT}" \
             --dist-dir dist/macos \
             --out dist/macos/RELEASE-NOTES.md
 
-      - name: Publish to GitHub Releases
+      - name: Publish to GitHub Releases via REST API
         if: env.DO_PUBLISH == 'true'
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          FLAGS=()
-          case "${RELEASE_TAG}" in
-            *-*) FLAGS+=(--prerelease) ;;
-          esac
-          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "Updating existing release ${RELEASE_TAG} (uploading assets with --clobber)"
-            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
-              --title "BH-V3 ${RELEASE_TAG} (macOS)" \
-              --notes-file dist/macos/RELEASE-NOTES.md "${FLAGS[@]}"
-          else
-            gh release create "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
-              --title "BH-V3 ${RELEASE_TAG} (macOS)" \
-              --notes-file dist/macos/RELEASE-NOTES.md "${FLAGS[@]}"
-          fi
-
+          PRERELEASE="false"
+          case "${RELEASE_TAG}" in *-*) PRERELEASE="true" ;; esac
+          VERSION="$(plutil -extract CFBundleShortVersionString raw dist/macos/BH-V3.app/Contents/Info.plist)"
           ASSET_LABEL="${RELEASE_TAG#v}"
-          gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
-            "dist/macos/BH-V3-${ASSET_LABEL}-macos-universal.dmg" \
-            "dist/macos/BH-V3-${ASSET_LABEL}-macos-universal.zip" \
-            dist/macos/SHA256SUMS.txt \
-            dist/macos/BUILD-INFO.json \
-            --clobber
+          python3 tools/github_release.py \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "${RELEASE_TAG}" \
+            --title "BH-V3 ${RELEASE_TAG} (macOS)" \
+            --notes-file dist/macos/RELEASE-NOTES.md \
+            --prerelease "${PRERELEASE}" \
+            --commit-sha "${BHV3_GIT_COMMIT}" \
+            --asset "dist/macos/BH-V3-${ASSET_LABEL}-macos-universal.dmg" \
+            --asset "dist/macos/BH-V3-${ASSET_LABEL}-macos-universal.zip" \
+            --asset dist/macos/SHA256SUMS.txt \
+            --asset dist/macos/BUILD-INFO.json
 
       - name: Upload test build artifacts (publish=false)
         if: env.DO_PUBLISH != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: BH-V3-macos-universal-test-${{ github.run_number }}
           if-no-files-found: error

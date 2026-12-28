@@ -264,7 +264,7 @@ elif [[ "$ARCH" == "x86_64" ]]; then
 fi
 python3 "$ROOT/tools/collect_third_party_licenses.py" "${LICENSE_TARGETS[@]}" --output "$APP_PATH/Contents/Resources/THIRD-PARTY-LICENSES.txt"
 
-GIT_COMMIT="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+GIT_COMMIT="${BHV3_GIT_COMMIT:-$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}"
 RELEASE_TAG="${BHV3_RELEASE_TAG:-}"
 BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 RUST_VERSION="$(rustc --version)"
