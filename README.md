@@ -68,7 +68,7 @@ BH-Restructure 是一款分析 Android `bugreport` 的电池与后台行为工�
 - `bh-report.bat`：把 bugreport 拖上去就能一键生成报告
 - `README.txt`、`BUILD-INFO.json`、`SHA256SUMS.txt` 以及 `LICENSE`、`NOTICE`
 
-macOS 和 Linux 用户可以直接从源码编译，命令见下文。
+macOS 用户可以从源码构建原生桌面 App `BH-V3.app`（见下文「方式四」与「macOS」构建小节）；Linux 用户直接源码编译后复用本机网页服务（`serve`）。
 
 ## 使用方式
 
@@ -127,6 +127,29 @@ bhistorian help report
 - 除了出 HTML，CLI 还提供记录查询（`query`）、完整性校验（`validate`）、证据反查（`evidence`）、两个 case 差分（`diff`）、单快照耗电排名（`power-use`）、多快照耗电差分（`power-window`）以及供 AI 工具读取的精简上下文包（`ai-context`）等子命令。
 - 注意 `report` / `export` 上的 `--timezone` 只传给厂商数据转换器；报告页面的时间显示始终以日志里的时区设置为准（取不到时区会明确标注按 UTC 显示）。
 
+### 方式四：macOS 原生桌面 App（BH-V3）
+
+macOS 桌面版使用原生 AppKit 窗口、左侧最近分析列表、原生拖放首页与进度页承载分析流程，报告在窗口内嵌的 WKWebView 中渲染；报告内容和自包含离线 HTML 导出与 Windows v2 报告一致。
+
+- 构建产物为 `dist/macos/BH-V3.app`（构建命令见下文「macOS」小节），双击即可运行，不需要终端或完整 Xcode 环境。
+- 首版原生界面聚焦主 bugreport `.zip` / `.txt` 分析。「附带厂商电源数据」和「附加 Kernel Trace」当前标记为**后续支持**（禁用态，说明里写明后续行为），新 GUI 任务不会附带这两类扩展输入；此前已生成的厂商报告页签不受影响。功耗仪和多快照同样不开放 GUI 入口。
+- 左侧「最近分析」与具体报告一一对应：点击行会在窗口中打开该报告（蓝色高亮表示当前查看项），窗口副标题显示对应的任务目录 ID；`＋新建分析` 回到新建页，右键支持在新窗口打开、在 Finder 中显示和删除报告副本。侧栏历史在重启 App 后从磁盘恢复。
+- **重复分析提示**：开始新分析前会流式计算主文件 SHA256，若磁盘中仍存在内容相同的已完成报告，会弹出「打开已有报告 / 仍然重新分析 / 取消」确认框；同一文件允许重复分析。被删除（侧栏删除或目录移除）且已无其他同内容副本的报告不会再触发提示。未完成的失败任务不算已有报告。
+- **任务目录命名**：`serve` 新建任务目录采用 `job-<毫秒>-<6位序号>-<日志slug>`（如 `job-1798473957123-804205-NOH_AN00_sample`），直接关联原始文件名，方便在 Finder 和终端中分辨；旧的 `job-<毫秒>-<序号>` 目录继续兼容可访问。Windows 网页服务 `serve` 同步使用这一更可读的目录命名，网页交互不变。
+- 报告页工具栏支持「导出报告…」（也可直接用页面内下载链接）、「在 Finder 中显示」和「在浏览器中打开」。外壳界面跟随系统语言（中文 / 英文），报告内部保留自带的「中文 / EN」切换。
+- 报告保存在 `~/Library/Application Support/BH-V3/reports`，运行日志在 `~/Library/Logs/BH-V3/serve.log`。关闭主窗口时服务保留在 Dock 中，点击 Dock 图标可重新打开；按 `Cmd+Q` 退出 App 会同时停止内置的 `bhistorian serve` 子进程。
+
+**CLI 完全保留**：GUI 不会替换或包装 `bhistorian` 二进制。除 App 内置二进制外，打包脚本还会输出一套可直接在终端使用的完整 CLI：
+
+```bash
+CLI=dist/macos/cli/bhistorian
+"$CLI" --help
+
+# GUI 首版未开放的外部功耗仪、多快照差分等参数在 CLI 中照常可用
+"$CLI" report --input bugreport.zip --out out-pm --power-monitor-input power_monitor.txt
+"$CLI" report --input boot1.zip --out out-multi --power-snapshot boot2.zip
+```
+
 ## 从源码构建（含 macOS）
 
 只需要 **Rust 1.90 或更高版本**（推荐用 [rustup](https://rustup.rs/) 安装）和系统自带编译/链接工具。依赖都是纯 Rust crate，不依赖 OpenSSL、DuckDB 或 C++ 库。
@@ -167,7 +190,66 @@ bhistorian help report
    ./target/release/bhistorian serve --port 9999
    ```
 
-> 说明：仓库的 `.cargo/config.toml` 只针对 `x86_64-pc-windows-gnu` 配置了链接器，对 macOS 默认目标没有影响。如果你从 GitHub 网页点了 "Download ZIP"，解压后同样进入其中的 `bhistorian/` 目录执行上面的 `cargo build` 即可。
+> 说明：macOS 默认目标不依赖任何特殊链接器配置。如果你从 GitHub 网页点了 "Download ZIP"，解压后同样进入其中的 `bhistorian/` 目录执行上面的 `cargo build` 即可。
+
+#### 构建 BH-V3.app 桌面版（不需要完整 Xcode）
+
+只需要 **Xcode Command Line Tools**（提供 `swiftc`、macOS SDK、`codesign`、`lipo` 等）和 **Rust ≥ 1.90**，不需要下载完整 Xcode。在仓库根目录执行：
+
+```bash
+bash tools/build_macos_app.sh
+```
+
+默认构建脚本会编译 Rust release 二进制和 Swift 外壳，并输出：
+
+- `dist/macos/BH-V3.app`：Apple Silicon（或当前主机架构）的 macOS 桌面 App，默认做本机 ad-hoc 签名并校验通过。
+- `dist/macos/cli/`：与 App 内一致的 `bhistorian` 与 `bh-vendor-convert` 独立 CLI（两者放在同目录，终端直接可用全部子命令）。
+- `dist/macos/BH-V3-<版本>-macos-<架构>.zip`（App 压缩包）、`SHA256SUMS.txt` 和 `BUILD-INFO.json`。
+- 加 `--dmg` 还会生成带 `Applications` 拖拽快捷方式、中英双语文档 `README-macOS.txt` 以及 `LICENSE`/`NOTICE`/`THIRD-PARTY-LICENSES.txt` 的 DMG 安装镜像。
+
+#### 通过 GitHub Actions 构建与发布 macOS 包
+
+仓库工作流为 `.github/workflows/release-macos.yml`，在 GitHub 托管的 `macos-14`（Apple Silicon）runner 上构建 **universal2（arm64 + x86_64）** 包，只使用 GitHub 自动注入的 `GITHUB_TOKEN`，不需要把个人 Access Token 发给任何人或写入仓库。
+
+- **测试构建（不碰 Releases）**：推送到 `develop` 或 `main` 分支会自动触发 `publish=false` 的 CI 测试构建，生成 universal2 DMG/ZIP、校验文件和冒烟测试，只上传到该次运行的 Artifacts，不修改任何 GitHub Release。也可在网页 `Actions → Release macOS (BH-V3) → Run workflow` 手动触发并保持 `publish=false`。
+- **正式发布（要求 tag 已推送且 commit 已合入 `main`）**：
+  - 推送一个 `v...` 格式的 tag（例如 `v0.2.0-preview`），tag push 会自动触发正式发布；或在 Actions 页面手动运行时设 `publish=true` 并填入已存在的 `tag`。
+  - 工作流会校验 tag 对应提交确实在 `origin/main` 历史中、跑 `cargo test -p bh-cli` 和真实合成日志报告冒烟，然后把 universal2 的 `.dmg`、`.zip`、`SHA256SUMS.txt`、`BUILD-INFO.json` 上传/更新到该 tag 对应的 GitHub Release（tag 名含 `-` 时自动标记为 prerelease），并自动生成带下载链接的 Release Notes。
+  - 仅 macOS 资产发布不会改变 `v0.1.0-preview` 的旧 Windows 二进制；生成的说明里会给 Windows 用户附上旧预览版链接。
+- **签名模式自动切换**：
+  - 未配置签名 secrets：输出 ad-hoc 签名的预览二进制，双语文档 `README-macOS.txt`（DMG 内）与双语 Release Notes 都会分别给出 `Open Anyway`（「仍要打开」）和针对整个 `.app` 递归的 `xattr -dr com.apple.quarantine` 放行指引。
+  - 已配置完整 5 个 secrets：自动导入临时钥匙串做 Developer ID 签名，并用 App Store Connect API Key 完成公证和 staple（测试与正式模式均生效）。secrets 名称：
+    - `MACOS_DEVELOPER_ID_CERT_P12_BASE64`（Developer ID `.p12` 证书的 base64）
+    - `MACOS_DEVELOPER_ID_CERT_PASSWORD`（导出 p12 时的密码）
+    - `APPSTORE_API_KEY_P8_BASE64`（App Store Connect API 私钥 `.p8` 文件的 base64）
+    - `APPSTORE_API_KEY_ID`（Key ID）
+    - `APPSTORE_API_ISSUER`（Issuer ID）
+    这 5 个 secrets 必须全配或全不配（在 GitHub 网页 Settings → Secrets and variables → Actions 录入），漏配会明确报错，不会悄悄降级成未签名包。
+
+常用参数：
+
+```bash
+# 已编译过 Rust，只改 Swift 外壳时加快重打包
+bash tools/build_macos_app.sh --skip-rust-build
+
+# Intel Mac 单架构（交叉编译需先 rustup target add x86_64-apple-darwin）
+bash tools/build_macos_app.sh --arch x86_64
+
+# arm64 + x86_64 通用包（脚本会检查 Rust target，不会自动下载缺失组件）
+rustup target add x86_64-apple-darwin
+bash tools/build_macos_app.sh --universal
+
+# 正式 Developer ID 签名 + 公证 + staple（需本机已配置证书与 notarytool keychain profile）
+bash tools/build_macos_app.sh \
+  --identity "Developer ID Application: Your Name (TEAMID)" \
+  --notarize-profile "your-notary-profile"
+```
+
+> 本机 ad-hoc 签名的包发给别人下载时，对方的 Gatekeeper 仍可能拦截；对外正式分发请使用 Developer ID 证书与公证参数，或自行为 zip/DMG 签名公证。`notarytool` 与 `stapler` 在命令行工具链中已提供。
+
+#### 跨平台开发约定
+
+平台差异使用平行目录区分（macOS 原生壳在 `macos/`，共享 Rust 核心在 `bhistorian/`，Windows 现有脚本与网页入口保持不变，Linux 复用 `serve`）。Git 只使用 `main`（稳定发版）和 `develop`（日常开发）两个分支，日常开发直接在 `develop` 上进行，未经明确要求不创建 `feat/*`、`fix/*` 或平台分支；发版时从 `develop` 合入 `main` 并在 `main` 上打 tag。完整规则（包括 CLI 契约、许可证与发布安全约束）写在根目录 [`AGENTS.md`](AGENTS.md)，AI 编程助手与贡献者都必须遵守。
 
 ### Windows 源码构建
 

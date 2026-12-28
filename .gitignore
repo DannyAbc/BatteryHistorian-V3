@@ -4,6 +4,9 @@ target/
 # Local web server default output
 bh-web-reports/
 
+# Desktop build outputs
+dist/
+
 # Python cache
 __pycache__/
 *.py[cod]

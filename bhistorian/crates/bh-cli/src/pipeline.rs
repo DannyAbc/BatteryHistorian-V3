@@ -942,6 +942,7 @@ pub(crate) fn cmd_report(args: &[String]) -> Result<ExitCode, String> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn file_url_percent_encodes_and_uses_slashes() {
         let u = path_to_file_url(Path::new("D:/a b/中文 report.html"));

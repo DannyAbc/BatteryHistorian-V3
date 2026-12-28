@@ -56,6 +56,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 3. Rust dependencies
 --------------------
 Rust third-party crates (serde, serde_json, zip, chrono, chrono-tz, sha2,
-schemars, proptest and their transitive dependencies) remain under their
-respective licenses (MIT / Apache-2.0 and compatible terms). Their license
-texts are available from their respective crate distributions.
+schemars and their non-dev transitive dependencies) remain under their
+respective licenses (MIT / Apache-2.0, BSD, Unicode-3.0, Zlib, Unlicense and
+compatible terms). Their copyright and license texts are collected and
+bundled in the accompanying THIRD-PARTY-LICENSES.txt file in binary releases.

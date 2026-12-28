@@ -1,4 +1,5 @@
 //! 本机网页服务（`bhistorian serve`）：纯 `std::net` HTTP/1.1，不引入额外外部 crate。
+//! 修改说明（Apache-2.0 §4(b)）：任务 job_id 扩展支持日志主体 slug，并保留旧两段数字格式兼容。
 //!
 //! 安全默认值：绑定 127.0.0.1、128 位随机 token、Cookie（HttpOnly + SameSite=Strict）或 `?t=` 鉴权、
 //! Host 白名单（防 DNS rebinding）、POST 强制 `X-BH-Token` 自定义头并校验 Origin（防 CSRF）、
@@ -175,10 +176,21 @@ pub(crate) fn is_valid_job_id(id: &str) -> bool {
         return false;
     };
     let parts: Vec<&str> = rest.split('-').collect();
+    if !(parts.len() == 2 || parts.len() == 3) {
+        return false;
+    }
+    if !parts[..2]
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
     parts.len() == 2
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        || !parts[2].is_empty()
+            && parts[2].len() <= 20
+            && parts[2]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn is_valid_upload_id(id: &str) -> bool {
@@ -1032,19 +1044,61 @@ fn copy_into_dir(src: &Path, dst_dir: &Path, file_name: &str) -> io::Result<Path
     Ok(dst)
 }
 
-fn new_job_id(out_dir: &Path) -> String {
+fn job_slug_from_source_name(source_name: &str) -> String {
+    let base = source_name.rsplit(['/', '\\']).next().unwrap_or(source_name);
+    let stem = Path::new(base)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| base.to_string());
+    let stem_trimmed = stem.trim();
+    let lower = stem_trimmed.to_ascii_lowercase();
+    let without_prefix = if let Some(rest) = lower.strip_prefix("bugreport-") {
+        &stem_trimmed[stem_trimmed.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("bugreport_") {
+        &stem_trimmed[stem_trimmed.len() - rest.len()..]
+    } else {
+        stem_trimmed
+    };
+
+    let mut slug = String::with_capacity(20);
+    let mut last_underscore = true;
+    for b in without_prefix.bytes() {
+        if slug.len() >= 20 {
+            break;
+        }
+        let ch = if b.is_ascii_alphanumeric() { b } else { b'_' };
+        if ch == b'_' {
+            if last_underscore {
+                continue;
+            }
+            last_underscore = true;
+        } else {
+            last_underscore = false;
+        }
+        slug.push(ch as char);
+    }
+    let trimmed = slug.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "report".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn new_job_id(out_dir: &Path, source_name: &str) -> String {
+    let slug = job_slug_from_source_name(source_name);
     for _ in 0..32 {
         let rand_suffix: u32 = {
             let h = random_hex(4);
             u32::from_str_radix(&h, 16).unwrap_or(0) % 1_000_000
         };
-        let cand = format!("job-{}-{rand_suffix}", now_millis());
+        let cand = format!("job-{}-{rand_suffix:06}-{slug}", now_millis());
         if !out_dir.join(&cand).exists() {
             return cand;
         }
     }
     format!(
-        "job-{}-{:06}",
+        "job-{}-{:06}-{slug}",
         now_millis(),
         (now_millis() % 1_000_000) as u32
     )
@@ -1159,7 +1213,7 @@ fn handle_start_job(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<AppSt
     let main_src = upload_payload_path(state, &body.main_upload).unwrap();
     let main_orig_name = upload_display_name(state, &body.main_upload);
 
-    let job_id = new_job_id(&state.out_dir);
+    let job_id = new_job_id(&state.out_dir, &main_orig_name);
     let job_dir = state.out_dir.join(&job_id);
     let input_dir = job_dir.join("input");
     if let Err(e) = fs::create_dir_all(&input_dir) {
@@ -2321,6 +2375,11 @@ mod tests {
     #[test]
     fn id_and_host_and_origin_guards() {
         assert!(is_valid_job_id("job-1766851200000-42"));
+        assert!(is_valid_job_id("job-1766851200000-000042-NOH_AN00"));
+        assert!(!is_valid_job_id("job-1766851200000-000042-"));
+        assert!(!is_valid_job_id("job-1766851200000-000042-bad-slug"));
+        assert!(!is_valid_job_id("job-1766851200000-000042-../../etc"));
+        assert!(!is_valid_job_id("job-1766851200000-000042-THIS_SLUG_IS_WAY_TOO_LONG"));
         assert!(!is_valid_job_id("job-1"));
         assert!(!is_valid_job_id("../job-1-2"));
         assert!(!is_valid_job_id("job-1-2/report.html"));
@@ -2345,6 +2404,14 @@ mod tests {
         assert_eq!(safe_main_fs_name("../../evil:ads.zip"), "evil_ads.zip");
         assert_eq!(safe_main_fs_name("CON.zip"), "f_CON.zip");
         assert_eq!(safe_main_fs_name("bugreport-NOH.zip"), "bugreport-NOH.zip");
+        assert_eq!(job_slug_from_source_name("bugreport-NOH-AN00.zip"), "NOH_AN00");
+        assert_eq!(job_slug_from_source_name("../../evil name!.zip"), "evil_name");
+        assert_eq!(job_slug_from_source_name("报告.txt"), "report");
+        assert_eq!(job_slug_from_source_name("bugreport-very-long-device-name-2026.zip").chars().count(), 20);
+        let generated = new_job_id(Path::new("/nonexistent-bh-job-id-test"), "bugreport-NOH-AN00-HUAWEINOH-2026.zip");
+        assert!(is_valid_job_id(&generated), "{generated}");
+        assert!(generated.contains("NOH_AN00"), "{generated}");
+        assert!(generated.len() <= 48, "{generated}");
         assert!(!safe_main_fs_name("..").contains(".."));
 
         let q = parse_query("t=abc&name=bugreport%2B1%20x.zip");

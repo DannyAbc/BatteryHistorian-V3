@@ -68,7 +68,7 @@ The zip contains:
 - `bh-report.bat` — drag-and-drop one-click report script
 - `README.txt`, `BUILD-INFO.json`, `SHA256SUMS.txt`, `LICENSE`, and `NOTICE`
 
-For macOS and Linux, build from source (takes a few minutes on a normal machine).
+macOS users can build a native desktop app, `BH-V3.app`, from source (see "4. macOS native desktop app" and the macOS build section below). Linux users can build from source and reuse the local web UI (`serve`).
 
 ## Usage
 
@@ -128,6 +128,29 @@ Good to know:
 - Other useful CLI subcommands include `query` (timeline viewport queries), `validate` (case integrity check), `evidence` (look up backing records), `diff` (compare two sealed cases), `power-use` (per-app estimated mAh since last charge), `power-window` (multi-snapshot deltas), and `ai-context` (a bounded JSON summary sized for LLM prompts).
 - `--timezone` on `report`/`export` is passed only to the vendor converter. Timeline and report times always follow the timezone recorded in the log, with an explicit label if it falls back to UTC.
 
+### 4. macOS native desktop app (BH-V3)
+
+The macOS desktop app wraps the existing v2 report in a native AppKit window with a native drop-zone home screen, stage-based progress view, and recent-analysis sidebar. Reports render in WKWebView and export as the exact same self-contained HTML used on Windows.
+
+- Output app: `dist/macos/BH-V3.app` (build command in the macOS section below). Double-click to run; no Terminal or full Xcode needed at runtime.
+- The current desktop GUI focuses on the main bugreport `.zip` / `.txt`. "Include vendor power data" and "Attach Kernel Trace" are shown disabled with a "Coming soon" badge and planned-behavior hints; new GUI jobs do not attach either input (`vendor=false`). Previously generated reports with a Vendor tab are unaffected. Power Monitor and multi-snapshot overlays remain CLI-only.
+- Sidebar entries map one-to-one to their reports: clicking a row opens that report (the highlighted row tracks the visible report), and the window subtitle shows the matching job directory ID. "New Analysis" returns to the home screen; the context menu offers open in new window, reveal in Finder, and delete. History is rebuilt from disk across app restarts.
+- **Duplicate-analysis prompt**: before a new job starts, the app computes the main file's SHA256 incrementally. If a completed report with identical content still exists on disk, a dialog offers "Open Existing Report / Analyze Again / Cancel". Re-analysis is allowed; deleting all matching copies removes the prompt. Failed/uncompleted jobs are ignored.
+- **Task folder names**: `serve` creates job folders as `job-<epochMs>-<6-digit-seq>-<source-slug>` (e.g. `job-1798473957123-804205-NOH_AN00_sample`) so folders in Finder/Terminal are recognizable. Legacy `job-<digits>-<digits>` folders remain valid. Windows `serve` uses the same more readable naming; its web workflow is unchanged.
+- Toolbar actions cover exporting the self-contained HTML, revealing reports in Finder, and opening the live report in your default browser. Shell labels follow the macOS system language (Chinese/English), while reports keep their built-in `中文 / EN` switch.
+- Reports are stored in `~/Library/Application Support/BH-V3/reports` and logs in `~/Library/Logs/BH-V3/serve.log`. Closing the main window keeps the local service alive in the Dock (click the Dock icon to reopen). `Cmd+Q` quits the app and stops its embedded `bhistorian serve` child process.
+
+**Full CLI preserved:** the GUI never replaces or wraps `bhistorian`. Alongside the binary embedded in `.app`, the build script exports a ready-to-run CLI pair in `dist/macos/cli/`:
+
+```bash
+CLI=dist/macos/cli/bhistorian
+"$CLI" --help
+
+# Overlays omitted from the GUI are still fully supported by the CLI:
+"$CLI" report --input bugreport.zip --out out-pm --power-monitor-input power_monitor.txt
+"$CLI" report --input boot1.zip --out out-multi --power-snapshot boot2.zip
+```
+
 ## Build from source (including macOS)
 
 Requires **Rust 1.90+** (install via [rustup](https://rustup.rs/)) and a native C linker. Dependencies are pure Rust — no OpenSSL, DuckDB, or C++ toolchain libraries are required.
@@ -168,7 +191,57 @@ Requires **Rust 1.90+** (install via [rustup](https://rustup.rs/)) and a native 
    ./target/release/bhistorian serve --port 9999
    ```
 
-> Note: `.cargo/config.toml` only configures a linker for the `x86_64-pc-windows-gnu` target and does not affect macOS builds. If you downloaded a "Source code (zip)" archive from GitHub, unzip it and run the same `cargo build` inside its `bhistorian/` directory.
+> Note: macOS default targets do not rely on any special linker configuration. If you downloaded a "Source code (zip)" archive from GitHub, unzip it and run the same `cargo build` inside its `bhistorian/` directory.
+
+#### Build the BH-V3.app desktop bundle (no full Xcode required)
+
+All you need is **Xcode Command Line Tools** (providing `swiftc`, the macOS SDK, `codesign`, `lipo`, etc.) and **Rust 1.90+** — downloading full Xcode is unnecessary. From the repository root run:
+
+```bash
+bash tools/build_macos_app.sh
+```
+
+The script builds the Rust release binaries and Swift shell, then produces:
+
+- `dist/macos/BH-V3.app` — macOS desktop app for Apple Silicon (or the host architecture), ad-hoc signed and verified for local use.
+- `dist/macos/cli/` — standalone `bhistorian` and `bh-vendor-convert` in the same directory, exposing every CLI subcommand unchanged.
+- `dist/macos/BH-V3-<version>-macos-<arch>.zip` (app archive), `SHA256SUMS.txt`, and `BUILD-INFO.json`.
+- With `--dmg`, also creates a DMG containing an `Applications` shortcut, a bilingual plain-text `README-macOS.txt`, `LICENSE`, `NOTICE`, and `THIRD-PARTY-LICENSES.txt`.
+
+#### Build and publish macOS packages via GitHub Actions
+
+Workflow file: `.github/workflows/release-macos.yml`. It builds **universal2 (arm64 + x86_64)** packages on GitHub-hosted `macos-14` runners and authenticates release uploads with GitHub's built-in `GITHUB_TOKEN` — no personal access token is ever shared with an AI or stored in the repo.
+
+- **Test build (never touches Releases)**: pushing to `develop` or `main` automatically runs a `publish=false` CI test build (universal2 DMG/ZIP, checksums and synthetic smoke test) uploaded only to that workflow run's Artifacts — no GitHub Release is modified. You can also trigger it manually in `Actions → Release macOS (BH-V3) → Run workflow` with `publish=false`.
+- **Formal release (tag must already be pushed and merged into `main`)**: push a `v...` tag (for example `v0.2.0-preview`), which triggers the workflow automatically, or run it manually with `publish=true` and an existing `tag`. The workflow verifies the tag commit is an ancestor of `origin/main`, runs `cargo test -p bh-cli` plus a synthetic-bugreport CLI smoke test, then creates/updates that tag's GitHub Release with the universal2 `.dmg`, `.zip`, `SHA256SUMS.txt`, and `BUILD-INFO.json` (tags containing `-` are marked prerelease). It does not modify the existing Windows `v0.1.0-preview` release and links to it for Windows users.
+- **Automatic signing modes**:
+  - Without signing secrets: builds an ad-hoc-signed preview with bilingual English/Chinese Release Notes and a `README-macOS.txt` DMG document explaining both "Open Anyway" and the recursive `xattr -dr com.apple.quarantine` command for the app bundle (covering embedded helper binaries).
+  - With all 5 Developer ID/notary secrets: imports the certificate into a temporary keychain, performs Developer ID signing plus App Store Connect API-key notarization and stapling. Configure all five in GitHub `Settings → Secrets and variables → Actions` (`MACOS_DEVELOPER_ID_CERT_P12_BASE64`, `MACOS_DEVELOPER_ID_CERT_PASSWORD`, `APPSTORE_API_KEY_P8_BASE64`, `APPSTORE_API_KEY_ID`, `APPSTORE_API_ISSUER`). Partial configuration fails fast rather than silently shipping an unnotarized binary.
+
+Common options:
+
+```bash
+# Re-bundle after editing only the Swift shell
+bash tools/build_macos_app.sh --skip-rust-build
+
+# Intel single-architecture build (cross builds need: rustup target add x86_64-apple-darwin)
+bash tools/build_macos_app.sh --arch x86_64
+
+# Universal2 (arm64 + x86_64); the script checks targets and never auto-downloads them
+rustup target add x86_64-apple-darwin
+bash tools/build_macos_app.sh --universal
+
+# Developer ID signing + Apple notarization + stapling (certificate and keychain profile required)
+bash tools/build_macos_app.sh \
+  --identity "Developer ID Application: Your Name (TEAMID)" \
+  --notarize-profile "your-notary-profile"
+```
+
+> Locally ad-hoc-signed archives downloaded on another Mac can still be blocked by Gatekeeper. Use a Developer ID identity and notarization for external distribution; `notarytool` and `stapler` ship in the Command Line Tools.
+
+#### Cross-platform development rules
+
+Platform differences live in parallel directories (`macos/` for the macOS native shell, `bhistorian/` for the shared Rust core, existing Windows scripts/browser pages unchanged, Linux reusing `serve`). Git uses only two branches: `develop` (day-to-day development, where work happens directly) and `main` (stable releases; merge `develop` into `main` and tag on `main`). No `feat/*`, `fix/*` or platform branches unless explicitly requested. See [`AGENTS.md`](AGENTS.md) for the full rules (including CLI compatibility, licensing and release security) enforced for AI agents and contributors.
 
 ### Windows (source)
 
