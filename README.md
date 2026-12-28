@@ -209,7 +209,7 @@ bash tools/build_macos_app.sh
 
 #### 通过 GitHub Actions 构建与发布 macOS 包
 
-仓库工作流为 `.github/workflows/release-macos.yml`，在 GitHub 托管的 `macos-13`（Intel x86_64）runner 上交叉/原生编译 **universal2（arm64 + x86_64）** 包，只使用 GitHub 自动注入的 `GITHUB_TOKEN`，不需要把个人 Access Token 发给任何人或写入仓库。
+仓库工作流为 `.github/workflows/release-macos.yml`，在 GitHub 托管的 `macos-15`（Apple Silicon arm64）runner 上原生与交叉编译 **universal2（arm64 + x86_64）** 包，只使用 GitHub 自动注入的 `GITHUB_TOKEN`，不需要把个人 Access Token 发给任何人或写入仓库。
 
 - **测试构建（不碰 Releases）**：推送到 `develop` 或 `main` 分支会自动触发 `publish=false` 的 CI 测试构建，生成 universal2 DMG/ZIP、校验文件和冒烟测试，只上传到该次运行的 Artifacts，不修改任何 GitHub Release。也可在网页 `Actions → Release macOS (BH-V3) → Run workflow` 手动触发并保持 `publish=false`。
 - **正式发布（要求 tag 已推送且 commit 已合入 `main`）**：
