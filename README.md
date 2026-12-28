@@ -1,130 +1,187 @@
 # BH-Restructure（bhistorian）
 
-Android Battery Historian 兼容电池与后台行为分析工具的 Rust 实现，并在此基础上提供更现代的报告界面与厂商扩展数据接口。
+[English README](README.en.md)
 
-- **输入**：Android `bugreport` 压缩包（`.zip`）、主文本文件（`.txt`）或解包目录；可选叠加外部功耗仪日志、内核跟踪、多快照差分与厂商私有电源数据 sidecar。
-- **输出**：离线自包含单文件 HTML 报告（内嵌全部样式、脚本、图表与数据，现代浏览器双击即可离线查看，不访问外部网络）。
-- **隐私**：解析、转换、封存与报告生成全部在本机完成，不向任何外部服务器上传日志。生成的报告和原始 bugreport 可能含设备标识、应用包名等信息，对外转发前请自行确认脱敏要求。
-- **许可证**：Apache License 2.0（见 [LICENSE](LICENSE) 与第三方声明 [NOTICE](NOTICE)）。
+BH-Restructure 是一款分析 Android `bugreport` 的电池与后台行为工具。它用 Rust 重新实现了 Battery Historian 的核心解析和时间轴体验，并针对 Android 12 及以上设备补上了新的耗电分析视角和后台指标。
 
-## 预编译版本下载
+所有解析和报告生成都在你自己的电脑上完成，不会把日志上传到任何服务器。分析结果是**一个自包含的 HTML 文件**：图表、脚本、样式和数据全部打包在里面，用现代浏览器双击就能打开，发给同事后不需要装任何环境。
 
-- 当前发布的预编译二进制**仅提供 Windows 10 / 11 x64 版本**：在 GitHub Releases 下载标签 `v0.1.0-preview` 对应的 `bhistorian-v0.1.0-preview-win-x64.zip`（附 `.sha256` 校验文件）。解压即可运行，无需安装 Rust 或 VC++ 运行库。
-- 压缩包内含：`bhistorian.exe`、`bh-vendor-convert.exe`（双击网页版 `bh-web.bat`、拖拽一键报告 `bh-report.bat`）、三份 `docs/` 文档、`LICENSE`、`NOTICE` 与 `SHA256SUMS.txt`。
-- macOS / Linux 本次发布不提供预编译二进制，可按下方「从源码构建」自行编译。
+- **许可证**：Apache License 2.0（见 [LICENSE](LICENSE) 和第三方声明 [NOTICE](NOTICE)）。
+- **隐私提醒**：报告和原始 bugreport 一样，可能包含设备型号、包名、唤醒锁名称等信息。对外转发前请按团队要求确认是否需要脱敏。
 
-## 界面与工具特点（华为 NOH-AN00 真机报告实测截图）
+## 工具特点
 
-以下截图来自华为 NOH-AN00（Android 12 / BatteryStats v35）一次约 6 小时 48 分观测窗口的 v2 报告，展示本工具的主要特点：
+- **面向现代 Android，也保留 BH 经典视图**
+  除了 Battery History 泳道、系统与应用统计等经典内容，还能解析 Android 12 及以后新增的聚合唤醒锁（AWL）、CPU 频率驻留（CTF）、前台服务（FGS）、WiFi 组播锁（WMCT）、Job 停止原因诊断（JBC）以及 Job 配对记录。主力适配 Android 12–16（checkin `vers` 35/36，这里的 `vers` 是 checkin 格式版本，不是系统 API 版本号）。
 
-1. **设备与电池状态一览，口径来源写清楚**：设备/ROM/电池/内存/存储分块展示；厂商 SOH 提示、系统健康状态码（`health`）与 BatteryStats 学习容量分开标注，估算值与实测值不混淆，异常偏低的学习容量直接写明原因提示而不当作容量结论。
+- **自动找出掉电时段，而不是只给一堆累计总数**
+  根据库仑计读数把一次观测拆成若干段放电窗口，在一张概览图里按真实时间比例展示。点任意时段即可展开看掉电曲线、亮屏区间，以及这段时间里的持锁、Job、唤醒原因等线索。
+
+- **实测、模型估算和厂商上报分开放**
+  系统通过 `power_profile` 算出来的 per-app mAh 属于模型估算，库仑计端点差属于设备读数，厂商私有日志属于厂商自报——界面会明确标注它们的来源，不会混在一起相加，也不会把“自充电以来累计值”硬摊到半小时时段里。某段数据缺失时会直接说明原因，而不是填一个误导性的 `0`。
+
+- **熟悉的 BH 互动时间轴**
+  支持 Battery History 泳道、Battery Level 叠加曲线、滚轮/拖拽缩放、`Restrict domain` 时间范围预设、`Show bars` 开关、应用筛选（Choose an application）和 Overlay 变化速率（RoC）视图，时间统一按日志里的报告时区显示。
+
+- **中英双语、离线自包含**
+  报告默认中文，右下角有「中文 / EN」按钮可以随时切换。时间轴里的原始交互控件和原始字段名保留英文，方便对照源码和日志。
+
+- **厂商私有电源数据可以单独附加展示**
+  附带一个独立的小程序 `bh-vendor-convert`，会自动探测日志里有没有可识别的厂商电源数据（目前内置支持小米 MCA 充电私有归档格式）。识别成功就单独开一个 `Vendor` 页签展示曲线，识别不到或转换出错都不影响主报告；你也可以通过 `vendor-extension/v1` JSON 数据格式接入自己的厂商数据。
+
+## 界面预览（华为 NOH-AN00 真机实测）
+
+以下截图来自一份约 6 小时 48 分观测窗口的报告（Android 12 / BatteryStats v35）。
+
+1. **Summary：设备与电池状态一览**
+   设备、系统、电池、内存、存储集中展示；系统健康状态、厂商自报提示和 BatteryStats 学习容量分开标注，估算和实测不混在一起。
    ![设备与电池信息](docs/images/01-summary-device-battery.png)
-2. **多段放电时段自动拆解与一图总览**：按库仑计端点把一次日志拆成多个非充电放电时段（充电主导段默认折叠可勾选显示）；顶部一图按真实时间比例画出各段色条与编号 `#k`，下方卡片标题直接给出时段、掉电 mAh、SOC 变化、亮屏占比与观测质量徽标，默认折叠保持清爽。
+
+2. **耗电洞察：多段放电时段一图总览**
+   上方色条按时间比例画出各段放电窗口，编号 `#k` 和下方卡片一一对应。卡片标题直接给出时段、掉电 mAh、SOC 变化和亮屏占比，默认折叠，页面保持清爽。
    ![多段耗电概览与时段卡片](docs/images/02-power-overview.png)
-3. **点开时段卡看曲线、归因与上下文证据**：展开单卡可见窗口累计掉电曲线（顶部红条标示亮屏区间）、窗口内应用活动排名（持锁时长/覆盖率/Job/唤醒/白名单）与「为什么耗电」上下文（锁名 Top5、唤醒原因 Top5、充电重叠与样本中位数间隔）。不把单快照累计 mAh 硬摊成时段 per-app mAh，口径不足时明确显示「—」。
+
+3. **展开单段：看曲线、看归因、看上下文**
+   展开后可以看到窗口累计掉电曲线（顶部红条为亮屏区间）、窗口内的应用活动排名，以及锁名 Top5、唤醒原因 Top5 等上下文证据。
    ![展开时段卡看归因](docs/images/03-power-card-expanded.png)
-4. **类 Battery Historian 的互动时间轴**：提供 Battery History 泳道、Battery Level Overlay 曲线、横轴缩放/拖拽与 `Restrict domain` 预设、`Show bars` 开关、`Choose an application` 应用筛选与 Overlay 速率（RoC）视图；按报告时区固定显示，全时间域数据内嵌可离线查看。
+
+4. **Timeline：类 Battery Historian 互动时间轴**
+   泳道、电量叠加、缩放拖拽、`Restrict domain` 预设、`Show bars`、应用选择和 Overlay 速率视图都可以离线使用。
    ![互动时间轴](docs/images/04-timeline.png)
-5. **唤醒锁与多维行为面板对齐易读**：AWL 非零持锁时长 Top 10 采用同尺寸左侧条形卡与右侧明细表并排呈现，行高与字号对齐；另提供任务与 FGS、异常信号（启发式事实比较，明确标注非因果断言）、CPU 频率、能力与序列等面板。
+
+5. **唤醒与组播锁等专项面板**
+   AWL 持锁 Top 10 用条形图和明细表并排展示，另有任务与 FGS、异常信号、CPU 频率等面板。异常信号是固定阈值下的事实比对，用来提示排查方向，不直接下因果结论。
    ![唤醒与组播锁面板](docs/images/05-awl.png)
-6. **中英双语一键切换与离线自包含**：报告默认中文，右下角固定「中文 / EN」按钮即时切换界面文案（原始审计字段按契约保留原文）。单文件 HTML 内嵌全部脚本、样式与数据，无外部网络请求，拷到任意电脑双击即可离线查看。
+
+6. **一键切换英文界面**
+   界面文案、按钮、表头和图表标签都会切到英文，方便国际团队沟通。
    ![英文界面](docs/images/06-power-en.png)
 
-## 仓库结构
+## 下载与运行
 
-- `bhistorian/`：Rust Cargo workspace。
-  - `crates/bh-cli`：主程序二进制 `bhistorian`（含 `serve`、`report`、`analyze`、`export` 等子命令）。
-  - `crates/bh-vendor-convert`：独立参考转换器二进制 `bh-vendor-convert`（将已知厂商私有电源日志转换为 `vendor-extension/v1` sidecar）。
-  - `contracts/`：JSON Schema 接口契约（部分 schema 在编译期内嵌并计算 SHA-256 指纹，属于源码构建必需文件）。
-- `docs/`：正式使用与开发文档。
-- `tools/`：Windows 一键脚本（`bh-report.cmd` / `bh-report.ps1`）与 Windows 预览 zip 打包脚本（`build_preview.py`）。
+预编译版本面向 **Windows 10 / 11 x64**：在 GitHub Releases 页面下载 `v0.1.0-preview` 对应的 `bhistorian-v0.1.0-preview-win-x64.zip`（同目录附 `.sha256` 校验文件）。解压即可运行，不需要安装 Rust、Python、Node 或 VC++ 运行库。
 
-> 编译产物目录 `target/` 与测试数据目录不进入本仓库；日常构建请执行 `cargo build --release`。
+压缩包里主要有：
+- `bhistorian.exe`：主程序（包含网页服务、命令行分析和全部导出功能）
+- `bh-vendor-convert.exe`：厂商电源数据转换小程序（建议和主程序放在同一目录）
+- `bh-web.bat`：双击启动网页版
+- `bh-report.bat`：把 bugreport 拖上去就能一键生成报告
+- `README.txt`、`BUILD-INFO.json`、`SHA256SUMS.txt` 以及 `LICENSE`、`NOTICE`
 
-## 从源码构建
+macOS 和 Linux 用户可以直接从源码编译，命令见下文。
 
-前置要求：**Rust ≥ 1.90**（通过 [rustup](https://rustup.rs/) 安装稳定版工具链即可）。
+## 使用方式
 
-| 平台 | 构建环境要求 | 构建产物（位于 `bhistorian/target/release/`） |
-|---|---|---|
-| Windows 10/11 | 默认 MSVC 工具链需安装 Visual Studio Build Tools（C++ 桌面开发负载）；也可使用 `x86_64-pc-windows-gnu` | `bhistorian.exe`、`bh-vendor-convert.exe` |
-| macOS | 安装 Xcode Command Line Tools：`xcode-select --install` | `bhistorian`、`bh-vendor-convert` |
-| Linux | 安装 C 编译/链接工具链（如 Debian/Ubuntu：`sudo apt install build-essential`） | `bhistorian`、`bh-vendor-convert` |
+### 方式一：本机网页版（最省心）
 
-构建命令（Windows / macOS / Linux 通用）：
+Windows 解压后直接双击 `bh-web.bat`；也可以在任何平台上用命令启动：
 
 ```bash
-cd bhistorian
-cargo build --release --bin bhistorian --bin bh-vendor-convert
-```
-
-使用提示：
-- 建议把 `bhistorian` 与 `bh-vendor-convert` 两个二进制放在**同一目录**运行：主程序会自动在同目录（及上一级目录）查找厂商转换器；也可通过环境变量 `BH_VENDOR_CONVERT=/path/to/bh-vendor-convert` 指定路径。缺少 `bh-vendor-convert` 不影响主报告，只是跳过厂商扩展数据转换。
-- macOS 本机自行编译的二进制可直接运行；若把未签名的预编译二进制下载到 macOS 后被 Gatekeeper 拦截，可在确认来源可信后执行 `xattr -d com.apple.quarantine <二进制路径>`（或打包后执行 `codesign --force --sign - <二进制路径>` 做 ad-hoc 签名）。
-- Windows 若使用 `x86_64-pc-windows-gnu` 且本机没有 MinGW gcc，需自行配置 GNU 链接器；普通用户推荐使用默认 MSVC 工具链直接 `cargo build --release`。
-
-## 快速使用（三种入口）
-
-以下示例在 Windows 下二进制名为 `bhistorian.exe`，macOS / Linux 下为 `./target/release/bhistorian`（或加入 PATH 后直接写 `bhistorian`）。
-
-### 1. 本机网页服务 `serve`（类似 Battery Historian）
-
-```bash
-# 默认绑定 127.0.0.1:9999 并自动打开浏览器（macOS 用 open，Linux 桌面用 xdg-open）
 bhistorian serve --port 9999
-# 无桌面环境的 Linux 服务器或手动复制链接时加 --no-open
+# Linux 服务器等无桌面环境可加 --no-open，手动复制链接到浏览器
 bhistorian serve --port 9999 --no-open
 ```
 
-启动后浏览器会打开带 token 的上传页（URL 中的 `?t=...` 参数用于防止本机其它恶意网页调用服务，请勿泄露到公网）。拖入 bugreport `.zip` / `.txt` 点击开始分析即可，报告默认保存在当前目录 `./bh-web-reports`（可用 `--out-dir` 指定），可随时关闭终端窗口停止服务。
+- 浏览器会自动打开上传页。如果没弹出来，把终端里打印的完整地址（包含 `?t=...` 参数）复制到浏览器打开。这个 token 用来防止本机其它恶意网页偷偷调用服务，不要外传。
+- 把 bugreport 的 `.zip` 或 `.txt` 文件拖进去，点「开始分析」。页面不需要手动填机型或时区，会自动从日志读取。
+- 分析开始后会出现进度页，完成后自动跳转到报告；报告同时会保存在磁盘上，关掉服务后依然能打开。
+- 想换端口（比如 9999 被占用）可以加 `--port 9998`。停止服务直接关闭终端窗口或按 `Ctrl+C`。
+- 网页版专注于“选文件 → 出报告”。外部功耗仪、内核 Trace、多快照叠加请用下面的命令行 `report`。
 
-### 2. 一步报告 `report`
+### 方式二：拖拽一键出报告（Windows）
 
-```bash
-# 生成 <out>/case 与 <out>/html/report.html；默认不自动打开浏览器，加 --open 打开
-bhistorian report --input <bugreport.zip|txt> --out <输出目录> --open
+把 `.zip` 或 `.txt` 直接拖到 `bh-report.bat`（源码仓库里则是 `tools/bh-report.cmd`）图标上，跑完后会自动用默认浏览器打开报告。报告和中间解析结果默认保存在脚本旁的 `bh-reports\<文件名>-<时间戳>\` 下。
 
-# 常用可选叠加参数：
-#   --power-monitor-input <file>          外部功耗仪文本日志
-#   --kernel-trace-input <file> --kernel-device <代号>   内核跟踪（两项须成对）
-#   --power-snapshot <file>               多快照差分（可重复，至少再附 1 份同次开机快照）
-#   --timezone <IANA时区>                 仅作用于厂商转换器
-#   --no-vendor                           关闭厂商转换
-```
-
-### 3. 两步 `analyze` + `export`
+### 方式三：命令行（适合脚本、批处理和叠加外部数据）
 
 ```bash
-# 先封存 case（可加 --vendor-extension <sidecar.json>）
-bhistorian analyze --input <bugreport.zip|txt> --output <case目录>
+# 一步生成增强报告；默认不自动弹浏览器，加 --open 才打开
+bhistorian report --input /path/to/bugreport.zip --out /path/to/out --open
 
-# 导出报告：加 --ui-v2 导出 v2 增强报告；不加则为冻结的 v1 兼容 HTML
-bhistorian export --case <case目录> --format html --out <html目录> --ui-v2 \
-  --history-input <bugreport.zip|txt> --open
+# 叠加 Monsoon 外部功耗仪日志（纯文本格式，不支持 zip）
+bhistorian report --input bugreport.zip --out out-pm --power-monitor-input power_monitor.txt
+
+# 叠加内核跟踪（trace 文件和设备代号必须一起给）
+bhistorian report --input bugreport.zip --out out-kt \
+  --kernel-trace-input trace --kernel-device hammerhead
+
+# 多快照差分：主输入算第 1 份，额外再传至少 1 份同设备、同一次开机的快照
+bhistorian report --input boot1.zip --out out-multi --power-snapshot boot2.zip
+
+# 查看所有子命令（共 29 个）和某个子命令的详细参数
+bhistorian --help
+bhistorian help report
 ```
 
-`--job-pairs-input <bugreport|checkin.txt|ZIP>`（`export --format html` 与 `ai-context --format json` 可选 read-time 参数）可附加 scheduled job 与完成记录配对摘要，不修改封存 case。`extract-records`、`job-pairs` 等更多子命令可运行 `bhistorian --help` 查看。
-
-### Windows 便捷脚本
-
-- 拖拽 `.zip` / `.txt` 到 `tools/bh-report.cmd` 图标，或在终端运行：`tools\bh-report.cmd <bugreport.zip> [输出目录] [-NoOpen]`。
-- PowerShell：`powershell -ExecutionPolicy Bypass -File tools\bh-report.ps1 -InputPath <bugreport.zip> [-OutDir <dir>] [-Open]`（`.ps1` 默认不弹浏览器，`-Open` 才打开）。
-- 生成 Windows 绿色预览 zip（含二进制、`bh-web.bat`、`bh-report.bat`、文档与 `LICENSE`/`NOTICE`）：
+几个实用说明：
+- `--input` 除了 zip 和 txt，在 `report` / `analyze` 里也支持传入已解包的目录。
+- 外部功耗仪、内核 Trace 和多快照会做严格的格式、设备与身份检查。如果文件不匹配或解析失败，这次导出会直接报错中止，不会悄悄丢掉叠加数据假装成功。
+- 不想保留中间结果、只想换个参数反复导出时，可以用两步法 `analyze` + `export`：先把日志封存成只读 case，再多次导出 HTML 或 NDJSON。加 `--ui-v2` 导出增强界面，不加则导出冻结的经典 BH 风格报告：
 
   ```bash
-  python -X utf8 tools/build_preview.py
+  bhistorian analyze --input bugreport.zip --output ./case1
+  bhistorian export --case ./case1 --format html --out ./html1 \
+    --ui-v2 --history-input bugreport.zip --open
   ```
 
-## 正式文档
+- 除了出 HTML，CLI 还提供记录查询（`query`）、完整性校验（`validate`）、证据反查（`evidence`）、两个 case 差分（`diff`）、单快照耗电排名（`power-use`）、多快照耗电差分（`power-window`）以及供 AI 工具读取的精简上下文包（`ai-context`）等子命令。
+- 注意 `report` / `export` 上的 `--timezone` 只传给厂商数据转换器；报告页面的时间显示始终以日志里的时区设置为准（取不到时区会明确标注按 UTC 显示）。
 
-- [使用文档（user-guide.md）](docs/user-guide.md)：三种入口操作步骤、参数表、报告各页说明与 FAQ。
-- [支持能力与边界说明（supported-capabilities.md）](docs/supported-capabilities.md)：支持的输入与版本窗口、降级 vs 严格失败边界、各视图数据口径、网页安全模型与「不做什么」清单。
-- [厂商扩展接口开发与约束规范（vendor-extension-development.md）](docs/vendor-extension-development.md)：`vendor-extension/v1` 字段/单位/原因码/预算规范、`vendor-input` 约束、参考转换器子进程协议与新增厂商解码器验收清单。
+## 从源码构建（含 macOS）
 
-## 当前已知边界
+只需要 **Rust 1.90 或更高版本**（推荐用 [rustup](https://rustup.rs/) 安装）和系统自带编译/链接工具。依赖都是纯 Rust crate，不依赖 OpenSSL、DuckDB 或 C++ 库。
 
-- `records/v1` schema 仍为 draft；各指标族按登记版本窗口投影（现代核心族 `vers 35..=36`），未登记布局按受限安全降级写入 `capabilities`，不伪造 0。
-- 支持 ZIP 容器中的主条目与 checkin 抽取（受条目数、解压大小与压缩比预算保护）。
-- 外部功耗仪与 Kernel Trace 叠加在命令行采用严格校验：格式/设备/身份校验失败会中止导出（详见 `docs/supported-capabilities.md`）；网页端这三类叠加表单入口暂未开放。
-- 厂商扩展数据走独立旁路 `vendor-extension.ndjson`，强制 `vendor_reported` 且 `calibrated=false`，不进入 `records.jsonl`。
-- 冻结旧 BH `checkin-parse` 不能解析现代真实样本中的浮点 `gmcd` 字段，因此旧 BH 上游解析器对该字段的真实样本解析受限；本工具自身解析与报告链路正常。
+### macOS（Apple Silicon 和 Intel 都可以）
+
+1. 安装命令行编译工具（用来提供系统链接器）：
+
+   ```bash
+   xcode-select --install
+   ```
+
+2. 安装并初始化 rustup（如果还没装）：
+
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   source "$HOME/.cargo/env"
+   rustc --version   # 确认 >= 1.90
+   ```
+
+3. 克隆仓库并编译：
+
+   ```bash
+   git clone https://github.com/DannyAbc/BatteryHistorian-V3.git
+   cd BatteryHistorian-V3/bhistorian
+   cargo build --release --bin bhistorian --bin bh-vendor-convert
+   ```
+
+4. 编译产物在 `bhistorian/target/release/` 下：
+   - `bhistorian`：主程序，可以直接运行，本机编译的可执行文件不会被 Gatekeeper 拦截。
+   - `bh-vendor-convert`：建议和主程序放在同一目录（cargo 默认就是这样），主程序会自动在同目录找到它。
+
+   试一下：
+
+   ```bash
+   ./target/release/bhistorian report --input ~/Downloads/bugreport.zip --out ~/Desktop/bh-out --open
+   # 或启动网页版
+   ./target/release/bhistorian serve --port 9999
+   ```
+
+> 说明：仓库的 `.cargo/config.toml` 只针对 `x86_64-pc-windows-gnu` 配置了链接器，对 macOS 默认目标没有影响。如果你从 GitHub 网页点了 "Download ZIP"，解压后同样进入其中的 `bhistorian/` 目录执行上面的 `cargo build` 即可。
+
+### Windows 源码构建
+
+- 推荐 MSVC 工具链：安装 Visual Studio Build Tools 的「使用 C++ 的桌面开发」负载，然后执行同样的 `cargo build --release --bin bhistorian --bin bh-vendor-convert` 命令（默认产物是 `.exe`）。
+- 也可以使用 `x86_64-pc-windows-gnu` 目标；仓库的 `.cargo/config.toml` 为该目标配置了 `zigcc.exe` 链接器，使用前请按本机环境调整，或者删除该配置文件改用 MSVC。
+- 源码目录下还有 `tools/bh-report.cmd` 和 `tools/bh-report.ps1` 两个便捷脚本。
+
+### Linux 源码构建
+
+安装基础 C 编译/链接工具（例如 Debian/Ubuntu 上 `sudo apt install build-essential`）后，进入 `bhistorian/` 执行同样的 `cargo build --release --bin bhistorian --bin bh-vendor-convert` 命令即可。无桌面环境时启动网页版加 `--no-open`。
+
+## 使用时需要知道的边界
+
+- **主力适配区间是 Android 12 及以上（checkin `vers` 35/36）**。部分传统 checkin 投影兼容 `vers` 11–21；`vers` 22–34 和部分现代页签会自动隐藏不支持的模块，并在 Summary 和「能力与序列」页里写明原因。`vers` 37 及以上目前按受限模式降级处理，不会硬猜字段位置。
+- **per-app 耗电 mAh 是模型估算值**，不是实测值。没有多快照差分或时段内证据不足时，报告宁可显示「—」也不会编一个数字。
+- **网页服务同一时刻只处理一个分析任务**，以保护本机内存和磁盘；正在分析时重复提交会提示已有任务运行中。
+- **厂商扩展接口目前是 JSON 数据契约（`vendor-extension/v1`）**：外部转换程序按约定格式产出 JSON 后即可通过 `analyze --vendor-extension` 挂载；`report` 和 `serve` 则负责自动探测内置支持的数据格式。

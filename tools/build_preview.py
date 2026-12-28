@@ -115,11 +115,9 @@ README_TEMPLATE = r"""BH-Restructure 耗电分析预览版（Windows 10/11 x64�
 所有解析、转换与报告生成全部在你自己的电脑上完成，不会向任何外部服务器上传数据。
 生成的 report.html 是自包含单文件（内嵌全部图表脚本与数据），拷给别人双击即可离线打开。
 
-随包文档（本目录 docs/ 下，UTF-8 Markdown，可用浏览器/Typora/VSCode 打开）：
-- docs/user-guide.md                   使用文档（三种入口操作步骤、参数、报告各页说明、常见问题）
-- docs/supported-capabilities.md       支持能力与边界说明（支持什么、不支持什么、严格失败与降级边界）
-- docs/vendor-extension-development.md 厂商扩展接口开发规范（给后续做厂商适配/扩展的开发同事）
-- LICENSE / NOTICE                    Apache-2.0 许可证全文与第三方声明
+说明与许可：
+- 本文件 README.txt 提供上手用法和常见问题说明；仓库首页 README 还附有报告截图与中英文介绍。
+- LICENSE / NOTICE 为 Apache-2.0 许可证全文与第三方声明。
 
 一、三种用法（任选，默认都不需要填写文字参数）
 
@@ -191,7 +189,7 @@ README_TEMPLATE = r"""BH-Restructure 耗电分析预览版（Windows 10/11 x64�
 四、安全、隐私与边界提醒
 - 网页服务默认只绑定 127.0.0.1（本机回环）；完整 URL 的 ?t= token 只在本机使用，不要贴到公网群。
 - bugreport 与生成的 report.html 可能含设备标识、应用列表、粗略位置等敏感信息：转发报告前请按团队要求脱敏。
-- 本工具给的是观测值、模型估算值与启发式规则事实比较，不直接做故障因果定性。详见 docs/supported-capabilities.md。
+- 本工具展示的是观测值、模型估算值与规则比对结果，适合帮助缩小排查范围；最终根因还需结合实际使用场景确认。
 
 五、遇到问题请这样反馈
 1. 命令行报错：复制窗口 stderr 的 ErrorObject JSON（含 code、message）与 exit code。
@@ -268,19 +266,6 @@ def main() -> int:
     (pkg_root / "bh-web.bat").write_bytes(WEB_BAT.replace("\n", "\r\n").encode("ascii"))
     (pkg_root / "bh-report.bat").write_bytes(REPORT_BAT.replace("\n", "\r\n").encode("ascii"))
 
-    docs_out = pkg_root / "docs"
-    docs_out.mkdir(parents=True, exist_ok=True)
-    for doc_name in (
-        "user-guide.md",
-        "supported-capabilities.md",
-        "vendor-extension-development.md",
-    ):
-        src_doc = ROOT / "docs" / doc_name
-        if not src_doc.is_file():
-            print(f"ERROR: 缺少预览包文档：{src_doc}", file=sys.stderr)
-            sys.exit(2)
-        shutil.copy2(src_doc, docs_out / doc_name)
-
     git_head = run_capture(["git", "rev-parse", "HEAD"], cwd=ROOT) or "unknown"
     git_status = run_capture(["git", "status", "--porcelain"], cwd=ROOT)
     dirty_note = "含未提交的工作区修改（预览构建）" if git_status else "干净"
@@ -309,7 +294,7 @@ def main() -> int:
             "Bilingual report (zh default, EN toggle via right-bottom dock; deterministic embedded dictionary + template rules; frozen Timeline & raw audit zones kept verbatim)",
             "Clean v2 top header (capture time & container removed), Summary raw section renamed to 原始统计与计数明细",
             "Vendor converter warnings read from convert-report.json (+ stdout compat) and shown in vendor_warnings; child timeout (60s/300s) and output caps",
-            "Bundled docs/user-guide.md, docs/supported-capabilities.md, docs/vendor-extension-development.md",
+            "Concise built-in README.txt quick-start guide (standalone package, no extra docs directory)",
             "Also includes: bhistorian report/serve, export --open opt-in, multi-segment overview chart, JSONL case store, standalone vendor-convert subprocess, multi-CSV warning",
         ],
         "binary_sha256": {
