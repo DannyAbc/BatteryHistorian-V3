@@ -16,7 +16,7 @@ use bh_output::OutputError;
 use sha2::{Digest, Sha256};
 
 use super::{
-    budget_with_max_entries, error_object, run_v2_export_html_inner, DedicatedExportInputs,
+    budget_with_limits, error_object, run_v2_export_html_inner, DedicatedExportInputs,
     HistoryFindingsError, V2ExportFailure, V2ExportFlags,
 };
 
@@ -34,6 +34,7 @@ pub(crate) struct ReportOptions {
     pub no_vendor: bool,
     pub legacy_ui: bool,
     pub max_entries: Option<u32>,
+    pub max_uncompressed_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -566,8 +567,8 @@ fn try_vendor_sidecar(
     } else {
         input
     };
-    if let Ok(m) = bh_source::read_main_entry_bytes(props_src, &bh_engine::SourceBudget::default())
-    {
+    let source_budget = budget_with_limits(opts.max_entries, opts.max_uncompressed_mb);
+    if let Ok(m) = bh_source::read_main_entry_bytes(props_src, &source_budget) {
         let text = String::from_utf8_lossy(&m.bytes);
         props_tz = extract_getprop_prop(&text, "persist.sys.timezone");
         props_dev = extract_getprop_prop(&text, "ro.product.device");
@@ -741,7 +742,7 @@ pub(crate) fn run_report_pipeline(
     let vendor_applied = vendor_sidecar.is_some();
 
     notify("analyze", "正在解析并封存 case 目录（analyze）");
-    let budget = budget_with_max_entries(opts.max_entries);
+    let budget = budget_with_limits(opts.max_entries, opts.max_uncompressed_mb);
     let analyzed = match vendor_sidecar.as_deref() {
         Some(vp) => bh_engine::analyze_with_vendor(&analyze_input, &case_dir, &budget, vp),
         None => bh_engine::analyze(&analyze_input, &case_dir, &budget),
@@ -777,7 +778,7 @@ pub(crate) fn run_report_pipeline(
                 argv.push(kdev.to_string());
             }
         }
-        match super::cmd_export(&argv) {
+        match super::cmd_export_with_source_budget(&argv, &budget) {
             Ok(code) if code == ExitCode::from(0) => {}
             Ok(code) => {
                 return Err(PipelineError::already_reported(
@@ -817,7 +818,7 @@ pub(crate) fn run_report_pipeline(
             fgs: None,
             wmct: None,
         };
-        match run_v2_export_html_inner(&case_dir, &html_dir, &v2f, &d) {
+        match run_v2_export_html_inner(&case_dir, &html_dir, &v2f, &d, &budget) {
             Ok(_) => {}
             Err(V2ExportFailure::Output(e)) => {
                 return Err(PipelineError::from_output(&e));
@@ -897,6 +898,10 @@ pub(crate) fn cmd_report(args: &[String]) -> Result<ExitCode, String> {
                 .push(PathBuf::from(take_value(&mut i)?)),
             "--max-entries" => {
                 opts.max_entries = Some(super::parse_max_entries(&take_value(&mut i)?)?)
+            }
+            "--max-uncompressed-mb" => {
+                opts.max_uncompressed_mb =
+                    Some(super::parse_max_uncompressed_mb(&take_value(&mut i)?)?)
             }
             "--open" => opts.open = true,
             "--no-vendor" => opts.no_vendor = true,

@@ -75,7 +75,7 @@ private final class UpcomingBadgeView: NSView {
 final class HomeViewController: NSViewController {
     var onStart: ((URL) -> Void)?
 
-    private let fileSizeMaxBytes: UInt64 = 512 * 1024 * 1024
+    private let fileSizeMaxBytes: UInt64 = 8192 * 1024 * 1024
     private(set) var selectedURL: URL?
     private var isCheckingDuplicate = false
 

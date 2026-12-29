@@ -1,9 +1,9 @@
 //! bhistorian CLI（设计 3.3 的最小 M0 子集，R3-06；C1 新增 extract-records）。
 //!
 //! 命令：
-//!   bhistorian analyze --input <bugreport> --output <case-dir> [--max-entries <N>]
+//!   bhistorian analyze --input <bugreport> --output <case-dir> [--max-entries <N>] [--max-uncompressed-mb <N>]
 //!   bhistorian summary --case <case-dir> --format json
-//!   bhistorian extract-records [--projection records/v1] [--max-entries <N>] [--input <bugreport>] [<bugreport>]
+//!   bhistorian extract-records [--projection records/v1] [--max-entries <N>] [--max-uncompressed-mb <N>] [--input <bugreport>] [<bugreport>]
 //!
 //! extract-records 输出契约（交接任务 2）：
 //!   stdout 只输出符合 contracts/records-v1.schema.json 的 envelope JSON，
@@ -109,10 +109,10 @@ struct CmdHelp {
 const CMD_HELPS: &[CmdHelp] = &[
     CmdHelp {
         name: "analyze",
-        usage: "bhistorian analyze --input <bugreport> --output <case-dir> [--max-entries <N>] [--vendor-extension <path>] [--fail-on-partial]",
+        usage: "bhistorian analyze --input <bugreport> --output <case-dir> [--max-entries <N>] [--max-uncompressed-mb <N>] [--vendor-extension <path>] [--fail-on-partial]",
         summary: "解析 bugreport（TXT/ZIP）并构建原子封存 case 目录",
         details: r#"--input 与 --output 必填。未登记版本按 restricted 降级并写入 capabilities，不硬拒（--fail-on-partial 且整体 parse=Partial 时 exit 4）。
---max-entries 取 1..=262144（ZIP 条目预算）；--vendor-extension 挂载经校验的 vendor-extension/v1 sidecar（zero-emit，records/manifest 与不带时逐字节一致）。
+--max-entries 取 1..=262144（ZIP 条目预算）；--max-uncompressed-mb 取 1..=8192，显式同时设置 ZIP 总解压、单条目和纯文本输入上限（MiB），缺省保持原预算；--vendor-extension 挂载经校验的 vendor-extension/v1 sidecar（zero-emit，records/manifest 与不带时逐字节一致）。
 stdout：{case_dir, record_count, source_id, parse} JSON；落盘 manifest.json / records.jsonl / capabilities.json / capability-detail.json / findings.json。
 错误（exit 2/3/5）：stderr ErrorObject JSON，stdout 空。"#,
     },
@@ -169,12 +169,13 @@ stdout：export-manifest/v1 JSON（列出 report.html / records.ndjson 与 expor
     },
     CmdHelp {
         name: "report",
-        usage: "bhistorian report --input <bugreport> [--out <dir>] [--open] [--timezone <IANA>] [--power-monitor-input <file>] [--kernel-trace-input <trace> --kernel-device <device>] [--power-snapshot <path>] [--no-vendor] [--max-entries <N>]",
+        usage: "bhistorian report --input <bugreport> [--out <dir>] [--open] [--timezone <IANA>] [--power-monitor-input <file>] [--kernel-trace-input <trace> --kernel-device <device>] [--power-snapshot <path>] [--no-vendor] [--max-entries <N>] [--max-uncompressed-mb <N>]",
         summary: "一步完成厂商探测（可选）+ analyze 封存 + v2 离线 HTML 导出（与网页 serve 同一流水线）",
         details: r#"--input 必填（bugreport .zip / .txt 或已解包目录；目录输入自动选主 bugreport-*.txt）；--out 可选，缺省写到 <当前目录>/bh-reports/<文件名>-<时间戳>/。
 输出布局与 tools/bh-report.ps1 一致：<out>/case（封存 case）与 <out>/html/report.html（v2 离线自包含报告）；为避免覆盖数据，若 <out>/case 已存在则拒绝执行（exit 2）。
 厂商转换：默认查找 bh-vendor-convert 可执行文件（优先环境变量 BH_VENDOR_CONVERT 指向的文件，否则查当前 bhistorian.exe 同目录及上一级目录，不查 PATH）；probe 命中后以子进程 convert（不在 crate 内链接 bh-vendor-convert，保持独立子进程边界），时区取 --timezone 或 bugreport 内 persist.sys.timezone（不做静默默认猜测）；探测/转换失败、超时（probe 60s / convert 300s）或超限输出自动降级并记入 notes，不阻塞报告。--timezone 仅作用于厂商转换器，不改变报告展示时区（报告时区取日志时区）。--no-vendor 关闭；可选 --sample-origin <label> 覆盖来源标签（默认取设备名去空白，缺省 user-supplied）。
 --power-snapshot 可重复：给出时自动把主输入作为第 1 个快照、所给路径依次作为后续快照（与 -ExtraSnapshots 语义一致，总数须 >=2 且过版本/身份门）。--power-monitor-input / --kernel-trace-input 始终与主输入 --history-input 配对（与 ps1 脚本一致）。
+--max-uncompressed-mb 取 1..=8192，显式同时设置 ZIP 总解压、单条目和纯文本输入上限（MiB），并贯穿 analyze 与 HTML 导出；缺省保持原预算，ZIP 压缩比防护不变。
 --legacy-ui（可选）改用 v1 静态 HTML 导出旗标（--history-input + --job-pairs-input，不加 --ui-v2），输出文件名仍为 report.html。
 --open：默认不打开浏览器；显式给出才在成功后打开 <out>/html/report.html。
 stdout：成功输出 JSON {out_dir, case_dir, report_path, record_count, source_id, parse, vendor_applied, html_sha256, notes}；错误 stdout 空、stderr ErrorObject JSON（退出码沿用 contracts/error-codes.json）。"#,
@@ -184,9 +185,9 @@ stdout：成功输出 JSON {out_dir, case_dir, report_path, record_count, source
         usage: "bhistorian serve [--port <N>] [--bind <ip>]",
         summary: "启动本机网页上传服务（拖拽选择 bugreport、浏览器分析并在新标签页打开 v2 报告）",
         details: r#"--port 默认 9999（0 表示系统分配空闲端口）；--bind 默认 127.0.0.1（仅回环；显式指定非回环地址时 stderr 打醒目安全警告）。
-其它可选旗标：--no-open（启动后不自动打开上传页）；--out-dir <dir>（报告/任务存放根目录，默认当前目录下 ./bh-web-reports）；--max-upload-mb <N>（单文件上传上限，默认 512，范围 1..=8192）；--keep <N>（自动清理时保留最近 N 个 job-* 任务目录，默认 20，0 表示不自动清理）。
+其它可选旗标：--no-open（启动后不自动打开上传页）；--out-dir <dir>（报告/任务存放根目录，默认当前目录下 ./bh-web-reports）；--max-upload-mb <N>（单文件上传上限，默认 512，范围 1..=8192）；--max-uncompressed-mb <N>（本服务任务的 ZIP 总解压、单条目和纯文本输入上限，MiB，范围 1..=8192，缺省保持原预算）；--keep <N>（自动清理时保留最近 N 个 job-* 任务目录，默认 20，0 表示不自动清理）。
 安全模型：启动时生成 128 位随机 token，完整地址形如 http://127.0.0.1:<port>/?t=<token>，请用该地址访问（--open 默认会自动打开它）。首次携带正确 ?t= 访问会种下 SameSite=Strict; HttpOnly 的 bh_token Cookie，之后页面内跳转/刷新无需再带 query token。
-防护：校验 Host 为本机地址（防 DNS rebinding）；POST 必须带 X-BH-Token 自定义头并校验 Origin（拦截跨站网页 CSRF；不响应任何 CORS 预检放行）；上传按 Content-Length 流式落临时文件并限容（超限 413，拒绝 Transfer-Encoding）；下载报告路径只接受服务端生成的 job-<数字>-<序号> id（杜绝目录穿越）；同一时刻只执行 1 个分析任务（其余返回 409）。
+防护：校验 Host 为本机地址（防 DNS rebinding）；POST/DELETE 必须带 X-BH-Token 自定义头并校验 Origin（拦截跨站网页 CSRF；不响应任何 CORS 预检放行）；上传按 Content-Length 流式落临时文件并限容（超限 413，拒绝 Transfer-Encoding）；报告与 DELETE /api/jobs/<id> 路径只接受服务端生成的 job id（杜绝目录穿越），删除仅针对任务目录且运行/排队任务返回 409；同一时刻只执行 1 个分析任务（其余返回 409）。
 流程：点击「开始分析」先在本页上传并创建任务（服务端立即开始分析），随即打开新标签页 /watch/<job_id> 进度页 → 分析完成自动跳转 /cases/<job_id>/report.html；若宿主将新窗口转成当前页跳转、或拦截弹窗/用户关闭进度页，分析均不中断，原上传页任务列表与页面链接仍可随时打开报告。报告本身完全离线自包含，服务停止后已下载/保存的 report.html 仍可双击打开。
 输出约定：启动横幅与 URL 打印到 stderr，stdout 保持空；Ctrl+C 或关闭控制台窗口即停止服务。"#,
     },
@@ -231,9 +232,9 @@ stdout：--format json 输出 power-window/v1 JSON（缺失值 null 不补 0）�
     },
     CmdHelp {
         name: "extract-records",
-        usage: "bhistorian extract-records [--input <bugreport>] [<bugreport>] [--projection records/v1] [--max-entries <N>]",
+        usage: "bhistorian extract-records [--input <bugreport>] [<bugreport>] [--projection records/v1] [--max-entries <N>] [--max-uncompressed-mb <N>]",
         summary: "行级解析并输出 records/v1 投影信封 JSON",
-        details: r#"输入路径可用 --input <bugreport> 或位置参数二选一（重复给报错）；--projection 目前支持 records/v1；--max-entries 取 1..=262144。
+        details: r#"输入路径可用 --input <bugreport> 或位置参数二选一（重复给报错）；--projection 目前支持 records/v1；--max-entries 取 1..=262144；--max-uncompressed-mb 取 1..=8192，显式同时设置 ZIP 总解压、单条目和纯文本输入上限（MiB），缺省保持原预算。
 stdout：符合 contracts/records-v1.schema.json 的 envelope JSON；stderr：脱敏统计摘要 JSON（counts + 有界 samples + omitted，不混进 stdout）。
 未登记版本 restricted 降级不硬拒。"#,
     },
@@ -349,9 +350,10 @@ fn usage() -> String {
     );
     s.push_str(&format!(
         "通用说明：退出码 0=成功，2=输入损坏/IO/约束，3=格式或版本不支持，4=--fail-on-partial 且部分解析，5=内部错误，64=用法错误。\n\
-         数值范围：--max-entries 1..={}；evidence --limit 1..={}；ai-context --max-bytes 1..={}；attribute/power-use/power-window --top 1..=100。\n\
+         数值范围：--max-entries 1..={}；--max-uncompressed-mb 1..={}；evidence --limit 1..={}；ai-context --max-bytes 1..={}；attribute/power-use/power-window --top 1..=100。\n\
          错误口径：大多数命令在错误时 stdout 恒空、stderr 输出 ErrorObject JSON（少数原始文本面命令 usage 错误为纯文本 stderr＋64，详见子命令说明）。",
         bh_engine::MAX_ENTRIES_CEILING,
+        MAX_UNCOMPRESSED_MB_CEILING,
         bh_output::MAX_EVIDENCE_LIMIT,
         bh_output::AI_CONTEXT_MAX_BYTES,
     ));
@@ -387,12 +389,41 @@ fn parse_max_entries(value: &str) -> Result<u32, String> {
     Ok(n)
 }
 
-fn budget_with_max_entries(max_entries: Option<u32>) -> bh_engine::SourceBudget {
+const MAX_UNCOMPRESSED_MB_CEILING: u64 = 8192;
+
+fn parse_max_uncompressed_mb(value: &str) -> Result<u64, String> {
+    let invalid = || {
+        format!(
+            "--max-uncompressed-mb 需要 1..={MAX_UNCOMPRESSED_MB_CEILING} 的整数，收到 {value:?}\n{}",
+            usage()
+        )
+    };
+    let n: u64 = value.parse().map_err(|_| invalid())?;
+    if !(1..=MAX_UNCOMPRESSED_MB_CEILING).contains(&n) {
+        return Err(invalid());
+    }
+    Ok(n)
+}
+
+fn budget_with_limits(
+    max_entries: Option<u32>,
+    max_uncompressed_mb: Option<u64>,
+) -> bh_engine::SourceBudget {
     let mut budget = bh_engine::SourceBudget::default();
     if let Some(n) = max_entries {
         budget.max_entries = n;
     }
+    if let Some(mb) = max_uncompressed_mb {
+        let bytes = mb * 1024 * 1024;
+        budget.max_entry_uncompressed = bytes;
+        budget.max_total_uncompressed = bytes;
+        budget.max_total_bytes = bytes;
+    }
     budget
+}
+
+fn budget_with_max_entries(max_entries: Option<u32>) -> bh_engine::SourceBudget {
+    budget_with_limits(max_entries, None)
 }
 
 struct Opts {
@@ -402,6 +433,7 @@ struct Opts {
     format: String,
     fail_on_partial: bool,
     max_entries: Option<u32>,
+    max_uncompressed_mb: Option<u64>,
     vendor_extension: Option<PathBuf>,
 }
 
@@ -413,6 +445,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         format: "json".to_string(),
         fail_on_partial: false,
         max_entries: None,
+        max_uncompressed_mb: None,
         vendor_extension: None,
     };
     let mut i = 0;
@@ -429,6 +462,9 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--case" => opts.case = Some(PathBuf::from(take_value(&mut i)?)),
             "--format" => opts.format = take_value(&mut i)?,
             "--max-entries" => opts.max_entries = Some(parse_max_entries(&take_value(&mut i)?)?),
+            "--max-uncompressed-mb" => {
+                opts.max_uncompressed_mb = Some(parse_max_uncompressed_mb(&take_value(&mut i)?)?)
+            }
             "--vendor-extension" => {
                 opts.vendor_extension = Some(PathBuf::from(take_value(&mut i)?))
             }
@@ -446,7 +482,7 @@ fn cmd_analyze(args: &[String]) -> Result<ExitCode, String> {
         (Some(i), Some(o)) => (i, o),
         _ => return Err(format!("analyze 需要 --input 与 --output\n{}", usage())),
     };
-    let budget = budget_with_max_entries(opts.max_entries);
+    let budget = budget_with_limits(opts.max_entries, opts.max_uncompressed_mb);
     let result = match &opts.vendor_extension {
         Some(vp) => bh_engine::analyze_with_vendor(&input, &output, &budget, vp),
         None => bh_engine::analyze(&input, &output, &budget),
@@ -832,6 +868,13 @@ fn cmd_diff(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn cmd_export(args: &[String]) -> Result<ExitCode, String> {
+    cmd_export_with_source_budget(args, &bh_engine::SourceBudget::default())
+}
+
+fn cmd_export_with_source_budget(
+    args: &[String],
+    source_budget: &bh_engine::SourceBudget,
+) -> Result<ExitCode, String> {
     let v2_flags = match extract_v2_export_flags(args) {
         Ok(v) => v,
         Err(e) => return Ok(output_error_exit(&e)),
@@ -953,7 +996,7 @@ fn cmd_export(args: &[String]) -> Result<ExitCode, String> {
                     fgs: opts.fgs_input,
                     wmct: opts.wmct_input,
                 };
-                let r = run_v2_export_html(case, out.clone(), &v2_flags, dedicated);
+                let r = run_v2_export_html(case, out.clone(), &v2_flags, dedicated, source_budget);
                 if v2_flags.open && matches!(r, Ok(c) if c == ExitCode::from(0)) {
                     pipeline::warn_if_open_failed(&out.join(bh_output::HTML_REPORT_FILE));
                 }
@@ -972,7 +1015,7 @@ fn cmd_export(args: &[String]) -> Result<ExitCode, String> {
                 )));
             }
             let view = match opts.job_pairs_input.as_deref() {
-                Some(input) => match prepare_job_pairs_view(input) {
+                Some(input) => match prepare_job_pairs_view_with_budget(input, source_budget) {
                     Ok(v) => Some(v),
                     Err(e) => return Ok(job_pairs_prepare_error_exit(&e)),
                 },
@@ -985,6 +1028,7 @@ fn cmd_export(args: &[String]) -> Result<ExitCode, String> {
                     opts.kernel_trace_input.as_deref(),
                     opts.kernel_device.as_deref(),
                     true,
+                    source_budget,
                 ) {
                     // P102：单次派生同时携带 B2 view 与 Timeline 视图（同一 source_id）。
                     Ok(d) => d.timeline.map(|t| (d.view, t)),
@@ -1037,7 +1081,7 @@ fn cmd_export(args: &[String]) -> Result<ExitCode, String> {
                 None => None,
             };
             let overview_raw = opts.history_input.as_deref().and_then(|p| {
-                bh_source::read_main_entry_bytes(p, &bh_source::SourceBudget::default())
+                bh_source::read_main_entry_bytes(p, source_budget)
                     .ok()
                     .map(|m| String::from_utf8_lossy(&m.bytes).into_owned())
             });
@@ -1472,11 +1516,11 @@ fn cmd_power_use(args: &[String]) -> Result<ExitCode, String> {
 fn prepare_power_window_report_checked(
     inputs: &[PathBuf],
     top: u32,
+    budget: &bh_engine::SourceBudget,
 ) -> Result<bh_output::PowerWindowReport, ExitCode> {
-    let budget = bh_engine::SourceBudget::default();
     let mut extracted = Vec::new();
     for path in inputs {
-        match bh_engine::extract_records(path, &budget) {
+        match bh_engine::extract_records(path, budget) {
             Ok(out) => extracted.push(out),
             Err(e) => {
                 let (exit, obj) = error_object(&e);
@@ -1654,7 +1698,11 @@ fn cmd_power_window(args: &[String]) -> Result<ExitCode, String> {
         ));
     }
     let top = top.unwrap_or(bh_output::POWER_WINDOW_TOP_DEFAULT);
-    let report = match prepare_power_window_report_checked(&inputs, top) {
+    let report = match prepare_power_window_report_checked(
+        &inputs,
+        top,
+        &bh_engine::SourceBudget::default(),
+    ) {
         Ok(r) => r,
         Err(code) => return Ok(code),
     };
@@ -1781,6 +1829,9 @@ fn cmd_summary(args: &[String]) -> Result<ExitCode, String> {
     if opts.max_entries.is_some() {
         return Err(format!("summary 不支持 --max-entries\n{}", usage()));
     }
+    if opts.max_uncompressed_mb.is_some() {
+        return Err(format!("summary 不支持 --max-uncompressed-mb\n{}", usage()));
+    }
     if opts.format != "json" {
         return Err(format!("不支持的 --format {:?}（M0 仅 json）", opts.format));
     }
@@ -1855,6 +1906,7 @@ fn cmd_extract_records(args: &[String]) -> Result<ExitCode, String> {
     let mut input: Option<PathBuf> = None;
     let mut projection: Option<String> = None;
     let mut max_entries: Option<u32> = None;
+    let mut max_uncompressed_mb: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1864,6 +1916,13 @@ fn cmd_extract_records(args: &[String]) -> Result<ExitCode, String> {
                     .get(i)
                     .ok_or_else(|| format!("--max-entries 缺少值\n{}", usage()))?;
                 max_entries = Some(parse_max_entries(v)?);
+            }
+            "--max-uncompressed-mb" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| format!("--max-uncompressed-mb 缺少值\n{}", usage()))?;
+                max_uncompressed_mb = Some(parse_max_uncompressed_mb(v)?);
             }
             "--input" => {
                 i += 1;
@@ -1894,7 +1953,7 @@ fn cmd_extract_records(args: &[String]) -> Result<ExitCode, String> {
     }
     let input = input.ok_or_else(|| format!("extract-records 需要输入文件\n{}", usage()))?;
 
-    let budget = budget_with_max_entries(max_entries);
+    let budget = budget_with_limits(max_entries, max_uncompressed_mb);
     match bh_engine::extract_records(&input, &budget) {
         Ok(outcome) => {
             // stderr：结构化摘要（notice counts + 有界 samples + omitted + 统计）
@@ -2011,8 +2070,14 @@ fn jbc_k_obs(raw: &bh_checkin::CheckinParseOutput) -> Option<u64> {
 }
 
 fn load_job_pairs(input: &Path) -> Result<JobPairsLoaded, bh_engine::EngineError> {
-    let budget = budget_with_max_entries(None);
-    let out = bh_engine::extract_records(input, &budget)?;
+    load_job_pairs_with_budget(input, &bh_engine::SourceBudget::default())
+}
+
+fn load_job_pairs_with_budget(
+    input: &Path,
+    budget: &bh_engine::SourceBudget,
+) -> Result<JobPairsLoaded, bh_engine::EngineError> {
+    let out = bh_engine::extract_records(input, budget)?;
     load_job_pairs_from_extract(input, &out)
 }
 
@@ -2088,7 +2153,14 @@ fn loaded_view(loaded: &JobPairsLoaded) -> Result<bh_output::JobPairsView, bh_ou
 
 /// 加载原始输入并构建只读 view（summary 与 loader 计数交叉校验）。
 fn prepare_job_pairs_view(input: &Path) -> Result<bh_output::JobPairsView, JobPairsPrepareError> {
-    let loaded = load_job_pairs(input).map_err(JobPairsPrepareError::Engine)?;
+    prepare_job_pairs_view_with_budget(input, &bh_engine::SourceBudget::default())
+}
+
+fn prepare_job_pairs_view_with_budget(
+    input: &Path,
+    budget: &bh_engine::SourceBudget,
+) -> Result<bh_output::JobPairsView, JobPairsPrepareError> {
+    let loaded = load_job_pairs_with_budget(input, budget).map_err(JobPairsPrepareError::Engine)?;
     loaded_view(&loaded).map_err(JobPairsPrepareError::Output)
 }
 
@@ -3195,6 +3267,7 @@ fn collect_timeline_supplemental(
     ctx: &mut bh_output::history_timeline::TimelineContext,
     warnings: &mut Vec<String>,
     warnings_total: &mut u64,
+    source_budget: &bh_source::SourceBudget,
 ) {
     use bh_output::history_timeline::{ArchiveGroupStat, PowerSnapshotItem, TombstoneSummaryItem};
     if !input_is_zip(input) {
@@ -3203,14 +3276,19 @@ fn collect_timeline_supplemental(
         ctx.supplemental.tombstones_note = "非 ZIP 文本输入：无归档 tombstones 目录。".to_string();
         return;
     }
-    let budget = bh_source::SourceBudget::default();
     let selector = |name: &str, size: u64| -> bool {
         if name == "dumpstate_board.txt" || name.ends_with("/dumpstate_board.txt") {
             return size <= 32 * 1024 * 1024;
         }
         bh_timelines::supplemental::is_text_tombstone_entry(name) && size <= 16 * 1024 * 1024
     };
-    match bh_source::read_zip_selected_matching(input, selector, 33, &budget, 64 * 1024 * 1024) {
+    match bh_source::read_zip_selected_matching(
+        input,
+        selector,
+        33,
+        source_budget,
+        64 * 1024 * 1024,
+    ) {
         Ok(sel) => {
             let main_name = sel
                 .index
@@ -3314,6 +3392,7 @@ fn build_timeline_context(
     power_monitor_input: Option<&Path>,
     kernel_trace_input: Option<&Path>,
     kernel_device: Option<&str>,
+    source_budget: &bh_source::SourceBudget,
 ) -> Result<bh_output::history_timeline::TimelineContext, String> {
     build_timeline_context_with_raw(
         input,
@@ -3322,6 +3401,7 @@ fn build_timeline_context(
         kernel_trace_input,
         kernel_device,
         None,
+        source_budget,
     )
 }
 
@@ -3333,14 +3413,14 @@ fn build_timeline_context_with_raw(
     kernel_trace_input: Option<&Path>,
     kernel_device: Option<&str>,
     pre_raw_records: Option<Vec<bh_record::StandardRecord>>,
+    source_budget: &bh_source::SourceBudget,
 ) -> Result<bh_output::history_timeline::TimelineContext, String> {
     let mut ctx = bh_output::history_timeline::TimelineContext::default();
     let mut warnings = Vec::new();
     let mut warnings_total = 0u64;
 
     // report timezone: scan.meta.timezone；缺失保持 None（JS report 模式回退 UTC）。
-    let budget = bh_source::SourceBudget::default();
-    if let Ok(scan) = bh_source::scan_reader(text.as_bytes(), &budget) {
+    if let Ok(scan) = bh_source::scan_reader(text.as_bytes(), source_budget) {
         ctx.report_timezone = scan.meta.timezone.clone();
     }
 
@@ -3467,10 +3547,16 @@ fn build_timeline_context_with_raw(
         );
     }
 
-    collect_timeline_supplemental(input, &mut ctx, &mut warnings, &mut warnings_total);
+    collect_timeline_supplemental(
+        input,
+        &mut ctx,
+        &mut warnings,
+        &mut warnings_total,
+        source_budget,
+    );
 
     if let Some(pm_input) = power_monitor_input {
-        let out = bh_engine::extract_power_monitor(pm_input, &bh_engine::SourceBudget::default())
+        let out = bh_engine::extract_power_monitor(pm_input, source_budget)
             .map_err(|e| format!("Power Monitor: {e}"))?;
         if out.records.is_empty() {
             return Err("Power Monitor: no samples".to_string());
@@ -3487,13 +3573,8 @@ fn build_timeline_context_with_raw(
     }
     if let Some(trace_input) = kernel_trace_input {
         let device = kernel_device.ok_or_else(|| "Kernel Trace: missing device".to_string())?;
-        let out = bh_engine::extract_kernel_trace(
-            input,
-            trace_input,
-            device,
-            &bh_engine::SourceBudget::default(),
-        )
-        .map_err(|e| format!("Kernel Trace: {e}"))?;
+        let out = bh_engine::extract_kernel_trace(input, trace_input, device, source_budget)
+            .map_err(|e| format!("Kernel Trace: {e}"))?;
         append_timeline_csv_events(
             &mut ctx.source_events,
             "Kernel Trace",
@@ -3507,7 +3588,7 @@ fn build_timeline_context_with_raw(
     if let Some(raw) = pre_raw_records {
         ctx.raw_records = raw;
     } else {
-        match bh_engine::extract_records(input, &bh_engine::SourceBudget::default()) {
+        match bh_engine::extract_records(input, source_budget) {
             Ok(out) => ctx.raw_records = out.raw.records,
             Err(e) => timeline_warn(
                 &mut warnings,
@@ -3629,14 +3710,28 @@ fn build_timeline_context_with_raw(
 fn derive_history_findings_view(
     input: &Path,
 ) -> Result<HistoryFindingsDerived, HistoryFindingsError> {
-    derive_history_findings_view_with_aux(input, None, None, None, true)
+    derive_history_findings_view_with_aux(
+        input,
+        None,
+        None,
+        None,
+        true,
+        &bh_engine::SourceBudget::default(),
+    )
 }
 
 fn derive_history_findings_view_for_ai(
     input: &Path,
 ) -> Result<HistoryFindingsDerived, HistoryFindingsError> {
     // AI 输出不含 Timeline：跳过纯 Timeline 上下文/视图派生，B2 report/view 与冻结 AI 字节不变。
-    derive_history_findings_view_with_aux(input, None, None, None, false)
+    derive_history_findings_view_with_aux(
+        input,
+        None,
+        None,
+        None,
+        false,
+        &bh_engine::SourceBudget::default(),
+    )
 }
 
 fn derive_history_findings_view_with_aux(
@@ -3645,6 +3740,7 @@ fn derive_history_findings_view_with_aux(
     kernel_trace_input: Option<&Path>,
     kernel_device: Option<&str>,
     need_timeline: bool,
+    source_budget: &bh_engine::SourceBudget,
 ) -> Result<HistoryFindingsDerived, HistoryFindingsError> {
     derive_history_findings_with_pre(
         input,
@@ -3653,6 +3749,7 @@ fn derive_history_findings_view_with_aux(
         kernel_device,
         need_timeline,
         None,
+        source_budget,
     )
 }
 
@@ -3664,9 +3761,10 @@ fn derive_history_findings_with_pre(
     kernel_device: Option<&str>,
     need_timeline: bool,
     pre_raw_records: Option<Vec<bh_record::StandardRecord>>,
+    source_budget: &bh_engine::SourceBudget,
 ) -> Result<HistoryFindingsDerived, HistoryFindingsError> {
-    let (text, source_id, content_sha) =
-        read_history_input(input).map_err(HistoryFindingsError::Engine)?;
+    let (text, source_id, content_sha) = read_history_input_with_budget(input, source_budget)
+        .map_err(HistoryFindingsError::Engine)?;
     let lines = bh_history_events::build_history_events(&text, &source_id)
         .map_err(HistoryFindingsError::Events)?;
     let entry_name = bh_source::source_display_name(input);
@@ -3731,6 +3829,7 @@ fn derive_history_findings_with_pre(
                 kernel_trace_input,
                 kernel_device,
                 Some(pre_raw),
+                source_budget,
             ),
             None => build_timeline_context(
                 input,
@@ -3738,6 +3837,7 @@ fn derive_history_findings_with_pre(
                 power_monitor_input,
                 kernel_trace_input,
                 kernel_device,
+                source_budget,
             ),
         }
         .map_err(HistoryFindingsError::TimelineCorrupt)?;
@@ -3895,10 +3995,16 @@ fn history_error_exit(e: &bh_history_events::HistoryEventsError) -> ExitCode {
 /// extract_from_text 先例（无 dumpstate 头整文件按 history 段消费）。
 /// 返回 (报告文本, source_id 域分离哈希, 内容 SHA-256 hex＝envelope_id 口径)。
 fn read_history_input(input: &Path) -> Result<(String, String, String), bh_engine::EngineError> {
+    read_history_input_with_budget(input, &bh_source::SourceBudget::default())
+}
+
+fn read_history_input_with_budget(
+    input: &Path,
+    budget: &bh_source::SourceBudget,
+) -> Result<(String, String, String), bh_engine::EngineError> {
     use sha2::{Digest, Sha256};
-    let budget = bh_source::SourceBudget::default();
     let main =
-        bh_source::read_main_entry_bytes(input, &budget).map_err(bh_engine::EngineError::Source)?;
+        bh_source::read_main_entry_bytes(input, budget).map_err(bh_engine::EngineError::Source)?;
     let body = main.bytes;
     let sha: [u8; 32] = Sha256::digest(&body).into();
     let source_id = bh_provenance::source::source_id_from_content(&sha).to_hex();
@@ -4734,8 +4840,9 @@ fn run_v2_export_html(
     out_dir: PathBuf,
     v2f: &V2ExportFlags,
     d: DedicatedExportInputs,
+    source_budget: &bh_engine::SourceBudget,
 ) -> Result<ExitCode, String> {
-    match run_v2_export_html_inner(&case, &out_dir, v2f, &d) {
+    match run_v2_export_html_inner(&case, &out_dir, v2f, &d, source_budget) {
         Ok(manifest) => Ok(print_m19(&manifest)),
         Err(V2ExportFailure::Output(e)) => Ok(output_error_exit(&e)),
         Err(V2ExportFailure::History(e)) => Ok(history_presentation_error_exit(&e)),
@@ -4753,6 +4860,7 @@ fn run_v2_export_html_inner(
     out_dir: &Path,
     v2f: &V2ExportFlags,
     d: &DedicatedExportInputs,
+    source_budget: &bh_engine::SourceBudget,
 ) -> Result<bh_output::ExportManifest, V2ExportFailure> {
     if d.kt.is_some() != d.kdev.is_some() {
         return Err(V2ExportFailure::Output(output_usage_error(
@@ -4776,6 +4884,7 @@ fn run_v2_export_html_inner(
             match prepare_power_window_report_checked(
                 &v2f.power_snapshots,
                 bh_output::POWER_WINDOW_TOP_DEFAULT,
+                source_budget,
             ) {
                 Ok(r) => Some(r),
                 Err(code) => return Err(V2ExportFailure::Reported(code)),
@@ -4811,7 +4920,7 @@ fn run_v2_export_html_inner(
 
     // 主输入单次 extract_records（纯自动聚合模式整个主输入仅此 1 次 extract）
     if let Some(mp) = main_in.as_deref() {
-        match bh_engine::extract_records(mp, &bh_engine::SourceBudget::default()) {
+        match bh_engine::extract_records(mp, source_budget) {
             Ok(out) => {
                 if pure_auto {
                     let rv = out.stats.report_version;
@@ -4937,6 +5046,7 @@ fn run_v2_export_html_inner(
             d.kdev.as_deref(),
             true,
             pre_raw,
+            source_budget,
         ) {
             Ok(dv) => {
                 timeline_view = dv.timeline;
@@ -4974,9 +5084,7 @@ fn run_v2_export_html_inner(
                 ));
                 // 降级分支也尝试读取主入口文本供 Estimated power / C1 解析
                 if power_raw_text.is_none() {
-                    if let Ok(m) =
-                        bh_source::read_main_entry_bytes(hp, &bh_source::SourceBudget::default())
-                    {
+                    if let Ok(m) = bh_source::read_main_entry_bytes(hp, source_budget) {
                         power_raw_text = Some(String::from_utf8_lossy(&m.bytes).into_owned());
                     }
                 }
@@ -5189,6 +5297,7 @@ mod cli_help_tests {
                 "--input",
                 "--output",
                 "--max-entries",
+                "--max-uncompressed-mb",
                 "--vendor-extension",
                 "--fail-on-partial",
             ],
@@ -5228,6 +5337,7 @@ mod cli_help_tests {
                 "--power-snapshot",
                 "--no-vendor",
                 "--max-entries",
+                "--max-uncompressed-mb",
             ],
             "serve" => &["--port", "--bind"],
             "ai-context" => &[
@@ -5247,7 +5357,12 @@ mod cli_help_tests {
             "attribute" => &["--input", "--top", "--format"],
             "power-use" => &["--input", "--top", "--format"],
             "power-window" => &["--input", "--top", "--format"],
-            "extract-records" => &["--input", "--projection", "--max-entries"],
+            "extract-records" => &[
+                "--input",
+                "--projection",
+                "--max-entries",
+                "--max-uncompressed-mb",
+            ],
             "job-pairs" | "jbc-diagnostics" | "history-events" | "history-records"
             | "history-findings" | "power-monitor" | "broadcasts" | "dmesg" | "wearable" => {
                 &["--input"]
@@ -5265,6 +5380,34 @@ mod cli_help_tests {
             "wakeup-reason" => &["--input", "--device"],
             "activity" => &["--input", "--packages"],
             _ => &[],
+        }
+    }
+
+    #[test]
+    fn source_budget_override_is_explicit_and_bounded() {
+        let default = bh_engine::SourceBudget::default();
+        let unchanged = super::budget_with_limits(None, None);
+        assert_eq!(unchanged.max_entries, default.max_entries);
+        assert_eq!(
+            unchanged.max_entry_uncompressed,
+            default.max_entry_uncompressed
+        );
+        assert_eq!(
+            unchanged.max_total_uncompressed,
+            default.max_total_uncompressed
+        );
+        assert_eq!(unchanged.max_total_bytes, default.max_total_bytes);
+        assert_eq!(unchanged.max_compression_ratio, 200);
+
+        let custom = super::budget_with_limits(Some(42), Some(8192));
+        assert_eq!(custom.max_entries, 42);
+        assert_eq!(custom.max_entry_uncompressed, 8192 * 1024 * 1024);
+        assert_eq!(custom.max_total_uncompressed, 8192 * 1024 * 1024);
+        assert_eq!(custom.max_total_bytes, 8192 * 1024 * 1024);
+        assert_eq!(custom.max_compression_ratio, 200);
+        assert_eq!(super::parse_max_uncompressed_mb("8192").unwrap(), 8192);
+        for bad in ["0", "8193", "-1", "abc"] {
+            assert!(super::parse_max_uncompressed_mb(bad).is_err(), "{bad}");
         }
     }
 

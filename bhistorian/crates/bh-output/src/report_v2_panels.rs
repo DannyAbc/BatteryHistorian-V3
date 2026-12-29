@@ -240,6 +240,352 @@ fn help_block(summary_text: &str, inner_html: &str) -> String {
     )
 }
 
+fn tl_text(zh: &str, en: &str) -> String {
+    format!(
+        "<span class=\"pv2-tl-zh\">{}</span><span class=\"pv2-tl-en\" lang=\"en\">{}</span>",
+        esc(zh),
+        esc(en)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimelineInterval {
+    start_ms: i64,
+    end_ms: i64,
+}
+
+fn merge_timeline_intervals(mut intervals: Vec<TimelineInterval>) -> Vec<TimelineInterval> {
+    intervals.retain(|it| it.end_ms > it.start_ms);
+    intervals.sort_by_key(|it| (it.start_ms, it.end_ms));
+    let mut out: Vec<TimelineInterval> = Vec::new();
+    for it in intervals {
+        if let Some(last) = out.last_mut() {
+            if it.start_ms <= last.end_ms {
+                last.end_ms = last.end_ms.max(it.end_ms);
+                continue;
+            }
+        }
+        out.push(it);
+    }
+    out
+}
+
+fn timeline_overlap_ms(a: TimelineInterval, b: TimelineInterval) -> i64 {
+    (a.end_ms.min(b.end_ms) - a.start_ms.max(b.start_ms)).max(0)
+}
+
+fn screen_on_intervals(
+    events: &[crate::history_timeline::TimelineSourceEvent],
+) -> Vec<TimelineInterval> {
+    merge_timeline_intervals(
+        events
+            .iter()
+            .filter(|e| {
+                e.source == "Battery History"
+                    && e.metric == "Screen"
+                    && matches!(e.value.to_ascii_lowercase().as_str(), "true" | "1" | "on")
+            })
+            .map(|e| TimelineInterval {
+                start_ms: e.start_ms,
+                end_ms: e.end_ms.max(e.start_ms),
+            })
+            .collect(),
+    )
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BrightnessCalibration {
+    screen_on_ms: i64,
+    by_bucket: BTreeMap<i64, i64>,
+    unrecorded_ms: i64,
+}
+
+fn calibrate_brightness(
+    events: &[crate::history_timeline::TimelineSourceEvent],
+) -> BrightnessCalibration {
+    let screen = screen_on_intervals(events);
+    let brightness: Vec<(i64, TimelineInterval)> = events
+        .iter()
+        .filter(|e| e.source == "Battery History" && e.metric == "Brightness")
+        .filter_map(|e| {
+            e.value.parse::<i64>().ok().map(|bucket| {
+                (
+                    bucket,
+                    TimelineInterval {
+                        start_ms: e.start_ms,
+                        end_ms: e.end_ms.max(e.start_ms),
+                    },
+                )
+            })
+        })
+        .collect();
+    let mut out = BrightnessCalibration {
+        screen_on_ms: screen.iter().map(|it| it.end_ms - it.start_ms).sum(),
+        ..BrightnessCalibration::default()
+    };
+    for on in &screen {
+        for (bucket, sample) in &brightness {
+            let overlap = timeline_overlap_ms(*on, *sample);
+            if overlap > 0 {
+                *out.by_bucket.entry(*bucket).or_default() += overlap;
+            }
+        }
+    }
+    let observed: i64 = out.by_bucket.values().sum();
+    out.unrecorded_ms = (out.screen_on_ms - observed).max(0);
+    out
+}
+
+fn brightness_bucket_name(bucket: i64) -> (&'static str, &'static str) {
+    match bucket {
+        0 => ("dark（暗档，非 0%）", "dark bucket (not 0%)"),
+        1 => ("dim（微暗档）", "dim bucket"),
+        2 => ("medium（中档）", "medium bucket"),
+        3 => ("light（较亮档）", "light bucket"),
+        4 => ("bright（最亮档）", "bright bucket"),
+        _ => (
+            "未定义档位（保留原始值）",
+            "undefined bucket (raw value retained)",
+        ),
+    }
+}
+
+fn doze_mode_name(mode: &str) -> (&'static str, &'static str) {
+    match mode {
+        "off" => ("未启用 Device Idle", "Device Idle off"),
+        "light" => ("浅度休眠（Light Doze）", "Light device-idle mode"),
+        "full" => (
+            "深度休眠（Deep/Full Doze；DEVICE_IDLE_MODE_DEEP）",
+            "Deep (full) device-idle mode (DEVICE_IDLE_MODE_DEEP)",
+        ),
+        "???" | "unknown" => ("未知/无法判定", "Unknown device-idle mode"),
+        _ => (
+            "厂商扩展值（保留原文）",
+            "Vendor-specific value (raw text retained)",
+        ),
+    }
+}
+
+fn timeline_numeric_range(
+    events: &[crate::history_timeline::TimelineSourceEvent],
+    metric: &str,
+) -> Option<(f64, f64)> {
+    let mut range: Option<(f64, f64)> = None;
+    for e in events
+        .iter()
+        .filter(|e| e.source == "Battery History" && e.metric == metric)
+    {
+        let Ok(v) = e.value.parse::<f64>() else {
+            continue;
+        };
+        if !v.is_finite() {
+            continue;
+        }
+        range = Some(match range {
+            None => (v, v),
+            Some((lo, hi)) => (lo.min(v), hi.max(v)),
+        });
+    }
+    range
+}
+
+fn calibrated_numeric_range(metric: &str, lo: f64, hi: f64) -> Option<String> {
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    let range = |scale: f64, unit: &str, max_dec: usize, min_dec: usize| {
+        format!(
+            "{} – {}{}",
+            format_grouped_dec(lo * scale, max_dec, min_dec),
+            format_grouped_dec(hi * scale, max_dec, min_dec),
+            unit
+        )
+    };
+    match metric {
+        "Temperature" => Some(range(0.1, " °C", 1, 1)),
+        "Voltage" => Some(format!(
+            "{}（{} – {} V）",
+            range(1.0, " mV", 0, 0),
+            format_grouped_dec(lo / 1000.0, 3, 3),
+            format_grouped_dec(hi / 1000.0, 3, 3)
+        )),
+        "Battery Level" => Some(range(1.0, "%", 0, 0)),
+        "Coulomb charge" => Some(range(1.0, " mAh", 0, 0)),
+        _ => None,
+    }
+}
+
+fn timeline_duration_by_value(
+    events: &[crate::history_timeline::TimelineSourceEvent],
+    metric: &str,
+) -> BTreeMap<String, i64> {
+    let mut out = BTreeMap::new();
+    for e in events
+        .iter()
+        .filter(|e| e.source == "Battery History" && e.metric == metric)
+    {
+        *out.entry(e.value.clone()).or_default() += (e.end_ms - e.start_ms).max(0);
+    }
+    out
+}
+
+fn pct_text(part: i64, total: i64) -> String {
+    if total <= 0 {
+        return "—".to_string();
+    }
+    format!(
+        "{}%",
+        format_grouped_dec(part as f64 * 100.0 / total as f64, 2, 2)
+    )
+}
+
+pub(crate) fn timeline_calibration_panel(c: &PanelsCtx<'_>, hidden: bool) -> String {
+    let hidden_attr = if hidden { " hidden" } else { "" };
+    let mut h = format!(
+        "<div class=\"pv2-root pv2-tl-calibration\" id=\"pv2-timeline-calibration\"{hidden_attr}><div class=\"pv2-card\"><h2>{}</h2><p class=\"pv2-note\">{}</p>",
+        tl_text("Timeline 指标口径与校准", "Timeline metric semantics & calibration"),
+        tl_text(
+            "上方 matrix 是按时间排列的指标泳道。此面板只解释并重新汇总报告已有的原始区间，不修改 Timeline 图形或数据。",
+            "The matrix above is a set of time-based metric lanes. This panel explains and re-aggregates the report's existing source intervals without changing Timeline graphics or data."
+        )
+    );
+    if let Some(view) = c.timeline_view {
+        if view.meta.source_sampled || view.meta.omitted_source_rows > 0 {
+            h.push_str(&format!(
+                "<p class=\"pv2-note\">{}</p>",
+                tl_text(
+                    "注意：本报告对 source events 启用了抽样；下方时长、占比与范围只描述已内嵌区间，不能外推为完整日志总量。",
+                    "Note: source events are sampled in this report; durations, shares and ranges below cover only embedded intervals and must not be extrapolated to the full log."
+                )
+            ));
+        }
+        let brightness = calibrate_brightness(&view.source_events);
+        if brightness.screen_on_ms > 0 {
+            let observed = brightness.screen_on_ms - brightness.unrecorded_ms;
+            h.push_str(&format!(
+                "<h3>{}</h3><div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\" id=\"pv2-tl-brightness-calibration\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
+                tl_text("Brightness：仅统计 Screen=on 的重叠区间", "Brightness: overlap with Screen=on only"),
+                tl_text("原始 Sb", "Raw Sb"),
+                tl_text("校准含义", "Calibrated meaning"),
+                tl_text("亮屏时长", "Screen-on duration"),
+                tl_text("占有记录亮屏", "Share of recorded screen-on")
+            ));
+            for (bucket, duration) in &brightness.by_bucket {
+                let (zh, en) = brightness_bucket_name(*bucket);
+                h.push_str(&format!(
+                    "<tr><td><code>{bucket}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    tl_text(zh, en),
+                    format_duration_ms(*duration),
+                    pct_text(*duration, observed)
+                ));
+            }
+            if brightness.unrecorded_ms > 0 {
+                h.push_str(&format!(
+                    "<tr><td><code>—</code></td><td>{}</td><td>{}</td><td>—</td></tr>",
+                    tl_text(
+                        "未记录（首个 Sb 之前；不是 dark 档）",
+                        "Not recorded (before the first Sb; not the dark bucket)"
+                    ),
+                    format_duration_ms(brightness.unrecorded_ms)
+                ));
+            }
+            h.push_str(&format!(
+                "</tbody></table></div><p class=\"pv2-sub-note\">{}</p>",
+                tl_text(
+                    "Sb=0 是 AOSP SCREEN_BRIGHTNESS_DARK 原始档位，不是 0% 亮度，也不是默认缺失值；只有“—”表示尚无亮度记录。",
+                    "Sb=0 is AOSP SCREEN_BRIGHTNESS_DARK, not 0% brightness and not a missing-value default; only an em dash means no brightness sample yet."
+                )
+            ));
+        }
+
+        let doze = timeline_duration_by_value(&view.source_events, "Doze");
+        if !doze.is_empty() {
+            h.push_str(&format!(
+                "<h3>{}</h3><div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\" id=\"pv2-tl-doze-calibration\"><thead><tr><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
+                tl_text("Doze：按原始 device_idle 状态汇总", "Doze: durations by raw device_idle state"),
+                tl_text("原始 di", "Raw di"),
+                tl_text("Android 语义", "Android meaning"),
+                tl_text("区间时长", "Interval duration")
+            ));
+            for (mode, duration) in doze {
+                let (zh, en) = doze_mode_name(&mode);
+                h.push_str(&format!(
+                    "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+                    esc(&mode),
+                    tl_text(zh, en),
+                    format_duration_ms(duration)
+                ));
+            }
+            h.push_str("</tbody></table></div>");
+        }
+
+        let mut numeric = String::new();
+        for metric in ["Battery Level", "Temperature", "Voltage", "Coulomb charge"] {
+            if let Some((lo, hi)) = timeline_numeric_range(&view.source_events, metric) {
+                if let Some(text) = calibrated_numeric_range(metric, lo, hi) {
+                    let raw = format!(
+                        "{} – {}",
+                        format_grouped_dec(lo, 1, 0),
+                        format_grouped_dec(hi, 1, 0)
+                    );
+                    numeric.push_str(&format!(
+                        "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                        esc(metric),
+                        esc(&raw),
+                        esc(&text)
+                    ));
+                }
+            }
+        }
+        if !numeric.is_empty() {
+            h.push_str(&format!(
+                "<h3>{}</h3><div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\" id=\"pv2-tl-numeric-calibration\"><thead><tr><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>{numeric}</tbody></table></div>",
+                tl_text("数值项：原始范围与单位校准", "Numeric metrics: raw ranges and calibrated units"),
+                tl_text("指标", "Metric"),
+                tl_text("原始最小 – 最大值", "Raw min – max"),
+                tl_text("校准后范围", "Calibrated range")
+            ));
+        }
+    }
+
+    let definitions = [
+        ("Screen", "S", "亮屏状态 true/false；与亮度档位独立记录。", "Screen on/off state; recorded independently from brightness."),
+        ("Brightness", "Sb", "0–4 档位：dark / dim / medium / light / bright；不是百分比。", "Buckets 0–4: dark / dim / medium / light / bright; not a percentage."),
+        ("Doze", "di", "off=未启用，light=浅度休眠，full=深度休眠（AOSP DEVICE_IDLE_MODE_DEEP），???=未知。", "off=inactive, light=light idle, full=deep idle (AOSP DEVICE_IDLE_MODE_DEEP), ???=unknown."),
+        ("Battery Level", "Bl", "剩余电量百分比（%）。", "Remaining battery level in percent (%)."),
+        ("Temperature", "Bt", "原始单位为 0.1°C；显示值为原值 ÷10，例如 350=35.0°C。", "Raw unit is 0.1°C; display divides by 10, e.g. 350=35.0°C."),
+        ("Voltage", "Bv", "原始与泳道单位均为 mV；1000 mV=1 V。", "Raw and lane values are mV; 1000 mV=1 V."),
+        ("Coulomb charge", "Bcc", "库仑计剩余电量读数，单位 mAh，不是本区间耗电量。", "Coulomb-counter remaining-charge reading in mAh, not energy consumed during an interval."),
+        ("Plug / Plugged", "Bp / BP", "Bp：n/a/u/w=无/交流/USB/无线；BP：是否外接供电。", "Bp: n/a/u/w=none/AC/USB/wireless; BP: external-power connected or not."),
+        ("Charging status / Charging on", "Bs / ch", "Bs：?=未知、n=未充电、d=放电、c=充电、f=已满；ch 为充电开关状态。", "Bs: ?=unknown, n=not charging, d=discharging, c=charging, f=full; ch is the charging state flag."),
+        ("Mobile / Wifi signal strength", "Pss / Wss", "0–4 等级：none / poor / moderate / good / great；不是 dBm，0=none 不是数值缺失。", "Levels 0–4: none / poor / moderate / good / great; not dBm, and 0=none is not missing data."),
+        ("Mobile network type", "Pcn", "移动网络类型文本（如 nr、oos、lte），不是信号强度。", "Mobile network type text (e.g. nr, oos, lte), not signal strength."),
+        ("Network connectivity", "Ecn", "网络接口类型及连接状态（如 TYPE_WIFI / CONNECTED）。", "Network interface type and connection state (e.g. TYPE_WIFI / CONNECTED)."),
+        ("Wifi supplicant", "Wsp", "Wi-Fi 协商状态机，如 compl=COMPLETED、ascing=ASSOCIATING。", "Wi-Fi supplicant state machine, e.g. compl=COMPLETED, ascing=ASSOCIATING."),
+        ("CPU running", "r", "CPU 处于运行状态的覆盖区间；色块不是时长数值。", "Coverage intervals while the CPU is running; bars are not numeric durations."),
+        ("Wakelock / Job / Sync / Top app", "w / Ejb / Esy / Etp", "按名称或 UID 的服务/实体活动区间；标签不是数值。", "Named service/entity activity intervals by name or UID; labels are not numeric values."),
+        ("GPS / Sensor / Audio / Camera / Video", "g / s / a / ca / v", "布尔活动状态；仅 On 区间着色，空白为 Off 或无覆盖。", "Boolean activity states; On intervals are colored, blank means Off or no coverage."),
+        ("Health", "Bh", "电池健康枚举：g=good、h=overheat、d=dead、v=over-voltage、c=cold、f=failure、?=unknown。", "Battery health enum: g=good, h=overheat, d=dead, v=over-voltage, c=cold, f=failure, ?=unknown."),
+    ];
+    h.push_str(&format!(
+        "<details class=\"pv2-details\"><summary>{}</summary><div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\" id=\"pv2-tl-metric-definitions\"><thead><tr><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
+        tl_text("查看全部常用 matrix 指标定义", "View common matrix metric definitions"),
+        tl_text("指标", "Metric"),
+        tl_text("原始字段", "Raw field"),
+        tl_text("含义与量纲", "Meaning and units")
+    ));
+    for (metric, raw, zh, en) in definitions {
+        h.push_str(&format!(
+            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+            esc(metric),
+            esc(raw),
+            tl_text(zh, en)
+        ));
+    }
+    h.push_str("</tbody></table></div></details></div></div>\n");
+    h
+}
+
 fn explain_card(what: &str, who: &str, power_use: &str, note: &str) -> String {
     let row = |k: &str, v: &str| {
         format!(
@@ -774,6 +1120,7 @@ pub(crate) fn power_section(c: &PanelsCtx<'_>, bridge_attached: bool) -> String 
     let _tf = tf_of(c);
     let p = c.power;
     let mut h = String::from("<section id=\"tab-power\">\n<div class=\"pv2-root\">\n<h2>耗电洞察（高耗电时段拆解与窗内应用归因）</h2>\n");
+    h.push_str(POWER_BILINGUAL_CSS);
     h.push_str(&format!(
         "<p class=\"pv2-note\">时区：{} · 数据来源分面展示，不跨 nature 求和。时段内 per-app mAh 只在多快照差分边界吻合时给精确值；单快照绝不把累计 mAh 摊入时段。</p>",
         esc(&p.tz_label)
@@ -1625,6 +1972,16 @@ fn snapshot_card_html(sw: &SnapshotWindowView, is_total: bool) -> String {
     h
 }
 
+const POWER_BILINGUAL_CSS: &str = "<style>.pv2-root .pv2-power-en { display:none; } html[lang=\"en\"] .pv2-root .pv2-power-zh { display:none; } html[lang=\"en\"] .pv2-root .pv2-power-en { display:inline; }</style>";
+
+fn power_bi(zh: &str, en: &str) -> String {
+    format!(
+        "<span data-i18n-skip=\"1\"><span class=\"pv2-power-zh\">{}</span><span class=\"pv2-power-en\">{}</span></span>",
+        esc(zh),
+        esc(en)
+    )
+}
+
 fn drain_window_card(
     w: &DrainWindowView,
     non_charge_first8: &[&DrainWindowView],
@@ -1791,13 +2148,11 @@ fn drain_window_card(
     }
     h.push_str("</select>");
     h.push_str("<select class=\"pv2-select pv2-app-filter\"><option value=\"all\" selected>全部 UID</option><option value=\"app\">隐藏系统提示 UID</option></select></div>");
-    if !w.cpu_col_show {
-        let cpu_msg = if w.cpu_sort_enabled {
-            "CPU 列已隐藏：本窗内各 UID 的 Dcpu 折算 CPU 时间均为 0，不展示全 0 列。".to_string()
-        } else {
-            w.cpu_disabled_note.clone()
-        };
-        h.push_str(&format!("<p class=\"pv2-sub-note\">{}</p>", esc(&cpu_msg)));
+    if !w.cpu_col_show && !w.cpu_disabled_note.is_empty() {
+        h.push_str(&format!(
+            "<p class=\"pv2-sub-note\">{}</p>",
+            esc(&w.cpu_disabled_note)
+        ));
     }
     let cpu_th = if w.cpu_col_show {
         "<th>CPU 时间</th>"
@@ -1885,8 +2240,55 @@ fn drain_window_card(
     }
     h.push_str("</div>"); // left
 
-    // 右：为什么耗电（锁名与唤醒原因完整换行显示 + 整行 title 悬浮完整提示）
+    // 右：先综合多源证据，再保留锁名与唤醒原因下钻。
     h.push_str("<div><h4>为什么耗电（窗内上下文证据）</h4>");
+    h.push_str("<div class=\"pv2-card\" style=\"padding:8px;margin:0 0 8px\" data-power-causes=\"1\">");
+    h.push_str(&format!(
+        "<p class=\"pv2-note\" style=\"margin-top:0\"><strong>{}</strong><br>{}</p>",
+        power_bi("本窗候选原因", "Candidate factors in this window"),
+        power_bi(
+            "按观测覆盖与记录强度排序；表示时段相关证据，不是 mAh 拆分或确定因果。",
+            "Ranked by observed coverage and signal strength; these are correlations, not mAh attribution or proof of causality."
+        )
+    ));
+    if w.causes.is_empty() {
+        h.push_str(&format!(
+            "<p class=\"pv2-muted\">{}</p>",
+            power_bi(
+                "本窗暂无可展示的已观测活动信号；未记录不等于未发生。",
+                "No observed activity signals are available for this window; absence of records is not proof of inactivity."
+            )
+        ));
+    }
+    for cause in &w.causes {
+        h.push_str(&format!(
+            "<div data-cause-key=\"{}\" style=\"margin:7px 0\"><div class=\"pv2-head-row\" style=\"margin-bottom:2px\"><strong>{}</strong>{}</div><p class=\"pv2-sub-note\" style=\"margin:0\">{}</p></div>",
+            esc(&cause.key),
+            power_bi(&cause.label_zh, &cause.label_en),
+            nature_badge(&cause.nature),
+            power_bi(&cause.detail_zh, &cause.detail_en),
+        ));
+    }
+    h.push_str("</div>");
+    if !w.evidence.is_empty() {
+        h.push_str("<details class=\"pv2-details\" data-power-evidence=\"1\"><summary>");
+        h.push_str(&power_bi(
+            &format!("本窗证据明细（{} 项）", w.evidence.len()),
+            &format!("Observed evidence in this window ({} items)", w.evidence.len()),
+        ));
+        h.push_str("</summary>");
+        for row in &w.evidence {
+            h.push_str(&format!(
+                "<div data-evidence-key=\"{}\" style=\"margin:6px 0\"><div class=\"pv2-head-row\" style=\"margin-bottom:1px\"><strong>{}</strong><span class=\"pv2-muted\">{} · {}</span></div><div class=\"pv2-sub-note\">{}</div></div>",
+                esc(&row.key),
+                power_bi(&row.label_zh, &row.label_en),
+                esc(&row.source_tag),
+                esc(&row.nature),
+                power_bi(&row.value_zh, &row.value_en),
+            ));
+        }
+        h.push_str("</details>");
+    }
     h.push_str("<p class=\"pv2-note\"><strong>唤醒锁名 Top5（按窗内持有总时长，锁名完整显示，悬停整行看时长）</strong></p>");
     if w.lock_rows.is_empty() {
         h.push_str("<p class=\"pv2-muted\">窗内无持续 ≥1 秒的可归因 wakelock 锁名区间</p>");
@@ -4275,5 +4677,109 @@ DUMP OF SERVICE battery:
         assert!(h.contains("异常信号（case）"));
         assert!(!h.contains("异常信号（case＋B2）"));
         assert!(h.contains("合计 0 条不等于「设备无异常」") || h.contains("合计 0 不等于"));
+    }
+
+    fn brightness_test_events() -> Vec<crate::history_timeline::TimelineSourceEvent> {
+        vec![
+            tl_ev("Battery History", "Screen", 0, 1_000, "true"),
+            tl_ev("Battery History", "Screen", 1_000, 2_000, "false"),
+            tl_ev("Battery History", "Brightness", 100, 400, "0"),
+            tl_ev("Battery History", "Brightness", 400, 700, "1"),
+            tl_ev("Battery History", "Brightness", 700, 1_000, "0"),
+        ]
+    }
+
+    #[test]
+    fn timeline_brightness_separates_real_dark_from_unrecorded() {
+        let got = calibrate_brightness(&brightness_test_events());
+        assert_eq!(got.screen_on_ms, 1_000);
+        assert_eq!(got.by_bucket.get(&0), Some(&600));
+        assert_eq!(got.by_bucket.get(&1), Some(&300));
+        assert_eq!(got.unrecorded_ms, 100);
+        assert_eq!(pct_text(600, 900), "66.67%");
+        assert!(brightness_bucket_name(0).0.contains("非 0%"));
+        assert!(brightness_bucket_name(0).0.contains("dark"));
+    }
+
+    #[test]
+    fn timeline_doze_and_numeric_units_use_aosp_semantics() {
+        assert!(doze_mode_name("light").0.contains("浅度休眠"));
+        assert!(doze_mode_name("full").0.contains("深度休眠"));
+        assert!(doze_mode_name("full").0.contains("DEVICE_IDLE_MODE_DEEP"));
+        assert_eq!(doze_mode_name("off").1, "Device Idle off");
+        assert_eq!(
+            calibrated_numeric_range("Temperature", 250.0, 350.0).as_deref(),
+            Some("25.0 – 35.0 °C")
+        );
+        assert_eq!(
+            calibrated_numeric_range("Voltage", 3_660.0, 4_244.0).as_deref(),
+            Some("3,660 – 4,244 mV（3.660 – 4.244 V）")
+        );
+        assert_eq!(
+            calibrated_numeric_range("Battery Level", 30.0, 88.0).as_deref(),
+            Some("30 – 88%")
+        );
+        assert_eq!(
+            calibrated_numeric_range("Coulomb charge", 701.0, 1_803.0).as_deref(),
+            Some("701 – 1,803 mAh")
+        );
+    }
+
+    #[test]
+    fn timeline_calibration_panel_is_external_bilingual_and_data_driven() {
+        let mut events = brightness_test_events();
+        events.extend([
+            tl_ev("Battery History", "Doze", 0, 1_000, "full"),
+            tl_ev("Battery History", "Temperature", 0, 500, "250"),
+            tl_ev("Battery History", "Temperature", 500, 1_000, "350"),
+            tl_ev("Battery History", "Voltage", 0, 1_000, "3660"),
+        ]);
+        let tl_ctx = crate::history_timeline::TimelineContext {
+            source_events: events,
+            ..Default::default()
+        };
+        let view = crate::history_timeline::build_history_timeline_view_with_context(
+            &[],
+            "test",
+            35,
+            &tl_ctx,
+        );
+        let b = CtxBundle::new(&[]);
+        let mut c = b.ctx(&[], None, None, None, &[], None);
+        c.timeline_view = Some(&view);
+        let h = timeline_calibration_panel(&c, false);
+        assert!(h.contains("id=\"pv2-timeline-calibration\""));
+        assert!(!h.contains("id=\"pv2-timeline-calibration\" hidden"));
+        assert!(h.contains("id=\"pv2-tl-brightness-calibration\""));
+        assert!(h.contains("id=\"pv2-tl-doze-calibration\""));
+        assert!(h.contains("id=\"pv2-tl-numeric-calibration\""));
+        assert!(h.contains("id=\"pv2-tl-metric-definitions\""));
+        assert!(h.contains("100 ms"));
+        assert!(h.contains("600 ms"));
+        assert!(h.contains("66.67%"));
+        assert!(h.contains("首个 Sb 之前"));
+        assert!(h.contains("before the first Sb"));
+        assert!(h.contains("SCREEN_BRIGHTNESS_DARK"));
+        assert!(h.contains("DEVICE_IDLE_MODE_DEEP"));
+        assert!(h.contains("25.0 – 35.0 °C"));
+        assert!(h.contains("3,660 mV"));
+        assert!(h.contains("not dBm"));
+        assert!(h.contains("pv2-tl-zh"));
+        assert!(h.contains("pv2-tl-en"));
+        assert!(!h.contains("<section"));
+        assert!(!h.contains("#tab-timeline"));
+        let hidden = timeline_calibration_panel(&c, true);
+        assert!(hidden.contains("id=\"pv2-timeline-calibration\" hidden"));
+    }
+
+    #[test]
+    fn power_bilingual_text_has_local_language_pair_and_escapes() {
+        let html = power_bi("屏幕 <高亮>", "Screen <bright>");
+        assert!(html.contains("data-i18n-skip=\"1\""));
+        assert!(html.contains("pv2-power-zh"));
+        assert!(html.contains("pv2-power-en"));
+        assert!(html.contains("屏幕 &lt;高亮&gt;"));
+        assert!(html.contains("Screen &lt;bright&gt;"));
+        assert!(POWER_BILINGUAL_CSS.contains("html[lang=\"en\"]"));
     }
 }

@@ -10,6 +10,8 @@
 //! - 窗内应用榜用完整 uid（`pool_uid`/`uid` Int，保留 user 位）聚合；wakelock 区间遵循 D2=B（同 `history_findings` 规则，
 //!   独立实现使 `history_findings.rs` 零改动）；`Ejb` 按 `pool_index` 开闭区间；`Ewa` 瞬时事件计数（不计 `Eal`）；
 //!   `Etw` 只计进入（非 `-`）；`Dcpu` 单位 ms（P110 已核），按时间桶与窗口重叠比例用 `i128` 整数算术归属。
+//! - v2 候选原因补充屏幕/亮度、整机与 per-UID Dcpu、亮灭屏持锁、射频/Wi-Fi、定位/传感器/音视频等观测；
+//!   缺测保持 `None`，原因只表达时段相关性，不把累计 Estimated mAh 摊入单窗。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -76,6 +78,28 @@ pub struct WindowMetric {
     pub label: String,
     pub value_text: String,
     pub raw_value: f64,
+    pub nature: String,
+    pub source_tag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WindowCause {
+    pub key: String,
+    pub label_zh: String,
+    pub label_en: String,
+    pub detail_zh: String,
+    pub detail_en: String,
+    pub nature: String,
+    pub strength_milli: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WindowEvidence {
+    pub key: String,
+    pub label_zh: String,
+    pub label_en: String,
+    pub value_zh: String,
+    pub value_en: String,
     pub nature: String,
     pub source_tag: String,
 }
@@ -160,6 +184,8 @@ pub struct DrainWindowView {
     pub median_dt_text: String,
     pub coverage_pct_text: String,
     pub cards: Vec<WindowMetric>,
+    pub causes: Vec<WindowCause>,
+    pub evidence: Vec<WindowEvidence>,
     pub context_svg: String,
     pub app_rows: Vec<WindowAppRow>,
     pub lock_rows: Vec<(String, String, String)>,
@@ -903,8 +929,12 @@ fn build_job_intervals(
 // Dcpu 时间桶（单位 ms，按窗口重叠比例用 i128 整数归属）
 // ---------------------------------------------------------------------------
 
-/// (t_us, start_us, [(uid, cpu_ms_in_bucket)])
-type DcpuBucket = (i64, i64, Vec<(i64, i64)>);
+struct DcpuBucket {
+    t_us: i64,
+    start_us: i64,
+    apps: Vec<(i64, i64)>,
+    system_cpu_ms: Option<i64>,
+}
 
 struct DcpuData {
     buckets: Vec<DcpuBucket>,
@@ -916,35 +946,43 @@ fn build_dcpu_data(
     clear_times_us: &[i64],
     overflow_us: Option<i64>,
 ) -> DcpuData {
-    let sys_lines = records
-        .iter()
-        .filter(|r| {
-            r.order_key.metric_name == "system.history.step"
-                && token_of(r) == "Dcpu"
-                && rec_t_us(r).is_some_and(|t| !overflow_us.is_some_and(|o| t >= o))
-        })
-        .count() as i64;
-    let mut grouped: BTreeMap<i64, BTreeMap<i64, i64>> = BTreeMap::new();
+    let mut sys_grouped: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut app_grouped: BTreeMap<i64, BTreeMap<i64, i64>> = BTreeMap::new();
     for r in records {
-        if r.order_key.metric_name != "app.history.step" || token_of(r) != "Dcpu" {
+        if token_of(r) != "Dcpu" {
             continue;
         }
         let Some(t) = rec_t_us(r) else { continue };
         if overflow_us.is_some_and(|o| t >= o) {
             continue;
         }
-        let Some(uid) = rv_i64(r.values.get("uid")) else {
-            continue;
-        };
-        if uid < 0 {
-            continue;
-        }
         let u = rv_i64(r.values.get("user_time")).unwrap_or(0).max(0);
         let s = rv_i64(r.values.get("system_time")).unwrap_or(0).max(0);
-        *grouped.entry(t).or_default().entry(uid).or_default() += u.saturating_add(s);
+        let cpu_ms = u.saturating_add(s);
+        match r.order_key.metric_name.as_str() {
+            "system.history.step" => {
+                let total = sys_grouped.entry(t).or_default();
+                *total = total.saturating_add(cpu_ms);
+            }
+            "app.history.step" => {
+                let Some(uid) = rv_i64(r.values.get("uid")) else {
+                    continue;
+                };
+                if uid >= 0 {
+                    *app_grouped.entry(t).or_default().entry(uid).or_default() += cpu_ms;
+                }
+            }
+            _ => {}
+        }
     }
-    let mut times: Vec<i64> = grouped.keys().copied().collect();
-    times.sort_unstable();
+    let sys_lines = sys_grouped.len() as i64;
+    let times: Vec<i64> = sys_grouped
+        .keys()
+        .chain(app_grouped.keys())
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let mut dts: Vec<i64> = times
         .windows(2)
         .map(|w| w[1] - w[0])
@@ -954,59 +992,748 @@ fn build_dcpu_data(
     let mut clears: Vec<i64> = clear_times_us.to_vec();
     clears.sort_unstable();
 
+    let total_lines = sys_lines.max(times.len() as i64);
     let mut buckets = Vec::with_capacity(times.len());
     let mut prev_t: Option<i64> = None;
-    for t in &times {
+    for t in times {
         let start_us = if let Some(pt) = prev_t {
             let c = clears
                 .iter()
                 .copied()
-                .filter(|ct| *ct > pt && *ct <= *t)
+                .filter(|ct| *ct > pt && *ct <= t)
                 .max();
-            c.unwrap_or(pt).min(*t)
+            c.unwrap_or(pt).min(t)
         } else {
-            let c = clears.iter().copied().filter(|ct| *ct < *t).max();
+            let c = clears.iter().copied().filter(|ct| *ct < t).max();
             c.map_or_else(
                 || t.saturating_sub(med_dt).max(0),
                 |ct| ct.max(t.saturating_sub(med_dt)),
             )
         };
-        let cpu_list: Vec<(i64, i64)> = grouped.remove(t).unwrap_or_default().into_iter().collect();
-        buckets.push((*t, start_us, cpu_list));
-        prev_t = Some(*t);
+        buckets.push(DcpuBucket {
+            t_us: t,
+            start_us,
+            apps: app_grouped.remove(&t).unwrap_or_default().into_iter().collect(),
+            system_cpu_ms: sys_grouped.remove(&t),
+        });
+        prev_t = Some(t);
     }
     DcpuData {
         buckets,
-        total_lines: sys_lines.max(times.len() as i64),
+        total_lines,
     }
+}
+
+fn prorated_cpu_ms(cpu_ms: i64, overlap_ms: i64, bucket_ms: i64) -> i64 {
+    let num = (cpu_ms as i128) * (overlap_ms as i128);
+    let den = bucket_ms as i128;
+    ((num + den / 2) / den) as i64
 }
 
 fn dcpu_cpu_ms_in_window(dcpu: &DcpuData, a: i64, b: i64) -> BTreeMap<i64, i64> {
     let mut out: BTreeMap<i64, i64> = BTreeMap::new();
-    for (t, s, entries) in &dcpu.buckets {
-        if *t < a || *s >= b {
-            // 时间桶 [s, t] 与窗口 [a, b] 无交集的粗判
-            if overlap_us(*s, *t, a, b) == 0 {
-                continue;
-            }
-        }
-        let ov_us = overlap_us(*s, *t, a, b);
+    for bucket in &dcpu.buckets {
+        let ov_us = overlap_us(bucket.start_us, bucket.t_us, a, b);
         if ov_us == 0 {
             continue;
         }
-        let bucket_ms = (*t - *s) / 1_000;
+        let bucket_ms = (bucket.t_us - bucket.start_us) / 1_000;
         if bucket_ms <= 0 {
             continue;
         }
         let ov_ms = ov_us / 1_000;
-        for (uid, cpu_ms) in entries {
-            let num = (*cpu_ms as i128) * (ov_ms as i128);
-            let den = bucket_ms as i128;
-            let share = ((num + den / 2) / den) as i64;
-            *out.entry(*uid).or_default() += share;
+        for (uid, cpu_ms) in &bucket.apps {
+            *out.entry(*uid).or_default() += prorated_cpu_ms(*cpu_ms, ov_ms, bucket_ms);
         }
     }
     out
+}
+
+fn dcpu_system_cpu_ms_in_window(dcpu: &DcpuData, a: i64, b: i64) -> Option<i64> {
+    let mut found = false;
+    let mut total = 0i64;
+    for bucket in &dcpu.buckets {
+        let Some(cpu_ms) = bucket.system_cpu_ms else {
+            continue;
+        };
+        let ov_us = overlap_us(bucket.start_us, bucket.t_us, a, b);
+        let bucket_ms = (bucket.t_us - bucket.start_us) / 1_000;
+        if ov_us == 0 || bucket_ms <= 0 {
+            continue;
+        }
+        found = true;
+        total = total.saturating_add(prorated_cpu_ms(
+            cpu_ms,
+            ov_us / 1_000,
+            bucket_ms,
+        ));
+    }
+    found.then_some(total)
+}
+
+// ---------------------------------------------------------------------------
+// v2 窗内多源证据与候选原因（只描述观测相关性，不拆分 mAh 或断言因果）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LevelStats {
+    weighted_mean: f64,
+    min: i64,
+    max: i64,
+    known_us: i64,
+    changes: u64,
+}
+
+struct HistorySignals<'a> {
+    records: &'a [StandardRecord],
+    intervals: BTreeMap<&'static str, Vec<(i64, i64)>>,
+    values: BTreeMap<&'static str, Vec<(i64, String)>>,
+}
+
+impl<'a> HistorySignals<'a> {
+    fn new(
+        records: &'a [StandardRecord],
+        clear_times: &[i64],
+        overflow_us: Option<i64>,
+        domain_end_us: i64,
+    ) -> Self {
+        const FLAGS: &[&str] = &[
+            "Pr", "W", "Wr", "Ww", "Ws", "g", "s", "a", "v", "ca", "fl", "b", "bles",
+        ];
+        let mut intervals = BTreeMap::new();
+        for &token in FLAGS {
+            let observed = records.iter().any(|r| {
+                token_of(r) == token
+                    && rec_t_us(r).is_some_and(|t| !overflow_us.is_some_and(|o| t >= o))
+            });
+            if observed {
+                intervals.insert(
+                    token,
+                    bool_intervals(records, token, clear_times, overflow_us, domain_end_us, "state"),
+                );
+            }
+        }
+        let mut values = BTreeMap::new();
+        for &token in &["Sb", "Pss", "Pcn", "di"] {
+            let mut events: Vec<(i64, String)> = records
+                .iter()
+                .filter(|r| token_of(r) == token)
+                .filter_map(|r| {
+                    let t = rec_t_us(r)?;
+                    if overflow_us.is_some_and(|o| t >= o) {
+                        return None;
+                    }
+                    rv_str(r.values.get("value"))
+                        .map(str::to_string)
+                        .or_else(|| rv_i64(r.values.get("num")).map(|v| v.to_string()))
+                        .map(|v| (t, v))
+                })
+                .collect();
+            events.sort_by_key(|e| e.0);
+            if !events.is_empty() {
+                values.insert(token, events);
+            }
+        }
+        Self {
+            records,
+            intervals,
+            values,
+        }
+    }
+
+    fn duration_us(&self, token: &str, a: i64, b: i64) -> Option<i64> {
+        self.intervals
+            .get(token)
+            .map(|iv| sum_overlap_us(iv, a, b))
+    }
+
+    fn start_count(&self, token: &str, a: i64, b: i64) -> u64 {
+        self.records
+            .iter()
+            .filter(|r| {
+                token_of(r) == token
+                    && rec_tr(r) != "-"
+                    && rec_t_us(r).is_some_and(|t| t >= a && t < b)
+            })
+            .count() as u64
+    }
+
+    fn level_stats(&self, token: &str, a: i64, b: i64) -> Option<LevelStats> {
+        let events = self.values.get(token)?;
+        let mut cursor = a;
+        let mut current: Option<i64> = None;
+        let mut weighted = 0.0f64;
+        let mut known_us = 0i64;
+        let mut min = i64::MAX;
+        let mut max = i64::MIN;
+        let mut changes = 0u64;
+        for (t, raw) in events {
+            let Ok(value) = raw.parse::<i64>() else {
+                continue;
+            };
+            if *t <= a {
+                current = Some(value);
+                continue;
+            }
+            if *t >= b {
+                break;
+            }
+            if let Some(v) = current {
+                let dt = (*t - cursor).max(0);
+                weighted += v as f64 * dt as f64;
+                known_us += dt;
+                min = min.min(v);
+                max = max.max(v);
+            }
+            cursor = *t;
+            current = Some(value);
+            changes += 1;
+        }
+        if let Some(v) = current {
+            let dt = (b - cursor).max(0);
+            weighted += v as f64 * dt as f64;
+            known_us += dt;
+            min = min.min(v);
+            max = max.max(v);
+        }
+        (known_us > 0).then_some(LevelStats {
+            weighted_mean: weighted / known_us as f64,
+            min,
+            max,
+            known_us,
+            changes,
+        })
+    }
+
+    fn category_duration_us(&self, token: &str, category: &str, a: i64, b: i64) -> Option<i64> {
+        let events = self.values.get(token)?;
+        let mut cursor = a;
+        let mut active = false;
+        let mut total = 0i64;
+        for (t, value) in events {
+            if *t <= a {
+                active = value == category;
+                continue;
+            }
+            if *t >= b {
+                break;
+            }
+            if active {
+                total += (*t - cursor).max(0);
+            }
+            cursor = *t;
+            active = value == category;
+        }
+        if active {
+            total += (b - cursor).max(0);
+        }
+        Some(total)
+    }
+}
+
+#[derive(Default)]
+struct WindowFacts {
+    window_us: i64,
+    screen_on_us: Option<i64>,
+    brightness: Option<LevelStats>,
+    wakelock_us: Option<i64>,
+    wakelock_screen_on_us: Option<i64>,
+    wakelock_screen_off_us: Option<i64>,
+    system_cpu_ms: Option<i64>,
+    job_us: i64,
+    job_count: u64,
+    alarm_count: u64,
+    wakeup_count: u64,
+    wakeup_reason_count: u64,
+    mobile_radio_us: Option<i64>,
+    signal: Option<LevelStats>,
+    data_connection_changes: u64,
+    wifi_us: Option<i64>,
+    wifi_radio_us: Option<i64>,
+    wifi_scan_us: Option<i64>,
+    wifi_scan_count: u64,
+    gps_us: Option<i64>,
+    sensor_us: Option<i64>,
+    audio_us: Option<i64>,
+    video_us: Option<i64>,
+    camera_us: Option<i64>,
+    flashlight_us: Option<i64>,
+    bluetooth_us: Option<i64>,
+    ble_scan_us: Option<i64>,
+    light_idle_us: Option<i64>,
+    deep_idle_us: Option<i64>,
+    aod_us: Option<i64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_window_facts(
+    a: i64,
+    b: i64,
+    screen_on_iv: &[(i64, i64)],
+    screen_observed: bool,
+    aod_iv: &[(i64, i64)],
+    aod_observed: bool,
+    w_intervals: &[WLockInterval],
+    j_intervals: &[JobInterval],
+    dcpu: &DcpuData,
+    signals: &HistorySignals<'_>,
+    wakeup_count: u64,
+    wakeup_reason_count: u64,
+) -> WindowFacts {
+    let mut lock_ranges = Vec::new();
+    for iv in w_intervals {
+        let s = iv.start_us.max(a);
+        let e = iv.end_us.min(b);
+        if e > s && iv.pool_uid.is_some_and(|uid| uid >= 0) {
+            lock_ranges.push((s, e));
+        }
+    }
+    let lock_ranges = merge_intervals(lock_ranges);
+    let wakelock_us = (!lock_ranges.is_empty())
+        .then(|| lock_ranges.iter().map(|(s, e)| e - s).sum::<i64>());
+    let wakelock_screen_on_us = if screen_observed && wakelock_us.is_some() {
+        Some(
+            lock_ranges
+                .iter()
+                .map(|(s, e)| sum_overlap_us(screen_on_iv, *s, *e))
+                .sum::<i64>(),
+        )
+    } else {
+        None
+    };
+    let wakelock_screen_off_us = match (wakelock_us, wakelock_screen_on_us) {
+        (Some(total), Some(on)) => Some((total - on).max(0)),
+        _ => None,
+    };
+    let mut job_us = 0i64;
+    let mut job_count = 0u64;
+    for job in j_intervals {
+        let ov = overlap_us(job.start_us, job.end_us, a, b);
+        if ov > 0 {
+            job_us = job_us.saturating_add(ov);
+            job_count += 1;
+        }
+    }
+    WindowFacts {
+        window_us: (b - a).max(1),
+        screen_on_us: screen_observed.then(|| sum_overlap_us(screen_on_iv, a, b)),
+        brightness: signals.level_stats("Sb", a, b),
+        wakelock_us,
+        wakelock_screen_on_us,
+        wakelock_screen_off_us,
+        system_cpu_ms: dcpu_system_cpu_ms_in_window(dcpu, a, b),
+        job_us,
+        job_count,
+        alarm_count: signals.start_count("Eal", a, b),
+        wakeup_count,
+        wakeup_reason_count,
+        mobile_radio_us: signals.duration_us("Pr", a, b),
+        signal: signals.level_stats("Pss", a, b),
+        data_connection_changes: signals.start_count("Pcn", a, b),
+        wifi_us: signals.duration_us("W", a, b),
+        wifi_radio_us: signals.duration_us("Wr", a, b),
+        wifi_scan_us: signals.duration_us("Ws", a, b),
+        wifi_scan_count: signals.start_count("Ws", a, b),
+        gps_us: signals.duration_us("g", a, b),
+        sensor_us: signals.duration_us("s", a, b),
+        audio_us: signals.duration_us("a", a, b),
+        video_us: signals.duration_us("v", a, b),
+        camera_us: signals.duration_us("ca", a, b),
+        flashlight_us: signals.duration_us("fl", a, b),
+        bluetooth_us: signals.duration_us("b", a, b),
+        ble_scan_us: signals.duration_us("bles", a, b),
+        light_idle_us: signals.category_duration_us("di", "light", a, b),
+        deep_idle_us: signals.category_duration_us("di", "deep", a, b),
+        aod_us: aod_observed.then(|| sum_overlap_us(aod_iv, a, b)),
+    }
+}
+
+fn pct(value_us: i64, window_us: i64) -> f64 {
+    (value_us as f64 / window_us.max(1) as f64 * 100.0).clamp(0.0, 100.0)
+}
+
+fn evidence(
+    out: &mut Vec<WindowEvidence>,
+    key: &str,
+    label_zh: &str,
+    label_en: &str,
+    value_zh: String,
+    value_en: String,
+    nature: &str,
+    source_tag: &str,
+) {
+    out.push(WindowEvidence {
+        key: key.to_string(),
+        label_zh: label_zh.to_string(),
+        label_en: label_en.to_string(),
+        value_zh,
+        value_en,
+        nature: nature.to_string(),
+        source_tag: source_tag.to_string(),
+    });
+}
+
+fn cause(
+    out: &mut Vec<WindowCause>,
+    key: &str,
+    label_zh: &str,
+    label_en: &str,
+    detail_zh: String,
+    detail_en: String,
+    strength_milli: i64,
+) {
+    out.push(WindowCause {
+        key: key.to_string(),
+        label_zh: label_zh.to_string(),
+        label_en: label_en.to_string(),
+        detail_zh,
+        detail_en,
+        nature: "derived".to_string(),
+        strength_milli,
+    });
+}
+
+fn coverage_cause(
+    out: &mut Vec<WindowCause>,
+    key: &str,
+    label_zh: &str,
+    label_en: &str,
+    duration_us: i64,
+    window_us: i64,
+    strength_milli: i64,
+) {
+    let ratio = pct(duration_us, window_us);
+    cause(
+        out,
+        key,
+        label_zh,
+        label_en,
+        format!("状态开启占比 {} · 累计 {}", format_percent(ratio), format_duration_us(duration_us)),
+        format!("Active for {} of the window · {}", format_percent(ratio), format_duration_us(duration_us)),
+        strength_milli + ratio.round() as i64,
+    );
+}
+
+fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<WindowEvidence>) {
+    let mut causes = Vec::new();
+    let mut rows = Vec::new();
+    let win = facts.window_us;
+    if let Some(screen_us) = facts.screen_on_us {
+        let ratio = pct(screen_us, win);
+        evidence(
+            &mut rows,
+            "screen",
+            "屏幕",
+            "Screen",
+            format!("开启占比 {} · 亮屏 {}", format_percent(ratio), format_duration_us(screen_us)),
+            format!("On for {} · {}", format_percent(ratio), format_duration_us(screen_us)),
+            "derived",
+            "history S",
+        );
+        if screen_us > 0 && ratio >= 5.0 {
+            let high_brightness = facts.brightness.is_some_and(|b| b.weighted_mean >= 2.5);
+            let mut detail_zh = format!("屏幕开启占比 {}", format_percent(ratio));
+            let mut detail_en = format!("Screen on for {} of the window", format_percent(ratio));
+            if let Some(b) = facts.brightness {
+                detail_zh.push_str(&format!(" · 亮度档位均值 {:.1}/4", b.weighted_mean));
+                detail_en.push_str(&format!(" · mean brightness level {:.1}/4", b.weighted_mean));
+            }
+            cause(
+                &mut causes,
+                "screen",
+                if high_brightness { "屏幕常亮 / 高亮度" } else { "屏幕开启" },
+                if high_brightness { "Screen on / high brightness" } else { "Screen on" },
+                detail_zh,
+                detail_en,
+                1_000 + ratio.round() as i64 + if high_brightness { 20 } else { 0 },
+            );
+        }
+    }
+    if let Some(b) = facts.brightness {
+        evidence(
+            &mut rows,
+            "brightness",
+            "屏幕亮度",
+            "Screen brightness",
+            format!(
+                "档位均值 {:.1}/4 · 范围 {}–{} · 覆盖 {}",
+                b.weighted_mean,
+                b.min,
+                b.max,
+                format_percent(pct(b.known_us, win))
+            ),
+            format!(
+                "Mean level {:.1}/4 · range {}–{} · coverage {}",
+                b.weighted_mean,
+                b.min,
+                b.max,
+                format_percent(pct(b.known_us, win))
+            ),
+            "derived",
+            "history Sb",
+        );
+    }
+    if let Some(total) = facts.wakelock_us {
+        let value = match (facts.wakelock_screen_on_us, facts.wakelock_screen_off_us) {
+            (Some(on), Some(off)) => (
+                format!("总持有 {} · 亮屏 {} · 熄屏 {}", format_duration_us(total), format_duration_us(on), format_duration_us(off)),
+                format!("Total {} · screen on {} · screen off {}", format_duration_us(total), format_duration_us(on), format_duration_us(off)),
+            ),
+            _ => (
+                format!("总持有 {} · 亮灭屏拆分缺测", format_duration_us(total)),
+                format!("Total {} · screen-state split unavailable", format_duration_us(total)),
+            ),
+        };
+        evidence(&mut rows, "wakelock", "部分唤醒锁", "Partial wakelocks", value.0, value.1, "derived", "history w");
+        if let Some(off) = facts.wakelock_screen_off_us.filter(|v| *v >= 1_000_000) {
+            let screen_off_us = facts.screen_on_us.map(|on| (win - on).max(0)).unwrap_or(win);
+            cause(
+                &mut causes,
+                "wakelock_off",
+                "熄屏持锁",
+                "Screen-off wakelock",
+                format!("熄屏持锁 {}（占熄屏时间 {}）", format_duration_us(off), format_percent(pct(off, screen_off_us))),
+                format!("Held with screen off for {} ({} of screen-off time)", format_duration_us(off), format_percent(pct(off, screen_off_us))),
+                950 + pct(off, win).round() as i64,
+            );
+        }
+        if let Some(on) = facts.wakelock_screen_on_us.filter(|v| *v >= 1_000_000) {
+            coverage_cause(&mut causes, "wakelock_on", "亮屏持锁", "Screen-on wakelock", on, win, 400);
+        }
+        if facts.screen_on_us.is_none() && total >= 1_000_000 {
+            coverage_cause(&mut causes, "wakelock", "部分唤醒锁", "Partial wakelock", total, win, 800);
+        }
+    }
+    if let Some(cpu_ms) = facts.system_cpu_ms {
+        let equivalent_pct = cpu_ms as f64 * 100_000.0 / win as f64;
+        let value_zh = format!(
+            "user+sys {} · 窗长当量 {}（多核可超过 100%）",
+            format_duration_ms(cpu_ms),
+            format_percent(equivalent_pct)
+        );
+        let value_en = format!(
+            "user+sys {} · {} of window length (multi-core can exceed 100%)",
+            format_duration_ms(cpu_ms),
+            format_percent(equivalent_pct)
+        );
+        evidence(&mut rows, "cpu", "整机 CPU", "Device CPU", value_zh, value_en, "derived", "history Dcpu");
+        if cpu_ms >= 1_000 && equivalent_pct >= 2.0 {
+            cause(
+                &mut causes,
+                "cpu",
+                "CPU 活跃",
+                "CPU activity",
+                format!("整机 CPU user+sys {} · 窗长当量 {}", format_duration_ms(cpu_ms), format_percent(equivalent_pct)),
+                format!("Device CPU user+sys {} · {} of window length", format_duration_ms(cpu_ms), format_percent(equivalent_pct)),
+                900 + equivalent_pct.min(300.0).round() as i64,
+            );
+        }
+    }
+    if let Some(radio_us) = facts.mobile_radio_us {
+        let ratio = pct(radio_us, win);
+        evidence(
+            &mut rows,
+            "mobile_radio",
+            "移动网络射频",
+            "Mobile radio",
+            format!("活跃占比 {} · 累计 {}", format_percent(ratio), format_duration_us(radio_us)),
+            format!("Active for {} · {}", format_percent(ratio), format_duration_us(radio_us)),
+            "derived",
+            "history Pr",
+        );
+        if radio_us >= 1_000_000 {
+            let weak = facts.signal.is_some_and(|s| s.weighted_mean <= 1.5);
+            let mut detail_zh = format!("移动网络射频活跃 {}", format_percent(ratio));
+            let mut detail_en = format!("Mobile radio active for {}", format_percent(ratio));
+            if let Some(s) = facts.signal {
+                detail_zh.push_str(&format!(" · 信号档位均值 {:.1}/4", s.weighted_mean));
+                detail_en.push_str(&format!(" · mean signal level {:.1}/4", s.weighted_mean));
+            }
+            cause(
+                &mut causes,
+                "mobile_radio",
+                if weak { "移动网络射频 / 弱信号" } else { "移动网络射频" },
+                if weak { "Mobile radio / weak signal" } else { "Mobile radio" },
+                detail_zh,
+                detail_en,
+                850 + ratio.round() as i64 + if weak { 30 } else { 0 },
+            );
+        }
+    }
+    if let Some(s) = facts.signal {
+        evidence(
+            &mut rows,
+            "signal",
+            "移动网络信号",
+            "Mobile signal",
+            format!("档位均值 {:.1}/4 · 范围 {}–{} · 变化 {} 次", s.weighted_mean, s.min, s.max, s.changes),
+            format!("Mean level {:.1}/4 · range {}–{} · {} changes", s.weighted_mean, s.min, s.max, s.changes),
+            "derived",
+            "history Pss",
+        );
+    }
+    if facts.data_connection_changes > 0 {
+        evidence(
+            &mut rows,
+            "data_connection",
+            "数据连接状态",
+            "Data connection state",
+            format!("变化 {} 次", facts.data_connection_changes),
+            format!("{} changes", facts.data_connection_changes),
+            "measured",
+            "history Pcn",
+        );
+    }
+    if let Some(wifi_us) = facts.wifi_us.filter(|v| *v > 0) {
+        let ratio = pct(wifi_us, win);
+        evidence(
+            &mut rows,
+            "wifi",
+            "Wi-Fi",
+            "Wi-Fi",
+            format!("开启占比 {} · 累计 {}", format_percent(ratio), format_duration_us(wifi_us)),
+            format!("On for {} · {}", format_percent(ratio), format_duration_us(wifi_us)),
+            "derived",
+            "history W",
+        );
+        coverage_cause(&mut causes, "wifi", "Wi-Fi 开启", "Wi-Fi on", wifi_us, win, 300);
+    }
+    if let Some(radio_us) = facts.wifi_radio_us.filter(|v| *v > 0) {
+        evidence(
+            &mut rows,
+            "wifi_radio",
+            "Wi-Fi 射频",
+            "Wi-Fi radio",
+            format!("活跃占比 {} · 累计 {}", format_percent(pct(radio_us, win)), format_duration_us(radio_us)),
+            format!("Active for {} · {}", format_percent(pct(radio_us, win)), format_duration_us(radio_us)),
+            "derived",
+            "history Wr",
+        );
+    }
+    if facts.wifi_scan_count > 0 || facts.wifi_scan_us.is_some_and(|v| v > 0) {
+        let scan_us = facts.wifi_scan_us.unwrap_or(0);
+        evidence(
+            &mut rows,
+            "wifi_scan",
+            "Wi-Fi 扫描",
+            "Wi-Fi scanning",
+            format!("开始 {} 次 · 扫描状态累计 {}", facts.wifi_scan_count, format_duration_us(scan_us)),
+            format!("{} starts · scanning state {}", facts.wifi_scan_count, format_duration_us(scan_us)),
+            "derived",
+            "history Ws",
+        );
+        cause(
+            &mut causes,
+            "wifi_scan",
+            "Wi-Fi 扫描",
+            "Wi-Fi scanning",
+            format!("扫描开始 {} 次 · 状态累计 {}", facts.wifi_scan_count, format_duration_us(scan_us)),
+            format!("{} scan starts · scanning state {}", facts.wifi_scan_count, format_duration_us(scan_us)),
+            600 + facts.wifi_scan_count.min(100) as i64,
+        );
+    }
+    for (duration, key, zh, en, token, score) in [
+        (facts.gps_us, "gps", "定位 GPS", "GPS", "g", 700),
+        (facts.sensor_us, "sensor", "传感器", "Sensors", "s", 520),
+        (facts.audio_us, "audio", "音频", "Audio", "a", 650),
+        (facts.video_us, "video", "视频", "Video", "v", 650),
+        (facts.camera_us, "camera", "相机", "Camera", "ca", 720),
+        (facts.flashlight_us, "flashlight", "闪光灯", "Flashlight", "fl", 720),
+        (facts.bluetooth_us, "bluetooth", "蓝牙", "Bluetooth", "b", 480),
+        (facts.ble_scan_us, "ble_scan", "BLE 扫描", "BLE scanning", "bles", 580),
+    ] {
+        if let Some(us) = duration.filter(|v| *v > 0) {
+            evidence(
+                &mut rows,
+                key,
+                zh,
+                en,
+                format!("开启占比 {} · 累计 {}", format_percent(pct(us, win)), format_duration_us(us)),
+                format!("Active for {} · {}", format_percent(pct(us, win)), format_duration_us(us)),
+                "derived",
+                &format!("history {token}"),
+            );
+            coverage_cause(&mut causes, key, zh, en, us, win, score);
+        }
+    }
+    if facts.job_count > 0 || facts.alarm_count > 0 {
+        evidence(
+            &mut rows,
+            "scheduling",
+            "任务调度",
+            "Task scheduling",
+            format!("Job 累计 {} · {} 段 · Alarm {} 次", format_duration_us(facts.job_us), facts.job_count, facts.alarm_count),
+            format!("Jobs {} · {} intervals · {} alarms", format_duration_us(facts.job_us), facts.job_count, facts.alarm_count),
+            "derived",
+            "history Ejb / Eal",
+        );
+        cause(
+            &mut causes,
+            "scheduling",
+            "Job / Alarm 调度",
+            "Job / Alarm scheduling",
+            format!("Job 累计 {} · {} 段 · Alarm {} 次（按 UID 累加，可重叠）", format_duration_us(facts.job_us), facts.job_count, facts.alarm_count),
+            format!("Jobs {} · {} intervals · {} alarms (summed by UID; may overlap)", format_duration_us(facts.job_us), facts.job_count, facts.alarm_count),
+            500 + pct(facts.job_us, win).round() as i64 + facts.alarm_count.min(50) as i64,
+        );
+    }
+    if facts.wakeup_count > 0 || facts.wakeup_reason_count > 0 {
+        evidence(
+            &mut rows,
+            "wakeup",
+            "唤醒活动",
+            "Wakeup activity",
+            format!("应用唤醒 Ewa {} 次 · 系统唤醒原因 wr {} 次", facts.wakeup_count, facts.wakeup_reason_count),
+            format!("App wakeups (Ewa) {} · wakeup reasons (wr) {}", facts.wakeup_count, facts.wakeup_reason_count),
+            "measured",
+            "history Ewa / wr",
+        );
+        cause(
+            &mut causes,
+            "wakeup",
+            "系统 / 应用唤醒",
+            "System / app wakeups",
+            format!("Ewa {} 次 · wr {} 次", facts.wakeup_count, facts.wakeup_reason_count),
+            format!("Ewa {} · wr {}", facts.wakeup_count, facts.wakeup_reason_count),
+            480 + (facts.wakeup_count + facts.wakeup_reason_count).min(100) as i64,
+        );
+    }
+    for (duration, key, zh, en) in [
+        (facts.light_idle_us, "light_idle", "浅度休眠", "Light Doze"),
+        (facts.deep_idle_us, "deep_idle", "深度休眠", "Deep Doze"),
+    ] {
+        if let Some(us) = duration.filter(|v| *v > 0) {
+            evidence(
+                &mut rows,
+                key,
+                zh,
+                en,
+                format!("{} · 占比 {}", format_duration_us(us), format_percent(pct(us, win))),
+                format!("{} · {}", format_duration_us(us), format_percent(pct(us, win))),
+                "derived",
+                "history di",
+            );
+        }
+    }
+    if let Some(us) = facts.aod_us {
+        evidence(
+            &mut rows,
+            "aod",
+            "息屏显示 / 屏幕 Doze",
+            "AOD / screen Doze",
+            format!("{} · 占比 {}", format_duration_us(us), format_percent(pct(us, win))),
+            format!("{} · {}", format_duration_us(us), format_percent(pct(us, win))),
+            "derived",
+            "history Sd",
+        );
+    }
+    causes.sort_by(|a, b| {
+        b.strength_milli
+            .cmp(&a.strength_milli)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    causes.truncate(6);
+    (causes, rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -2395,6 +3122,16 @@ pub fn build_power_insights(
         input.clear_times_us,
         input.overflow_time_us,
     );
+    let signals = HistorySignals::new(
+        input.history_records,
+        input.clear_times_us,
+        input.overflow_time_us,
+        domain_end_us,
+    );
+    let screen_observed = !screen_on_iv.is_empty()
+        || input.history_records.iter().any(|r| token_of(r) == "S");
+    let aod_observed = !doze_iv.is_empty()
+        || input.history_records.iter().any(|r| token_of(r) == "Sd");
 
     let mut ewa_ev: Vec<(i64, i64)> = Vec::new();
     let mut etw_ev: Vec<(i64, i64)> = Vec::new();
@@ -2791,6 +3528,9 @@ pub fn build_power_insights(
         }
 
         let cpu_map = dcpu_cpu_ms_in_window(&dcpu, a, b);
+        let app_cpu_observed = dcpu.buckets.iter().any(|bucket| {
+            !bucket.apps.is_empty() && overlap_us(bucket.start_us, bucket.t_us, a, b) > 0
+        });
 
         let mut uids: BTreeSet<i64> = BTreeSet::new();
         uids.extend(hold_us_by_uid.keys().copied());
@@ -3022,8 +3762,10 @@ pub fn build_power_insights(
                     "CPU 列可用"
                 } else if !cpu_sort_enabled {
                     "不足 10 桶，隐藏 CPU 列"
+                } else if !app_cpu_observed {
+                    "无 per-UID Dcpu，整机 CPU 见候选原因"
                 } else {
-                    "窗内 CPU 全 0，隐藏 CPU 列"
+                    "窗内 per-UID CPU 全 0，隐藏 CPU 列"
                 }
             ),
         ));
@@ -3088,13 +3830,30 @@ pub fn build_power_insights(
         }
 
         let pcth_sort = soc_rate_pct_h.map(milli_i64).unwrap_or(i64::MIN);
-        let cpu_disabled_note = if cpu_sort_enabled {
-            String::new()
-        } else {
+        let facts = collect_window_facts(
+            a,
+            b,
+            &screen_on_iv,
+            screen_observed,
+            &doze_iv,
+            aod_observed,
+            &w_intervals,
+            &j_intervals,
+            &dcpu,
+            &signals,
+            wake_by_uid.values().sum(),
+            (w1 - w0) as u64,
+        );
+        let (causes, evidence) = derive_window_attribution(&facts);
+        let cpu_disabled_note = if !cpu_sort_enabled {
             format!(
                 "Dcpu 样本不足（全文件 {} 个时间桶 < 10），已禁用 CPU 排序",
                 dcpu.total_lines
             )
+        } else if !app_cpu_observed {
+            "本窗无 per-UID Dcpu 记录，不展示全空 CPU 列；整机 CPU 见右侧候选原因。".to_string()
+        } else {
+            "本窗 per-UID Dcpu 折算 CPU 时间均为 0；整机 CPU 见右侧候选原因。".to_string()
         };
 
         windows_out.push(DrainWindowView {
@@ -3117,6 +3876,8 @@ pub fn build_power_insights(
             median_dt_text: format_duration_ms(c.median_dt_us / 1000),
             coverage_pct_text: format_percent(c.coverage_ratio * 100.0),
             cards,
+            causes,
+            evidence,
             context_svg,
             app_rows,
             lock_rows,
@@ -3383,13 +4144,11 @@ pub fn build_power_insights(
         note: format!("w {w_cnt} · Ejb {ejb_cnt}"),
     });
     if !dcpu.buckets.is_empty() {
-        let dts: Vec<(i64, f64)> = dcpu.buckets.iter().map(|b| (b.0, 0.0)).collect();
         let ivs: Vec<(i64, i64)> = dcpu
             .buckets
             .iter()
-            .map(|b| (b.1, b.0.max(b.1 + 1)))
+            .map(|b| (b.start_us, b.t_us.max(b.start_us + 1)))
             .collect();
-        let _ = dts;
         tracks.push(CoverageTrack {
             label: "Dcpu CPU 步桶".to_string(),
             intervals: ivs,
@@ -4528,5 +5287,122 @@ mod tests {
                 assert!(w.per_app_mah_note.contains("—"));
             }
         }
+    }
+
+    fn facts_for_test() -> WindowFacts {
+        WindowFacts {
+            window_us: 10 * MIN_US,
+            ..Default::default()
+        }
+    }
+
+    fn levels_for_test(mean: f64) -> LevelStats {
+        LevelStats {
+            weighted_mean: mean,
+            min: mean.floor() as i64,
+            max: mean.ceil() as i64,
+            known_us: 10 * MIN_US,
+            changes: 1,
+        }
+    }
+
+    #[test]
+    fn attribution_only_offscreen_wakelock_does_not_invent_other_causes() {
+        let facts = WindowFacts {
+            screen_on_us: Some(0),
+            wakelock_us: Some(4 * MIN_US + 12_000_000),
+            wakelock_screen_on_us: Some(0),
+            wakelock_screen_off_us: Some(4 * MIN_US + 12_000_000),
+            ..facts_for_test()
+        };
+        let (causes, rows) = derive_window_attribution(&facts);
+        assert_eq!(causes.len(), 1);
+        assert_eq!(causes[0].key, "wakelock_off");
+        assert!(causes[0].detail_zh.contains("4m 12s"));
+        assert!(causes.iter().all(|c| c.nature == "derived"));
+        assert!(rows.iter().any(|r| r.key == "screen"));
+        assert!(rows.iter().any(|r| r.key == "wakelock"));
+        assert!(!rows.iter().any(|r| r.key == "mobile_radio"));
+    }
+
+    #[test]
+    fn attribution_screen_brightness_and_cpu_are_both_visible() {
+        let facts = WindowFacts {
+            screen_on_us: Some(92 * MIN_US / 10),
+            brightness: Some(levels_for_test(3.4)),
+            system_cpu_ms: Some(120_000),
+            wakelock_us: Some(2 * MIN_US),
+            wakelock_screen_on_us: Some(2 * MIN_US),
+            wakelock_screen_off_us: Some(0),
+            ..facts_for_test()
+        };
+        let (causes, rows) = derive_window_attribution(&facts);
+        assert_eq!(causes[0].key, "screen");
+        assert!(causes[0].label_zh.contains("高亮度"));
+        assert!(causes[0].detail_en.contains("mean brightness level 3.4/4"));
+        assert!(causes.iter().any(|c| c.key == "cpu"));
+        assert!(causes.iter().any(|c| c.key == "wakelock_on"));
+        assert!(rows.iter().any(|r| r.key == "cpu" && r.value_zh.contains("2m")));
+    }
+
+    #[test]
+    fn attribution_mobile_radio_and_weak_signal_without_wakelock() {
+        let facts = WindowFacts {
+            screen_on_us: Some(0),
+            mobile_radio_us: Some(35 * MIN_US / 10),
+            signal: Some(levels_for_test(0.8)),
+            data_connection_changes: 2,
+            ..facts_for_test()
+        };
+        let (causes, rows) = derive_window_attribution(&facts);
+        assert_eq!(causes.len(), 1);
+        assert_eq!(causes[0].key, "mobile_radio");
+        assert!(causes[0].label_zh.contains("弱信号"));
+        assert!(causes[0].detail_zh.contains("35%"));
+        assert!(rows.iter().any(|r| r.key == "signal"));
+        assert!(rows.iter().any(|r| r.key == "data_connection"));
+    }
+
+    #[test]
+    fn attribution_unavailable_signals_are_not_zero_or_causes() {
+        let (causes, rows) = derive_window_attribution(&facts_for_test());
+        assert!(causes.is_empty());
+        assert!(rows.is_empty());
+        let observed_off = WindowFacts {
+            screen_on_us: Some(0),
+            ..facts_for_test()
+        };
+        let (causes, rows) = derive_window_attribution(&observed_off);
+        assert!(causes.is_empty());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "screen");
+        assert!(rows[0].value_zh.contains("0%"));
+    }
+
+    #[test]
+    fn dcpu_system_totals_survive_without_per_uid_entries() {
+        let sys = |t: i64, user: i64, system: i64| {
+            rec(
+                "system.history.step",
+                "",
+                Some(t),
+                vec![
+                    ("token", RecordValue::Str("Dcpu".into())),
+                    ("user_time", RecordValue::Int(user)),
+                    ("system_time", RecordValue::Int(system)),
+                ],
+            )
+        };
+        let records = vec![
+            sys(T0 + 10 * MIN_US, 4_000, 2_000),
+            sys(T0 + 20 * MIN_US, 3_000, 3_000),
+        ];
+        let dcpu = build_dcpu_data(&records, &[], None);
+        assert!(dcpu_cpu_ms_in_window(&dcpu, T0, T0 + 20 * MIN_US).is_empty());
+        assert_eq!(
+            dcpu_system_cpu_ms_in_window(&dcpu, T0, T0 + 20 * MIN_US),
+            Some(12_000)
+        );
+        assert_eq!(dcpu.total_lines, 2);
     }
 }

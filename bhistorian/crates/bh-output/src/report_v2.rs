@@ -111,6 +111,12 @@ pub const V2_CSS: &str = r#"
 .pv2-root[hidden] { display: none; }
 "#;
 
+const V2_TIMELINE_CALIBRATION_CSS: &str = r#"
+.pv2-root .pv2-tl-en { display: none; }
+.pv2-root:lang(en) .pv2-tl-en { display: inline; }
+.pv2-root:lang(en) .pv2-tl-zh { display: none; }
+"#;
+
 pub struct HtmlV2Extra<'a> {
     pub power: &'a crate::power_insights::PowerInsightsView,
     pub panel_notes: Vec<(String, String)>,
@@ -411,7 +417,7 @@ pub fn assemble_v2_html(
     let tl_sec = format!("<section id=\"tab-timeline\">{tl_inner}</section>");
     html = format!("{}{}{}", &html[..ts], tl_sec, &html[te..]);
 
-    // 在 Timeline 前插入 tab-power 与 T1 上下文条（上下文条放 <main> 内 section 之外）
+    // 在 Timeline 前插入 tab-power 与 T1 上下文条，校准面板置于 Timeline section 之后（均在 <main> 内 section 之外）
     let (ts2, _tis2, _tie2, _te2) = find_section_bounds(&html, "tab-timeline")
         .ok_or_else(|| OutputError::Internal("v2 missing tab-timeline before insert".into()))?;
     let ctx_bar = if bridge_attached {
@@ -419,7 +425,10 @@ pub fn assemble_v2_html(
     } else {
         ""
     };
-    let insert_block = format!("{ctx_bar}{sec_power}\n");
+    let tl_calibration =
+        crate::report_v2_panels::timeline_calibration_panel(&pctx, first_key != "timeline");
+    let tl_outer = format!("{ctx_bar}{tl_calibration}");
+    let insert_block = format!("{tl_outer}{sec_power}\n");
     html = format!("{}{}{}", &html[..ts2], insert_block, &html[ts2..]);
 
     // 统一顶层 `<section>` active class（确保全页恰 1 个 section.active）
@@ -458,6 +467,13 @@ pub fn assemble_v2_html(
             main_cur.replace_range(cp..cp + ctx_bar.len(), "");
         }
     }
+    let mut tl_calib_keep = String::new();
+    if !tl_calibration.is_empty() {
+        if let Some(cp) = main_cur.find(&tl_calibration) {
+            tl_calib_keep = tl_calibration.clone();
+            main_cur.replace_range(cp..cp + tl_calibration.len(), "");
+        }
+    }
     let mut sec_map: BTreeMap<String, String> = BTreeMap::new();
     for k in desired_order {
         let id = format!("tab-{k}");
@@ -484,6 +500,10 @@ pub fn assemble_v2_html(
             rebuilt_body.push_str(&format!("<section id=\"tab-{k}\"{cls}>"));
             rebuilt_body.push_str(&sec[gt + 1..]);
             rebuilt_body.push('\n');
+            if k == "timeline" {
+                rebuilt_body.push_str(&tl_calib_keep);
+                rebuilt_body.push('\n');
+            }
             present_keys.push(k.to_string());
         }
     }
@@ -667,8 +687,9 @@ pub fn assemble_v2_html(
     // v2 专属补充 CSS（独立 <style> 标签且带属性，不混入 V2_CSS，不影响 v1 与非 v2 vendor R4）
     if let Some(head_pos) = out.rfind("</head>") {
         let extra_css_tag = format!(
-            "<style data-pv2-extra-style=\"1\">{}</style>\n",
-            crate::report_v2_i18n::V2_EXTRA_CSS
+            "<style data-pv2-extra-style=\"1\">{}{}</style>\n",
+            crate::report_v2_i18n::V2_EXTRA_CSS,
+            V2_TIMELINE_CALIBRATION_CSS
         );
         out.insert_str(head_pos, &extra_css_tag);
     }
@@ -772,6 +793,8 @@ function scrollElementBelowNav(el) {
 function syncTlContext(key) {
   var ctx = byId("pv2-tl-context");
   if (ctx) ctx.hidden = (key !== "timeline" || !tlCtxActive || tlCtxDismissed);
+  var calibration = byId("pv2-timeline-calibration");
+  if (calibration) calibration.hidden = (key !== "timeline");
 }
 function groupForKey(key) {
   for (var g = 0; g < V2_GROUPS.length; g++) {
@@ -1376,4 +1399,36 @@ applyPowerFilter();
         );
     }
     Ok(format!("<script>\n{body}\n</script>\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn timeline_calibration_css_and_shell_stay_outside_frozen_dom() {
+        for css in [super::V2_CSS, super::V2_TIMELINE_CALIBRATION_CSS] {
+            for line in css.lines() {
+                let line = line.trim();
+                if line.contains('{') {
+                    assert!(line.starts_with(".pv2-root"), "unscoped CSS: {line}");
+                }
+            }
+            for forbidden in ["#tl-", ".tl-", ".cs-", ".bh-"] {
+                assert!(!css.contains(forbidden));
+            }
+        }
+        assert!(!super::V2_CSS.contains(".pv2-tl-en"));
+        assert!(super::V2_TIMELINE_CALIBRATION_CSS.contains(".pv2-root:lang(en) .pv2-tl-en"));
+
+        let js = super::build_v2_shell_script(
+            &["power".to_string(), "timeline".to_string()],
+            &[],
+            false,
+        )
+        .expect("shell script");
+        assert!(js.contains("byId(\"pv2-timeline-calibration\")"));
+        assert!(js.contains("calibration.hidden = (key !== \"timeline\")"));
+        assert!(!js.contains("timeline-data"));
+        assert!(!js.contains("tl-controls"));
+        assert!(!js.contains("innerHTML"));
+    }
 }

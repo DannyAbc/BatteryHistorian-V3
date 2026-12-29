@@ -95,7 +95,9 @@ final class ServerManager: NSObject {
             "--port", "0",
             "--bind", "127.0.0.1",
             "--no-open",
-            "--out-dir", reportsURL.path
+            "--out-dir", reportsURL.path,
+            "--max-upload-mb", "8192",
+            "--max-uncompressed-mb", "8192"
         ]
         proc.currentDirectoryURL = supportURL
 
@@ -256,6 +258,33 @@ final class ServerManager: NSObject {
                 items = nil
             }
             DispatchQueue.main.async { completion(items) }
+        }.resume()
+    }
+
+    func deleteJob(jobID: String, completion: @escaping (Result<Void, Error>) -> Void) {
+        guard let base = baseURL, let token = token, isReady else {
+            completion(.failure(AppFailure(message: L10n.t("serverStopped"))))
+            return
+        }
+        let url = base.appendingPathComponent("api").appendingPathComponent("jobs").appendingPathComponent(jobID)
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.setValue(token, forHTTPHeaderField: "X-BH-Token")
+        session.dataTask(with: request) { data, response, error in
+            let result: Result<Void, Error>
+            if let error = error {
+                result = .failure(error)
+            } else {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let json = (try? JSONSerialization.jsonObject(with: data ?? Data())) as? [String: Any]
+                if (200..<300).contains(status), json?["status"] as? String == "deleted" {
+                    result = .success(())
+                } else {
+                    let message = (json?["error"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "HTTP \(status)"
+                    result = .failure(AppFailure(message: message))
+                }
+            }
+            DispatchQueue.main.async { completion(result) }
         }.resume()
     }
 
@@ -422,7 +451,7 @@ final class ServerManager: NSObject {
             completion(.failure(AppFailure(message: L10n.t("errorFileUnreadable"))))
             return
         }
-        if size.uint64Value > 512 * 1024 * 1024 {
+        if size.uint64Value > 8192 * 1024 * 1024 {
             completion(.failure(AppFailure(message: L10n.t("errorFileTooLarge"))))
             return
         }

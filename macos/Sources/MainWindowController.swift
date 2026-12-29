@@ -607,7 +607,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func sidebar(_ sidebar: SidebarViewController, didRequestDelete item: JobItem) {
-        guard !item.isRunning else { return }
+        guard !item.isRunning else {
+            showAlert(L10n.t("deleteRunningError"))
+            return
+        }
         let alert = NSAlert()
         alert.messageText = L10n.t("deleteTitle")
         alert.informativeText = "\(item.filename)\n\(L10n.t("deleteBody"))"
@@ -616,10 +619,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         alert.addButton(withTitle: L10n.t("cancel"))
         alert.beginSheetModal(for: window!, completionHandler: { [weak self] response in
             guard let self = self, response == .alertFirstButtonReturn else { return }
-            try? FileManager.default.removeItem(at: self.server.reportsURL.appendingPathComponent(item.id, isDirectory: true))
-            self.liveJobs.removeValue(forKey: item.id)
-            if self.sideSelectionJobID == item.id { self.showHome() }
-            self.scanAndMergeDiskJobs(live: self.liveJobs)
+            self.server.deleteJob(jobID: item.id) { [weak self] result in
+                guard let self = self else { return }
+                switch result {
+                case .success:
+                    self.liveJobs.removeValue(forKey: item.id)
+                    self.stableDates.removeValue(forKey: item.id)
+                    self.mainHashCache.removeValue(forKey: item.id)
+                    if self.sideSelectionJobID == item.id { self.showHome() }
+                    self.scanAndMergeDiskJobs(live: self.liveJobs)
+                case .failure(let error):
+                    self.showAlert("\(L10n.t("deleteFailed"))：\(error.localizedDescription)")
+                }
+            }
         })
     }
 

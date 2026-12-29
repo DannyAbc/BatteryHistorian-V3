@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aosp-bugreport"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-adapter-api",
  "bh-domain",
@@ -37,7 +37,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bh-adapter-api"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "bh-provenance",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "bh-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aosp-bugreport",
  "bh-adapter-api",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "bh-checkin"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "bh-provenance",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "bh-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-checkin",
  "bh-domain",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "bh-delta"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "bh-provenance",
@@ -106,14 +106,14 @@ dependencies = [
 
 [[package]]
 name = "bh-domain"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "bh-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-adapter-api",
  "bh-checkin",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "bh-extract"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-checkin",
  "bh-domain",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "bh-history"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "bh-provenance",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "bh-history-events"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "bh-history",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "bh-kernel"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "bh-provenance",
@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "bh-output"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-checkin",
  "bh-domain",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "bh-powermonitor"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "bh-provenance",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "bh-provenance"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "proptest",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "bh-query"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "bh-record",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "bh-record"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "bh-provenance",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "bh-source"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "bh-provenance",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "bh-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "bh-provenance",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "bh-timelines"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "bh-vendor"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "schemars",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "bh-vendor-convert"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-domain",
  "bh-vendor",
@@ -943,7 +943,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "vendor-input"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bh-adapter-api",
  "bh-domain",

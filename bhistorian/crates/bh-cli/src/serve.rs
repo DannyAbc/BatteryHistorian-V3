@@ -39,6 +39,7 @@ pub(crate) struct ServeConfig {
     pub out_dir: PathBuf,
     pub max_upload_bytes: u64,
     pub keep_cases: usize,
+    pub max_uncompressed_mb: Option<u64>,
 }
 
 impl Default for ServeConfig {
@@ -50,6 +51,7 @@ impl Default for ServeConfig {
             out_dir: PathBuf::from("bh-web-reports"),
             max_upload_bytes: DEFAULT_MAX_UPLOAD_MB * 1024 * 1024,
             keep_cases: DEFAULT_KEEP_CASES,
+            max_uncompressed_mb: None,
         }
     }
 }
@@ -92,6 +94,14 @@ pub(crate) fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                 cfg.max_upload_bytes = mb * 1024 * 1024;
             }
             "--keep" => cfg.keep_cases = parse_u64_flag("--keep", val, 0, 10_000)? as usize,
+            "--max-uncompressed-mb" => {
+                cfg.max_uncompressed_mb = Some(parse_u64_flag(
+                    "--max-uncompressed-mb",
+                    val,
+                    1,
+                    super::MAX_UNCOMPRESSED_MB_CEILING,
+                )?);
+            }
             other => return Err(format!("未知选项 {other:?}")),
         }
         i += 2;
@@ -757,9 +767,13 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
         return;
     }
 
-    if req.method == "POST" {
+    if matches!(req.method.as_str(), "POST" | "DELETE") {
         if !header_token_ok {
-            send_status_json(&mut stream, 403, "POST 必须携带有效的 X-BH-Token 请求头");
+            send_status_json(
+                &mut stream,
+                403,
+                "POST/DELETE 必须携带有效的 X-BH-Token 请求头",
+            );
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
@@ -821,6 +835,13 @@ fn route_request(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<AppState
             return;
         }
         _ => {}
+    }
+
+    if req.method == "DELETE" {
+        if let Some(id) = req.raw_path.strip_prefix("/api/jobs/") {
+            handle_delete_job(stream, id, state);
+            return;
+        }
     }
 
     if req.method == "GET" {
@@ -1274,6 +1295,7 @@ fn handle_start_job(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<AppSt
         no_vendor: body.vendor == Some(false),
         legacy_ui: false,
         max_entries: None,
+        max_uncompressed_mb: state.config.max_uncompressed_mb,
     };
 
     {
@@ -1482,6 +1504,62 @@ fn cleanup_stale_uploads(out_dir: &Path) {
                 let _ = fs::remove_dir_all(ent.path());
             }
         }
+    }
+}
+
+fn delete_job(state: &AppState, id: &str) -> Result<(), (u16, String)> {
+    if !is_valid_job_id(id) {
+        return Err((404, "无效的任务 ID".to_string()));
+    }
+    let known = {
+        let inner = lock_inner(state);
+        if inner.running_id.as_deref() == Some(id)
+            || inner
+                .jobs
+                .iter()
+                .any(|j| j.id == id && j.status == "running")
+        {
+            return Err((409, "正在运行或排队的任务不能删除".to_string()));
+        }
+        inner.jobs.iter().any(|j| j.id == id)
+    };
+
+    let job_dir = state.out_dir.join(id);
+    let dir_exists = match fs::symlink_metadata(&job_dir) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() || !ft.is_dir() {
+                return Err((400, "任务路径不是安全的报告目录，拒绝删除".to_string()));
+            }
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err((500, format!("无法检查任务目录：{e}"))),
+    };
+    if !known && !dir_exists {
+        return Err((404, "未找到该任务（可能已被删除或自动清理）".to_string()));
+    }
+    if dir_exists {
+        match fs::remove_dir_all(&job_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err((500, format!("删除任务目录失败：{e}"))),
+        }
+    }
+
+    lock_inner(state).jobs.retain(|j| j.id != id);
+    Ok(())
+}
+
+fn handle_delete_job(stream: &mut TcpStream, id: &str, state: &AppState) {
+    match delete_job(state, id) {
+        Ok(()) => send_json(
+            stream,
+            200,
+            "OK",
+            &serde_json::json!({ "job_id": id, "status": "deleted" }),
+        ),
+        Err((status, message)) => send_status_json(stream, status, message),
     }
 }
 
@@ -2329,6 +2407,7 @@ mod tests {
         assert_eq!(c.port, 9999);
         assert!(c.bind.is_loopback() && c.open);
         assert_eq!(c.max_upload_bytes, 512 * 1024 * 1024);
+        assert_eq!(c.max_uncompressed_mb, None);
 
         let c2 = parse_serve_args(&[
             "--port".into(),
@@ -2340,12 +2419,15 @@ mod tests {
             "64".into(),
             "--keep".into(),
             "5".into(),
+            "--max-uncompressed-mb".into(),
+            "8192".into(),
         ])
         .unwrap();
         assert_eq!(c2.port, 0);
         assert!(!c2.open);
         assert_eq!(c2.max_upload_bytes, 64 * 1024 * 1024);
         assert_eq!(c2.keep_cases, 5);
+        assert_eq!(c2.max_uncompressed_mb, Some(8192));
 
         // bh-web.bat 默认参数在前、用户透传参数在后：后者覆盖前者，端口覆盖场景可用
         let c3 = parse_serve_args(&[
@@ -2364,6 +2446,8 @@ mod tests {
             vec!["--port", "99999"],
             vec!["--bind", "not-an-ip"],
             vec!["--keep", "-1"],
+            vec!["--max-uncompressed-mb", "0"],
+            vec!["--max-uncompressed-mb", "8193"],
         ] {
             let args: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
             let err = parse_serve_args(&args).unwrap_err();
@@ -2455,5 +2539,96 @@ mod tests {
             WATCH_PAGE_HTML.contains("window.location.replace")
                 && !WATCH_PAGE_HTML.contains("厂商数据")
         );
+    }
+
+    #[test]
+    fn delete_job_removes_only_job_directory_and_never_running_jobs() {
+        fn record(id: &str, status: &str) -> JobRecord {
+            JobRecord {
+                id: id.to_string(),
+                filename: "bugreport.zip".to_string(),
+                status: status.to_string(),
+                stage: status.to_string(),
+                detail: String::new(),
+                report_url: None,
+                download_url: None,
+                error: None,
+                notes: Vec::new(),
+                vendor_warnings: Vec::new(),
+                vendor_applied: false,
+                record_count: 0,
+                parse: String::new(),
+                html_sha256: String::new(),
+                started_ms: now_millis(),
+                elapsed_ms: None,
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "bh-delete-job-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let id = "job-1766851200000-000042-test";
+        let job_dir = root.join(id);
+        fs::create_dir_all(job_dir.join("input")).unwrap();
+        let original = root.join("original.zip");
+        fs::write(&original, b"original bugreport").unwrap();
+        let state = AppState {
+            config: ServeConfig::default(),
+            out_dir: root.clone(),
+            token: "test-token".to_string(),
+            local_port: 9999,
+            inner: Mutex::new(InnerState {
+                running_id: None,
+                jobs: vec![record(id, "done")],
+            }),
+        };
+
+        delete_job(&state, id).unwrap();
+        assert!(!job_dir.exists());
+        assert!(original.is_file());
+        assert!(lock_inner(&state).jobs.is_empty());
+        assert_eq!(delete_job(&state, id).unwrap_err().0, 404);
+        assert_eq!(delete_job(&state, "../job-1-2").unwrap_err().0, 404);
+
+        fs::create_dir_all(&job_dir).unwrap();
+        {
+            let mut inner = lock_inner(&state);
+            inner.running_id = Some(id.to_string());
+            inner.jobs.push(record(id, "running"));
+        }
+        assert_eq!(delete_job(&state, id).unwrap_err().0, 409);
+        assert!(job_dir.is_dir());
+        assert!(original.is_file());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_job_rejects_symlink_job_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "bh-delete-symlink-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let target = root.join("original");
+        fs::create_dir_all(&target).unwrap();
+        let id = "job-1766851200000-000043-test";
+        std::os::unix::fs::symlink(&target, root.join(id)).unwrap();
+        let state = AppState {
+            config: ServeConfig::default(),
+            out_dir: root.clone(),
+            token: "test-token".to_string(),
+            local_port: 9999,
+            inner: Mutex::new(InnerState::default()),
+        };
+        assert_eq!(delete_job(&state, id).unwrap_err().0, 400);
+        assert!(target.is_dir());
+        assert!(fs::symlink_metadata(root.join(id))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let _ = fs::remove_dir_all(root);
     }
 }

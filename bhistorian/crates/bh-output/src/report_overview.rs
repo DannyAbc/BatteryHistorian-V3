@@ -366,6 +366,87 @@ fn scan_raw(text: &str) -> (RawOverviewFields, BTreeMap<String, String>) {
     (out, props)
 }
 
+fn cycle_value_after_key<'a>(line: &'a str, key: &str) -> Option<u64> {
+    let tail = line.split_once(key)?.1.trim_start();
+    let tail = tail
+        .strip_prefix(':')
+        .or_else(|| tail.strip_prefix('='))?
+        .trim_start();
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn scan_v2_battery_cycle(text: Option<&str>) -> Option<u64> {
+    let text = text?;
+    let mut android_info = None;
+    let mut battery_service = None;
+    let mut miui_current = None;
+    let mut miui_stats = None;
+    let mut in_battery_service = false;
+
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if line.starts_with("DUMP OF SERVICE battery:") {
+            in_battery_service = true;
+            continue;
+        }
+        if in_battery_service
+            && ((trimmed.starts_with("DUMP OF SERVICE ") && trimmed != "DUMP OF SERVICE battery:")
+                || trimmed.starts_with("--------- "))
+        {
+            in_battery_service = false;
+        }
+
+        if trimmed
+            .strip_prefix("BatteryCycleCount")
+            .is_some_and(|tail| tail.trim_start().starts_with([':', '=']))
+        {
+            if let Some(value) = cycle_value_after_key(trimmed, "BatteryCycleCount") {
+                android_info = Some(value);
+            }
+        }
+        if in_battery_service {
+            if let Some(separator) = trimmed.find([':', '=']) {
+                let normalized: String = trimmed[..separator]
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if matches!(
+                    normalized.as_str(),
+                    "batterycyclecount" | "mcyclecount" | "cyclecount"
+                ) {
+                    if let Some(value) = cycle_value_after_key(trimmed, &trimmed[..separator]) {
+                        battery_service = Some(value);
+                    }
+                }
+            }
+        }
+        if line.contains("MiuiBroadcastSend: battery current data:") {
+            if let Some(value) = cycle_value_after_key(line, "batteryCycleCount") {
+                miui_current = Some(value);
+            }
+        }
+        if line.contains("MiuiBatteryStatsService:") {
+            if let Some(value) = cycle_value_after_key(line, "currentCycleCount")
+                .or_else(|| cycle_value_after_key(line, "mLastBatteryCycleCount"))
+            {
+                miui_stats = Some(value);
+            }
+        }
+    }
+
+    android_info
+        .or(battery_service)
+        .or(miui_current)
+        .or(miui_stats)
+}
+
 fn health_text(code: u64) -> String {
     let (cn, en) = match code {
         1 => ("未知", "Unknown"),
@@ -1022,10 +1103,7 @@ pub fn render_summary_info_blocks(
         };
         format!("{cn}（{en}，health={code}）— 安全状态码，不是容量健康度 SOH")
     });
-    let cycle_s = raw
-        .batt_cycle
-        .map(|c| format!("{c} 次（BatteryCycleCount）"))
-        .unwrap_or_else(|| "未提供（日志无循环计数字段）".to_string());
+    let cycle_s = scan_v2_battery_cycle(raw_text).map(|c| format!("{c} 次"));
     let pws_drain_s = if pws_computed.is_some() || pws_min_drain.is_some() {
         let comp = pws_computed
             .map(|v| format!("模型算耗 {} mAh", fmt_commas(v.round() as u64)))
@@ -1109,7 +1187,7 @@ pub fn render_summary_info_blocks(
                 ("标称 / 设计容量".into(), nominal_cap_s),
                 ("厂商 SOH 健康度提示".into(), soh_s),
                 ("系统健康状态码 (health)".into(), health_code_s),
-                ("电池循环次数".into(), Some(cycle_s)),
+                ("电池循环次数".into(), cycle_s),
                 ("电池技术".into(), raw.batt_tech),
                 (
                     "当前电荷计数 (Charge counter)".into(),
@@ -1375,7 +1453,7 @@ DUMP OF SERVICE battery:
     }
 
     #[test]
-    fn battery_card_shows_nominal_soh_health_code_and_explicit_cycle_absent() {
+    fn battery_card_shows_nominal_soh_health_code_and_omits_missing_cycle() {
         let recs = vec![
             rec(
                 "power.summary",
@@ -1409,7 +1487,8 @@ DUMP OF SERVICE battery:
         assert!(s.contains("厂商 SOH 健康度提示") && s.contains("78%"));
         assert!(s.contains("系统健康状态码 (health)") && s.contains("正常（Good，health=2）"));
         assert!(s.contains("不是容量健康度 SOH"));
-        assert!(s.contains("电池循环次数") && s.contains("未提供"));
+        assert!(!s.contains("电池循环次数"));
+        assert!(!s.contains("未提供（日志无循环计数字段）"));
         assert!(s.contains("3.33–3.35 mAh") && !s.contains("3–3 mAh"));
         assert!(s.contains("模型算耗 1,699 mAh"));
         let p_nom = s.find("标称 / 设计容量").unwrap();
@@ -1418,6 +1497,31 @@ DUMP OF SERVICE battery:
 
         let raw2 = format!("{raw}RuntimeInfo:\nBatteryCycleCount: 789\n");
         let s2 = render_summary_info_blocks(&recs, Some(&raw2), None);
-        assert!(s2.contains("789 次"));
+        assert!(s2.contains("<th>电池循环次数</th><td>789 次</td>"));
+    }
+
+    #[test]
+    fn v2_battery_cycle_supports_miui_and_dumpsys_without_false_zero() {
+        let display_only = "Display Power Controller:\n mBatteryLevel=100\n mBatteryCycleCount=0\n";
+        assert_eq!(scan_v2_battery_cycle(Some(display_only)), None);
+        let absent = render_summary_info_blocks(&[], Some(display_only), None);
+        assert!(!absent.contains("电池循环次数"));
+
+        let miui = "12-25 22:16:47.265 1000 3109 6169 D MiuiBroadcastSend: battery current data: voltage:4311 [status:2 batteryCycleCount:16 chargingState:0]\n";
+        assert_eq!(scan_v2_battery_cycle(Some(miui)), Some(16));
+        let present = render_summary_info_blocks(&[], Some(miui), None);
+        assert!(present.contains("<th>电池循环次数</th><td>16 次</td>"));
+        assert!(!present.contains("BatteryCycleCount"));
+
+        let zero = miui.replace("batteryCycleCount:16", "batteryCycleCount:0");
+        let zero_html = render_summary_info_blocks(&[], Some(&zero), None);
+        assert!(zero_html.contains("<th>电池循环次数</th><td>0 次</td>"));
+
+        let dumpsys = "DUMP OF SERVICE battery:\n  mCycleCount: 0\n--------- 0.002s was the duration of dumpsys battery\n";
+        assert_eq!(scan_v2_battery_cycle(Some(dumpsys)), Some(0));
+        assert_eq!(
+            scan_v2_battery_cycle(Some("batteryCycleCount:unknown")),
+            None
+        );
     }
 }
