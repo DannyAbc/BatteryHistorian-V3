@@ -3,12 +3,6 @@
 name: Release macOS (BH-V3)
 
 'on':
-  push:
-    branches:
-      - 'develop'
-      - 'main'
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       source_ref:
@@ -29,17 +23,17 @@ permissions:
   contents: write
 
 concurrency:
-  group: bhv3-macos-${{ github.event_name == 'push' && github.ref_name || inputs.tag || github.ref_name }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: bhv3-macos-manual-${{ inputs.tag || inputs.source_ref }}
+  cancel-in-progress: false
 
 jobs:
   build-and-release:
     runs-on: macos-15
     timeout-minutes: 90
     env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-      DO_PUBLISH: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
-      SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish && inputs.source_ref || '' }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      DO_PUBLISH: ${{ inputs.publish }}
+      SOURCE_REF: ${{ !inputs.publish && inputs.source_ref || '' }}
       EVENT_SHA: ${{ github.sha }}
       HAS_SIGN_CERT: ${{ secrets.MACOS_DEVELOPER_ID_CERT_P12_BASE64 != '' && secrets.MACOS_DEVELOPER_ID_CERT_PASSWORD != '' }}
       HAS_NOTARY_KEY: ${{ secrets.APPSTORE_API_KEY_P8_BASE64 != '' && secrets.APPSTORE_API_KEY_ID != '' && secrets.APPSTORE_API_ISSUER != '' }}

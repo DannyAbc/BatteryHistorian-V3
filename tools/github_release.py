@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -26,11 +27,22 @@ def main() -> None:
     parser.add_argument("--prerelease", choices=["true", "false"], required=True)
     parser.add_argument("--commit-sha", required=True)
     parser.add_argument("--asset", action="append", required=True, dest="assets")
+    parser.add_argument("--keychain-service", default="", help="Read GitHub token from macOS Keychain service item")
+    parser.add_argument("--keychain-account", default="", help="Optional account name of the Keychain item")
     args = parser.parse_args()
 
     token = os.environ.get("GITHUB_TOKEN", "")
+    if not token and args.keychain_service:
+        cmd = ["security", "find-generic-password", "-s", args.keychain_service]
+        if args.keychain_account:
+            cmd += ["-a", args.keychain_account]
+        cmd += ["-w"]
+        try:
+            token = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True).strip()
+        except subprocess.CalledProcessError:
+            raise SystemExit("Unable to read GitHub token from macOS Keychain; check item name and keychain permission")
     if not token:
-        raise SystemExit("GITHUB_TOKEN environment variable is required")
+        raise SystemExit("Provide GITHUB_TOKEN environment variable or --keychain-service")
     if not args.repo or "/" not in args.repo:
         raise SystemExit("A valid owner/repo must be supplied via --repo or GITHUB_REPOSITORY")
 

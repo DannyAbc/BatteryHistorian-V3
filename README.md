@@ -211,9 +211,9 @@ bash tools/build_macos_app.sh
 
 仓库工作流为 `.github/workflows/release-macos.yml`，在 GitHub 托管的 `macos-15`（Apple Silicon arm64）runner 上原生与交叉编译 **universal2（arm64 + x86_64）** 包，只使用 GitHub 自动注入的 `GITHUB_TOKEN`，不需要把个人 Access Token 发给任何人或写入仓库。
 
-- **测试构建（不碰 Releases）**：推送到 `develop` 或 `main` 分支会自动触发 `publish=false` 的 CI 测试构建，生成 universal2 DMG/ZIP、校验文件和冒烟测试，只上传到该次运行的 Artifacts，不修改任何 GitHub Release。也可在网页 `Actions → Release macOS (BH-V3) → Run workflow` 手动触发并保持 `publish=false`。
-- **正式发布（要求 tag 已推送且 commit 已合入 `main`）**：
-  - 推送一个 `v...` 格式的 tag（例如 `v0.2.0-preview`），tag push 会自动触发正式发布；或在 Actions 页面手动运行时设 `publish=true` 并填入已存在的 `tag`。
+- **手动触发方式**：workflow 仅使用 `workflow_dispatch` 手动触发（避免云端 Mac runner 容量波动时每次 push 都积压队列）。
+- **测试构建（不碰 Releases）**：在 GitHub 网页 `Actions → Release macOS (BH-V3) → Run workflow` 保持 `publish=false`（默认），可用 `source_ref` 指定分支（默认 `develop`）。生成 universal2 DMG/ZIP、校验文件和冒烟测试后只上传到该次运行的 Artifacts，不修改任何 GitHub Release。
+- **正式发布（要求 tag 已推送且 commit 已合入 `main`）**：在 Actions 页面手动运行时设 `publish=true` 并填入已存在的 `tag`（例如 `v0.2.0-preview`）。
   - 工作流会校验 tag 对应提交确实在 `origin/main` 历史中、跑 `cargo test -p bh-cli` 和真实合成日志报告冒烟，然后把 universal2 的 `.dmg`、`.zip`、`SHA256SUMS.txt`、`BUILD-INFO.json` 上传/更新到该 tag 对应的 GitHub Release（tag 名含 `-` 时自动标记为 prerelease），并自动生成带下载链接的 Release Notes。
   - 仅 macOS 资产发布不会改变 `v0.1.0-preview` 的旧 Windows 二进制；生成的说明里会给 Windows 用户附上旧预览版链接。
 - **签名模式自动切换**：
@@ -225,6 +225,7 @@ bash tools/build_macos_app.sh
     - `APPSTORE_API_KEY_ID`（Key ID）
     - `APPSTORE_API_ISSUER`（Issuer ID）
     这 5 个 secrets 必须全配或全不配（在 GitHub 网页 Settings → Secrets and variables → Actions 录入），漏配会明确报错，不会悄悄降级成未签名包。
+- **云端 Mac runner 容量不足时的本机干净发布备选**：从已合并进 `main` 的 tag commit 用 `git archive` 导出到全新目录，执行 `BHV3_GIT_COMMIT=<sha> BHV3_RELEASE_TAG=<tag> BHV3_ARCHIVE_LABEL=<label> bash tools/build_macos_app.sh --universal --dmg` 并用 `tools/render_macos_release_notes.py` 生成说明。上传时 Token 先用 `security add-generic-password -U -s <服务名> -a <账号> -w`（`-w` 在最后触发隐藏输入）存入 macOS 钥匙串，再调用 `tools/github_release.py --keychain-service <服务名> ...` 上传，严禁把 Token 发到聊天或命令行参数里。
 
 常用参数：
 
