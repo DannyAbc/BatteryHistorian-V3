@@ -90,15 +90,15 @@ jobs:
                       raise
 
           if do_publish:
-              commit = api_get(f"/commits/{urllib.parse.quote(tag, safe='')}")["sha"]
-              cmp = api_get(f"/compare/{commit}...main")
+              commit = api_get(f"/repos/{repo}/commits/{urllib.parse.quote(tag, safe='')}")["sha"]
+              cmp = api_get(f"/repos/{repo}/compare/{commit}...main")
               mb = cmp.get("merge_base_commit", {}).get("sha")
               if cmp.get("status") not in ("ahead", "identical") or mb != commit:
                   raise SystemExit(f"Release tag {tag} ({commit}) is not an ancestor of main (status={cmp.get('status')}, merge_base={mb})")
               print(f"Verified tag {tag} commit {commit} is merged into main")
           else:
               ref = source_ref or event_sha
-              commit = api_get(f"/commits/{urllib.parse.quote(ref, safe='')}")["sha"]
+              commit = api_get(f"/repos/{repo}/commits/{urllib.parse.quote(ref, safe='')}")["sha"]
               print(f"Test build mode (DO_PUBLISH=false): source commit {commit} from {ref}")
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
