@@ -19,7 +19,7 @@
 //!   不输出、不累加不覆盖；
 //! - ua 计数按位映射枚举 OTHER/BUTTON/TOUCH/ACCESSIBILITY（parseAppUserActivity），
 //!   count 经 projector `_as_int`（int() 截断）输出 int；
-//! - st/wl → records/v1 新投影（app.state_time / app.wakelock）在已登记
+//! - st/wl/pr → records/v1 新投影（app.state_time / app.wakelock / app.process_cpu）在已登记
 //!   report_version 11..36 输出：st 同 uid 多行累加，float 字段
 //!   （foreground/active/cached）输出 Float，int 字段含 heavy_weight；wl 聚合键
 //!   uid+name，v23+ 包含 background_partial 字段，time/count 累加
@@ -90,8 +90,8 @@
 //!   time/count Float；wua/sy/jb 同 uid 同名合并（sy/jb total_time_msec/
 //!   count Float 累加、background_time_msec/background_count Int 累加；
 //!   wua count Int 累加），entity=package|<display_name>|<uid>、
-//!   path=app.<家族>[<scrub 后 name>]，每 (uid,name) 一条；五类均只消费
-//!   数值字段（缺失/非数值跳过不补 0）、无有效数值不输出（wr 例外：每行
+//!   path=app.<家族>[<scrub 后 name>]，每 (uid,name) 一条；名称写入 values.name，
+//!   数值字段缺失/非数值跳过不补 0、无有效数值不输出（wr 例外：每行
 //!   恒出 name）；raw 层无版本门，本 gate 是唯一版本边界。jb 另有加性现代
 //!   窗 35..=36（P70，独立块；同一累加口径，仅版本门不同）。
 //! - nt/gn（网络流量两类，旧 BH parseAppNetwork checkin_parse.go:1914-1942、
@@ -514,7 +514,7 @@ const ST_INT_FIELDS: [&str; 5] = [
     "background_time_msec",
 ];
 
-/// wl 数值字段聚合口径（records/v1；name 不入 values）。
+/// wl 数值字段聚合口径（records/v1；锁名同时保留在 values.name）。
 /// 语义锚点：parseAppWakelock 同名合并段（checkin_parse.go:1831-1867）：
 /// time/count 累加（float32）、current/max 取最大（int64）、total 累加且
 /// 新值 -1 不参与（首行初值含 -1）。
@@ -582,6 +582,7 @@ pub fn project_records(
     // st/wl raw 行（按行序暂存；版本 gate 与 wl 默认值口径在报告版本确定后应用）
     let mut st_rows: Vec<(i64, &BTreeMap<String, RecordValue>)> = Vec::new();
     let mut wl_rows: Vec<(i64, String, &BTreeMap<String, RecordValue>)> = Vec::new();
+    let mut process_rows: Vec<(i64, &BTreeMap<String, RecordValue>)> = Vec::new();
     // app controller raw 行（ble/mcd/wfcd 按行序暂存为 (uid,类别尾段,values)；
     // 版本 gate 与 (uid,类别) 分组累加在报告版本确定后应用）
     let mut ctl_rows: Vec<(i64, &'static str, &BTreeMap<String, RecordValue>)> = Vec::new();
@@ -712,6 +713,11 @@ pub fn project_records(
                 };
                 if let Some(uid) = raw_uid(&rec.order_key.entity_key.0) {
                     wl_rows.push((uid, name, &rec.values));
+                }
+            }
+            "checkin.pr" => {
+                if let Some(uid) = raw_uid(&rec.order_key.entity_key.0) {
+                    process_rows.push((uid, &rec.values));
                 }
             }
             "checkin.ble" | "checkin.mcd" | "checkin.wfcd" => {
@@ -891,7 +897,7 @@ pub fn project_records(
 
     // ── battery.time（projector：逐字段 in-则输出；start_clock_time_msec 不入值）──
     if let Some(bat) = battery {
-        const BATTERY_FIELDS: [&str; 10] = [
+        const BATTERY_FIELDS: [&str; 11] = [
             "start_count",
             "battery_realtime_msec",
             "battery_uptime_msec",
@@ -899,6 +905,7 @@ pub fn project_records(
             "total_uptime_msec",
             "screen_off_realtime_msec",
             "screen_off_uptime_msec",
+            "screen_doze_time_msec",
             "estimated_battery_capacity_mah",
             "min_learned_battery_capacity_uah",
             "max_learned_battery_capacity_uah",
@@ -1248,8 +1255,8 @@ pub fn project_records(
     //    · wua/sy/jb：同 (uid, scrub 后 name) 合并（sy/jb total_time_msec/
     //      count Float 累加、background_time_msec/background_count Int 累加；
     //      wua count Int 累加），entity=package|<display_name>|<uid>、
-    //      path=app.<家族>[<name>]，每 (uid,name) 一条；
-    //    · 五类只消费数值字段（缺失/非数值跳过不补 0）；无有效数值不输出
+    //      path=app.<家族>[<name>]，每 (uid,name) 一条，名称写入 values.name；
+    //    · 数值字段缺失/非数值跳过不补 0；无有效数值不输出
     //      （wr 例外：每行恒出 name）。──
     if (11..=36).contains(&report_version) {
         #[derive(Default)]
@@ -1285,6 +1292,7 @@ pub fn project_records(
         for name in &kwl_order {
             let acc = &kwl_acc[name];
             let mut out = BTreeMap::new();
+            out.insert("name".to_string(), RecordValue::Str(name.clone()));
             for (fname, v) in &acc.sums {
                 out.insert(fname.to_string(), RecordValue::Float(*v));
             }
@@ -1378,6 +1386,7 @@ pub fn project_records(
             for (uid, name) in order {
                 let a = &acc[&(uid, name.clone())];
                 let mut out = BTreeMap::new();
+                out.insert("name".to_string(), RecordValue::Str(name.clone()));
                 for (fname, v) in &a.floats {
                     out.insert(fname.to_string(), RecordValue::Float(*v));
                 }
@@ -1448,6 +1457,7 @@ pub fn project_records(
         for (uid, name) in jb_order {
             let a = &jb_acc[&(uid, name.clone())];
             let mut out = BTreeMap::new();
+            out.insert("name".to_string(), RecordValue::Str(name.clone()));
             for (fname, v) in &a.floats {
                 out.insert(fname.to_string(), RecordValue::Float(*v));
             }
@@ -1567,7 +1577,7 @@ pub fn project_records(
 
         // app.wakelock：聚合键 uid+name（不同 name/uid 不合并）；time/count 累加
         // 输出 Float、current/max 取最大输出 Int、total 首行初值（含 -1）后仅
-        // 非 -1 新值累加输出 Int。name 不入 values（已在语义字段）。
+        // 非 -1 新值累加输出 Int。锁名同时写入 values.name 与语义字段。
         struct WlAcc {
             sums: BTreeMap<String, f64>,
             maxes: BTreeMap<String, i64>,
@@ -1625,6 +1635,7 @@ pub fn project_records(
         for ((uid, name), acc) in &wl_acc {
             let pkg = app_display_name_of(ctx, *uid, uid_children.get(uid));
             let mut values = BTreeMap::new();
+            values.insert("name".to_string(), RecordValue::Str(name.clone()));
             for (fname, v) in &acc.sums {
                 values.insert(fname.clone(), RecordValue::Float(*v));
             }
@@ -1656,6 +1667,55 @@ pub fn project_records(
                 &[
                     ("path", &format!("app[{pkg}].wakelock[{name}]")),
                     ("name", name),
+                ],
+                time,
+                &scope_key,
+                Vec::new(),
+            ));
+        }
+    }
+
+    if (11..=36).contains(&report_version) {
+        const PROCESS_FIELDS: [&str; 6] = [
+            "user_time_msec",
+            "system_time_msec",
+            "foreground_time_msec",
+            "starts",
+            "anrs",
+            "crashes",
+        ];
+        let mut process_acc: BTreeMap<(i64, String), BTreeMap<&'static str, f64>> = BTreeMap::new();
+        for (uid, values) in &process_rows {
+            let name = match values.get("name") {
+                Some(RecordValue::Str(name)) if !name.is_empty() => name.clone(),
+                _ => continue,
+            };
+            let acc = process_acc.entry((*uid, name)).or_default();
+            for field in PROCESS_FIELDS {
+                if let Some(value) = values.get(field).and_then(as_f64) {
+                    *acc.entry(field).or_insert(0.0) += value;
+                }
+            }
+        }
+        for ((uid, name), sums) in process_acc {
+            if sums.is_empty() {
+                continue;
+            }
+            let pkg = app_display_name_of(ctx, uid, uid_children.get(&uid));
+            let mut values = BTreeMap::new();
+            values.insert("name".to_string(), RecordValue::Str(name.clone()));
+            for (field, value) in sums {
+                values.insert(field.to_string(), RecordValue::Float(value));
+            }
+            records.push(build_projected(
+                ctx,
+                RecordKind::Aggregate,
+                &format!("package|{pkg}|{uid}"),
+                "app.process_cpu",
+                values,
+                &[
+                    ("path", &format!("app[{pkg}].process[{name}]")),
+                    ("name", &name),
                 ],
                 time,
                 &scope_key,
@@ -2250,6 +2310,7 @@ fn projected_metric_matches(category: &str, metric: &str) -> bool {
         "ua" => metric.starts_with("app.user_activity."),
         "st" => metric == "app.state_time",
         "wl" => metric == "app.wakelock",
+        "pr" => metric == "app.process_cpu",
         "gble" => metric == "system.bluetooth_controller",
         "gmcd" => metric == "system.modem_controller",
         "gwfcd" => metric == "system.wifi_controller",
@@ -2536,6 +2597,7 @@ pub fn project_job_pairs(
         let dropped = observed - source;
         let merged = comp_valid && source > 1;
         let mut values = BTreeMap::new();
+        values.insert("name".to_string(), RecordValue::Str(name.clone()));
         values.insert(
             "match_policy".to_string(),
             RecordValue::Str("scrub_pii_v1".to_string()),
@@ -2727,9 +2789,9 @@ mod tests {
         assert_eq!(meta.values.get("sdk_version"), Some(&RecordValue::Int(0)));
         assert_eq!(meta.warnings, vec!["SDK_VERSION_UNKNOWN".to_string()]);
 
-        // battery.time：10 个投影字段（start_clock_time_msec 不入值）
+        // battery.time：11 个投影字段（start_clock_time_msec 不入值）
         let bt = metric(&recs, "battery.time");
-        assert_eq!(bt.values.len(), 10);
+        assert_eq!(bt.values.len(), 11);
         assert_eq!(bt.values.get("start_count"), Some(&RecordValue::Int(0)));
         assert_eq!(
             bt.values.get("max_learned_battery_capacity_uah"),
@@ -3635,6 +3697,29 @@ mod st_wl_projection {
         assert!(!st.values.contains_key("active_time_msec"));
     }
 
+    #[test]
+    fn process_rows_project_user_system_and_identity() {
+        let recs = project(
+            "9,0,i,vers,36,200,X,Y\n\
+9,10001,l,pr,com.example.app:cognitionService,15.3,19.0,2.0,3,0,1\n\
+9,10001,l,pr,com.example.app:cognitionService,1.0,2.0,1.0,1,1,0\n",
+        );
+        let process = metric(&recs, "app.process_cpu");
+        assert_eq!(
+            process.values.get("name"),
+            Some(&RecordValue::Str("com.example.app:cognitionService".into()))
+        );
+        assert_eq!(
+            process.values.get("user_time_msec"),
+            Some(&RecordValue::Float(16.3))
+        );
+        assert_eq!(
+            process.values.get("system_time_msec"),
+            Some(&RecordValue::Float(21.0))
+        );
+        assert_eq!(process.values.get("starts"), Some(&RecordValue::Float(4.0)));
+    }
+
     /// v21 wl 同名合并：time/count 累加 Float、current/max 取最大 Int、
     /// total 首行初值含 -1 且后续仅非 -1 累加（-1+9=8，与旧 BH 一致）。
     #[test]
@@ -3708,8 +3793,8 @@ mod st_wl_projection {
             Some(&RecordValue::Int(-1)),
             "后续 -1 不累加，保留首行 -1（raw 层 -1 不动）"
         );
-        assert_eq!(wl.values.len(), 15);
-        assert!(!wl.values.contains_key("name"), "name 不入 values");
+        assert_eq!(wl.values.len(), 16);
+        assert_eq!(wl.values.get("name"), Some(&RecordValue::Str("W".into())));
     }
 
     /// v18 版本未提供字段（current/max/total）投影默认 Int(0)（proto 兼容默认）；
@@ -3722,7 +3807,7 @@ mod st_wl_projection {
 9,10001,l,wl,W,10,f,2,20,p,3,30,w,4\n",
         );
         let wl = metric(&recs, "app.wakelock");
-        assert_eq!(wl.values.len(), 15, "6 个实测字段 + 9 个投影默认 0");
+        assert_eq!(wl.values.len(), 16, "锁名 + 6 个实测字段 + 9 个投影默认 0");
         assert_eq!(
             wl.values.get("full_time_msec"),
             Some(&RecordValue::Float(10.0))
@@ -3756,7 +3841,7 @@ mod st_wl_projection {
 9,10001,l,wl,W,10,f,2,5,7,-1,20,p,3,-1,4,-1,30,w\n",
         );
         let wl = metric(&recs, "app.wakelock");
-        assert_eq!(wl.values.len(), 11, "窗口尾部缺失字段全部跳过");
+        assert_eq!(wl.values.len(), 12, "锁名 + 窗口尾部缺失字段全部跳过");
         assert_eq!(
             wl.values.get("full_total_duration_msec"),
             Some(&RecordValue::Int(-1))
@@ -6575,7 +6660,7 @@ mod keyed_projection {
         );
         assert_eq!(foo.values.get("max_duration_msec"), Some(&i(20)));
         assert_eq!(foo.order_key.entity_key.0, "");
-        assert_eq!(foo.values.len(), 4);
+        assert_eq!(foo.values.len(), 5);
         let radio = by_path(
             &recs,
             "",

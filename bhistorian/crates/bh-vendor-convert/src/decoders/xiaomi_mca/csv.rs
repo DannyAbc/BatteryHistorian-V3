@@ -269,7 +269,16 @@ pub fn decode(file: &SourceFile, zone: &Zone, out: &mut IrBundle) -> Result<(), 
             });
         }
     }
-    out.merge_series(series.into_iter().flatten().collect());
+    let mut decoded: Vec<IrSeries> = series.into_iter().flatten().collect();
+    if let Some(current) = decoded
+        .iter()
+        .find(|s| s.metric_name == "mca.csv.current_now")
+    {
+        let mut normalized = current.clone();
+        normalized.metric_name = bh_vendor::VENDOR_CURRENT_CHARGING_NEGATIVE_METRIC.to_string();
+        decoded.push(normalized);
+    }
+    out.merge_series(decoded);
     Ok(())
 }
 
@@ -313,7 +322,7 @@ mod tests {
         assert_eq!(evidence(&f).rows, 3);
         let mut out = IrBundle::new("xiaomi.mca");
         decode(&f, &zone(), &mut out).unwrap();
-        assert_eq!(out.series.len(), 10);
+        assert_eq!(out.series.len(), 11);
         assert_eq!(out.skipped.len(), 1);
         assert_eq!(
             (out.skipped[0].count, out.skipped[0].first.as_deref()),
@@ -331,6 +340,13 @@ mod tests {
         );
         assert_eq!(temp.unit, "deci_celsius");
         assert_eq!(temp.scale, 10);
+        let normalized = out
+            .series
+            .iter()
+            .find(|s| s.metric_name == bh_vendor::VENDOR_CURRENT_CHARGING_NEGATIVE_METRIC)
+            .unwrap();
+        assert_eq!(normalized.samples[0].v, -500);
+        assert_eq!(normalized.sign_convention, SignConvention::ChargingNegative);
     }
 
     #[test]
@@ -393,7 +409,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(rows_of(&out_bom), rows_of(&out_plain));
-        assert_eq!(out_bom.series.len(), 10);
+        assert_eq!(out_bom.series.len(), 11);
 
         let bad_bom = file(format!("\u{feff}bad,{}\n", HEADER.join(",")).as_bytes());
         assert!(!evidence(&bad_bom).header_ok);

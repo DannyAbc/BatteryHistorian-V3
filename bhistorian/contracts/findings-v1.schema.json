@@ -31,12 +31,26 @@
         }
       ]
     },
+    "emitted_count": {
+      "description": "截断后实际输出数量。",
+      "default": 0,
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
     "findings": {
       "description": "异常信号（稳定序：rule_id/entity_key/metric_name/首证据 record_id；≤MAX_FINDINGS）。",
       "type": "array",
       "items": {
         "$ref": "#/definitions/Finding"
       }
+    },
+    "matched_count": {
+      "description": "截断前匹配数量。",
+      "default": 0,
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
     },
     "rules": {
       "description": "规则声明（6 项；A 类原序，B 类字典序追加）。",

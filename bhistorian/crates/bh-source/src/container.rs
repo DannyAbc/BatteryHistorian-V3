@@ -1091,7 +1091,7 @@ pub fn read_checkin_entry_bytes(
     path: &Path,
     budget: &SourceBudget,
 ) -> Result<CheckinEntryBytes, SourceError> {
-    if let Some(entry) = read_declared_zip_checkin(path, budget)? {
+    if let Some(entry) = read_declared_zip_section(path, budget, "CHECKIN BATTERYSTATS")? {
         return Ok(entry);
     }
     let main = read_main_entry_bytes(path, budget)?;
@@ -1118,9 +1118,53 @@ pub fn read_checkin_entry_bytes(
     })
 }
 
-fn read_declared_zip_checkin(
+/// Read only the HISTORY body while preserving the complete main-report source hash.
+pub fn read_history_entry_bytes(
     path: &Path,
     budget: &SourceBudget,
+) -> Result<CheckinEntryBytes, SourceError> {
+    if let Some(entry) = read_declared_zip_section(path, budget, "HISTORY")? {
+        return Ok(entry);
+    }
+    let main = read_main_entry_bytes(path, budget)?;
+    let scan = scan_reader(main.bytes.as_slice(), budget)?;
+    if scan.features.is_bug_report() {
+        if let Some(section) = scan.sections.find_containing("HISTORY") {
+            let (start, end) = (
+                section.body_start_byte as usize,
+                section.body_end_byte as usize,
+            );
+            let mut bytes = main.bytes[start..end].to_vec();
+            if !bytes.windows(6).any(|window| window == b",vers,") {
+                if let Some(vers_line) = scan.vers_line {
+                    let mut with_version = vers_line.into_bytes();
+                    with_version.push(b'\n');
+                    with_version.extend_from_slice(&bytes);
+                    bytes = with_version;
+                }
+            }
+            return Ok(CheckinEntryBytes {
+                name: main.name,
+                bytes,
+                sha256: main.sha256,
+                meta: scan.meta,
+                is_bare: false,
+            });
+        }
+    }
+    Ok(CheckinEntryBytes {
+        name: main.name,
+        bytes: main.bytes,
+        sha256: main.sha256,
+        meta: scan.meta,
+        is_bare: true,
+    })
+}
+
+fn read_declared_zip_section(
+    path: &Path,
+    budget: &SourceBudget,
+    section_needle: &str,
 ) -> Result<Option<CheckinEntryBytes>, SourceError> {
     let mut file = std::fs::File::open(path)?;
     let mut head = [0u8; 4];
@@ -1170,13 +1214,6 @@ fn read_declared_zip_checkin(
         }
         let declared = entry.size();
         let compressed = entry.compressed_size();
-        if compressed > 0
-            && declared as u128 > compressed as u128 * budget.max_compression_ratio as u128
-        {
-            return Err(SourceError::InputLimit {
-                detail: format!("zip entry {name} compression ratio exceeds budget"),
-            });
-        }
         let is_meta = matches!(
             name.as_str(),
             "main-entry.txt" | "main_entry.txt" | "version.txt"
@@ -1256,6 +1293,14 @@ fn read_declared_zip_checkin(
             detail: format!("declared main entry {name} not found in archive"),
         })?;
     let declared_size = entries[main_index].uncompressed_size;
+    let compressed_size = entries[main_index].compressed_size;
+    if compressed_size > 0
+        && declared_size as u128 > compressed_size as u128 * budget.max_compression_ratio as u128
+    {
+        return Err(SourceError::InputLimit {
+            detail: format!("zip entry {name} compression ratio exceeds budget"),
+        });
+    }
     let mut scan_budget = budget.clone();
     scan_budget.max_total_bytes = budget.max_total_uncompressed;
     let mut main =
@@ -1275,10 +1320,18 @@ fn read_declared_zip_checkin(
             detail: format!("declared main entry {name} is not a valid bug report"),
         });
     }
-    let (start, end) =
-        crate::checkin_byte_range(&scan).ok_or_else(|| SourceError::UnsupportedFormat {
-            detail: "bug report has no CHECKIN BATTERYSTATS section".into(),
-        })?;
+    let Some((start, end)) = scan
+        .sections
+        .find_containing(section_needle)
+        .map(|section| (section.body_start_byte, section.body_end_byte))
+    else {
+        if section_needle == "HISTORY" {
+            return Ok(None);
+        }
+        return Err(SourceError::UnsupportedFormat {
+            detail: format!("bug report has no {section_needle} section"),
+        });
+    };
     let length = end
         .checked_sub(start)
         .ok_or_else(|| SourceError::InputCorrupt {
@@ -1317,6 +1370,14 @@ fn read_declared_zip_checkin(
         return Err(SourceError::InputCorrupt {
             detail: "unexpected EOF inside checkin section".into(),
         });
+    }
+    if section_needle == "HISTORY" && !bytes.windows(6).any(|window| window == b",vers,") {
+        if let Some(vers_line) = scan.vers_line {
+            let mut with_version = vers_line.into_bytes();
+            with_version.push(b'\n');
+            with_version.extend_from_slice(&bytes);
+            bytes = with_version;
+        }
     }
     Ok(Some(CheckinEntryBytes {
         name,

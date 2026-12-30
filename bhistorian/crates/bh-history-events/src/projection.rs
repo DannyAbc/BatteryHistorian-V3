@@ -8,7 +8,8 @@
 //! metric 族（D3 命名已批）：system.history.event／app.history.event／
 //! system.history.step／app.history.step。逐 token 记录；身份＝record_id_v1
 //! （line_no＋semantic[path/name/token_index/transition/value]，token_index 保证
-//! 同行同 token 多次出现身份唯一）；time_us＝time_ms×1000（未锚定 None 不猜 0）；
+//! 同行同 token 多次出现身份唯一）；source_event_seq/token_index 保留原始顺序；
+//! time_us＝time_ms×1000（未锚定 None 不猜 0）；
 //! scope since_charged／kind Sample／quality measured（checkin 投影先例）；
 //! 缺失池＝RecordValue::Missing＋warning（P61 notice 码转写）。
 
@@ -200,6 +201,8 @@ fn project_token(
     };
 
     let mut values: BTreeMap<String, RecordValue> = BTreeMap::new();
+    values.insert("source_event_seq".into(), RecordValue::Int(ev.seq as i64));
+    values.insert("token_index".into(), RecordValue::Int(idx as i64));
     values.insert("name".into(), RecordValue::Str(tok.name.clone()));
     values.insert("token".into(), RecordValue::Str(tok.key.clone()));
     if !tr.is_empty() {

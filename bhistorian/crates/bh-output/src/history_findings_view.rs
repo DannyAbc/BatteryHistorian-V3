@@ -1,7 +1,7 @@
 //! P78／B2：history-findings read-time 呈现视图（HTML／ai-context 共享）。
 //!
 //! 消费既有 P63 `derive_history_findings` 产出的 `FindingsReport`（同一派生，
-//! 不重算四规则／不重排 findings／不二次舍入），形成只读呈现视图：
+//! 不重算六规则／不重排 findings／不二次舍入），形成只读呈现视图：
 //! - `face="findings/v1"`、`source_mode="read-time"`、`source_id`、`report_version: i64`；
 //! - `case{record_count,records_sha256}` 与 `window/rules/findings/skipped/truncated`
 //!   字段口径逐字沿用既有 `FindingsReport`（不新增 severity/rank/confidence/device
@@ -39,7 +39,7 @@ pub const HISTORY_FINDINGS_AI_EVIDENCE_LIMIT: usize = 3;
 pub const B2_NOTE_READ_TIME: &str = "B2 为 read-time 派生：报告在本次 export/ai-context 调用时由同一输入重新计算，不写入 case、不持久化；evidence_record_ids 与 case.records_sha256 属 history 投影，不能用 evidence --case 或 export --format ndjson 下钻；finding_id 仅在本次报告内按规则编号。";
 /// 有信号状态行模板（`{n}`＝findings 条数）。
 pub const B2_STATE_FINDINGS: &str =
-    "B2 history 异常信号（{n} 条；四规则：DOZE/KWL/SCREEN/WAKE；启发式阈值·事实比较·非因果断言）";
+    "B2 history 异常信号（{n} 条；六规则：CHG/DSG/DOZE/KWL/SCREEN/WAKE；启发式阈值·事实比较·非因果断言）";
 /// 零信号状态行。
 pub const B2_STATE_NO_SIGNAL: &str = "无 B2 异常信号（规则评估完成；见跳过规则）";
 /// 跳过（部分证据）小节标题。
@@ -69,12 +69,16 @@ pub struct HistoryFindingsView {
     pub case: FindingsCase,
     /// 观测窗口（history 投影 summary 口径；不参与规则阈值）。
     pub window: SummaryWindow,
-    /// 4 规则声明（rule_id 字典序；既有派生原序）。
+    /// 6 规则声明（rule_id 字典序；既有派生原序）。
     pub rules: Vec<RuleDecl>,
     /// 异常信号（canonical 原序，≤64；不重排、不二次舍入）。
     pub findings: Vec<Finding>,
     /// 跳过规则（既有派生原序）。
     pub skipped: Vec<SkippedRule>,
+    #[serde(default)]
+    pub matched_count: u64,
+    #[serde(default)]
+    pub emitted_count: u64,
     /// 是否发生 B2 派生 64 上限截断（与 AI 预算裁剪互不相干）。
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,13 +123,13 @@ pub struct AiContextHistoryFindings {
     pub record_count: u64,
     /// history 投影 records_sha256（envelope JSON 口径）。
     pub records_sha256: String,
-    /// 全量 findings 条数（≤64，预算裁剪不改）。
+    /// 截断前匹配 findings 条数（预算裁剪不改）。
     pub findings_total: u64,
     /// 实际选择行数。
     pub selected_count: u64,
     /// 被省略行数（findings_total-selected_count）。
     pub omitted_count: u64,
-    /// 4 规则声明（全量摘要，预算裁剪保留）。
+    /// 6 规则声明（全量摘要，预算裁剪保留）。
     pub rules: Vec<RuleDecl>,
     /// canonical 前缀选择行（≤8，预算可 8→4→0）。
     pub rows: Vec<HistoryFindingRow>,
@@ -174,6 +178,8 @@ pub fn build_view(
         rules: report.rules.clone(),
         findings: report.findings.clone(),
         skipped: report.skipped.clone(),
+        matched_count: report.matched_count,
+        emitted_count: report.emitted_count,
         truncated: report.truncated,
         history_summaries: None,
     }
@@ -225,7 +231,7 @@ pub fn select_ai(view: &HistoryFindingsView) -> AiContextHistoryFindings {
         report_version: view.report_version,
         record_count: view.case.record_count,
         records_sha256: view.case.records_sha256.clone(),
-        findings_total: view.findings.len() as u64,
+        findings_total: view.matched_count,
         selected_count: 0,
         omitted_count: 0,
         rules: view.rules.clone(),
@@ -285,6 +291,8 @@ mod tests {
             window_kind: None,
             discharge_window: None,
             rules: Vec::new(),
+            matched_count: findings.len() as u64,
+            emitted_count: findings.len() as u64,
             findings,
             skipped: Vec::new(),
             truncated,
@@ -441,8 +449,10 @@ mod tests {
             keys,
             vec![
                 "case",
+                "emitted_count",
                 "face",
                 "findings",
+                "matched_count",
                 "report_version",
                 "rules",
                 "skipped",
@@ -558,7 +568,7 @@ mod tests {
 
     #[test]
     fn history_findings_view_state_constants_are_fixed() {
-        assert!(B2_STATE_FINDINGS.contains("四规则：DOZE/KWL/SCREEN/WAKE"));
+        assert!(B2_STATE_FINDINGS.contains("六规则：CHG/DSG/DOZE/KWL/SCREEN/WAKE"));
         assert_eq!(
             B2_STATE_NO_SIGNAL,
             "无 B2 异常信号（规则评估完成；见跳过规则）"

@@ -89,7 +89,8 @@
 //!   无 MissingColumns（变长按位），>期望列 ExtraColumnsIgnored 只消费前
 //!   expected；raw 不设版本门（五分支均无 vers 检查），position=Some(line_no)
 //!   保留每次出现（wr 每行独立成记录）；11..21 投影门在投影层。
-//!   其余记录类别（pr/apk/…，M1-1 待登记）跳过 + `UnknownRecordType` notice。
+//!   pr 进程行按 name+user/system/foreground/starts/anrs/crashes 投影 app.process_cpu；
+//!   其余记录类别（apk/…，M1-1 待登记）跳过 + `UnknownRecordType` notice。
 //!   网络流量两类（nt/gn，旧 BH parseAppNetwork checkin_parse.go:1914-1942
 //!   dispatch 903、parseGlobalNetwork 2162-2175 dispatch 865-867；两分支均无
 //!   vers 检查）：nt 变长 22 槽位按位布局（App.Network proto 字段序），短行
@@ -479,6 +480,7 @@ pub fn parse_checkin_text(text: &str, ctx: &CheckinParseContext<'_>) -> CheckinP
                 &mut collector,
             ),
             "cpu" => build_app_cpu(ctx, line_no, uid, &label, &payload, &mut collector),
+            "pr" => build_app_process(ctx, line_no, uid, &payload, &mut collector),
             "awl" => build_app_awl(ctx, line_no, uid, &label, &payload, &mut collector),
             "ctf" => build_ctf(ctx, line_no, uid, &label, &payload, &mut collector),
             "gcf" => build_gcf(ctx, line_no, uid, &label, &payload, &mut collector),
@@ -1568,6 +1570,73 @@ fn build_app_cpu(
     collector: &mut CheckinNoticeCollector,
 ) -> Option<StandardRecord> {
     build_app_accum_row(ctx, line_no, uid, tag, payload, &APP_CPU_FIELDS, collector)
+}
+
+const APP_PROCESS_FIELDS: [&str; 6] = [
+    "user_time_msec",
+    "system_time_msec",
+    "foreground_time_msec",
+    "starts",
+    "anrs",
+    "crashes",
+];
+
+fn build_app_process(
+    ctx: &CheckinParseContext<'_>,
+    line_no: u64,
+    uid: u32,
+    payload: &[&str],
+    collector: &mut CheckinNoticeCollector,
+) -> Option<StandardRecord> {
+    let expected = APP_PROCESS_FIELDS.len() + 1;
+    if payload.len() < expected {
+        collector.push(CheckinNotice {
+            line_no,
+            kind: CheckinNoticeKind::MissingColumns {
+                record: "pr".to_string(),
+                expected,
+                actual: payload.len(),
+            },
+        });
+    } else if payload.len() > expected {
+        collector.push(CheckinNotice {
+            line_no,
+            kind: CheckinNoticeKind::ExtraColumnsIgnored {
+                record: "pr".to_string(),
+                expected,
+                actual: payload.len(),
+            },
+        });
+    }
+    let Some(name) = payload.first().filter(|name| !name.is_empty()) else {
+        collector.push(CheckinNotice {
+            line_no,
+            kind: CheckinNoticeKind::MalformedLine {
+                detail: "pr process name is missing".to_string(),
+            },
+        });
+        return None;
+    };
+    let mut values = BTreeMap::new();
+    values.insert("name".to_string(), RecordValue::Str(name.to_string()));
+    for (index, field) in APP_PROCESS_FIELDS.iter().enumerate() {
+        if let Some(token) = payload.get(index + 1) {
+            values.insert(
+                field.to_string(),
+                parse_field(collector, line_no, "pr", field, token),
+            );
+        } else {
+            values.insert(field.to_string(), RecordValue::Missing);
+        }
+    }
+    Some(build_record(
+        ctx,
+        RecordKind::Aggregate,
+        &uid_entity_key(uid),
+        "checkin.pr",
+        values,
+        Some(line_no),
+    ))
 }
 
 fn build_app_wifi(

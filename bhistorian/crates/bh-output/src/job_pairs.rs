@@ -3,7 +3,7 @@
 //! 从共享 loader 复用 P71 全外联接得到的 `app.job_pair` StandardRecord 形成
 //! 只读呈现视图：不重算 scrub／raw 索引集、不修改 P71 配对语义、不做 case 持久化。
 //! summary 由 pair 记录值派生并与 loader 计数交叉校验；缺失侧不补 0、不解释停止码。
-//! HTML 与 AI 共用同一 summary／row 类型，避免两套数值分别实现。
+//! HTML 与 AI 共用同一 summary／row 类型；read-time 调用不落盘，analyze 可封存同一 DTO 供默认 AI 读取。
 //! R1：StandardRecord 无 semantic path；canonical job_path 一律按 record_id 从
 //! 同投影的只读 `job_paths` 映射取值，缺失／空／形状非法 fail-closed，
 //! 禁止以 metric_name 冒充或反解 record_id。
@@ -91,7 +91,7 @@ pub struct JobPairRow {
 pub struct JobPairsView {
     /// 契约面（job-pairs/v1）。
     pub face: String,
-    /// 来源模式（read-time）。
+    /// 来源模式（read-time；analyze 封存副本为 case）。
     pub source_mode: String,
     /// 输入 source_id（空 pair 亦用 loader source_id，不从空记录猜）。
     pub source_id: String,
@@ -111,7 +111,7 @@ pub struct JobPairsView {
 pub struct AiContextJobPairs {
     /// 契约面（job-pairs/v1）。
     pub face: String,
-    /// 来源模式（read-time）。
+    /// 来源模式（read-time；analyze 封存副本为 case）。
     pub source_mode: String,
     /// 输入 source_id。
     pub source_id: String,
@@ -139,6 +139,58 @@ impl AiContextJobPairs {
 
 fn corrupt(msg: impl std::fmt::Display) -> OutputError {
     OutputError::InputCorrupt(format!("job-pairs view: {msg}"))
+}
+
+pub fn parse_persisted_view(text: &str) -> Result<JobPairsView, OutputError> {
+    let view: JobPairsView =
+        serde_json::from_str(text).map_err(|e| corrupt(format!("persisted JSON parse: {e}")))?;
+    if view.face != JOB_PAIRS_FACE || view.source_mode != "case" {
+        return Err(corrupt(
+            "persisted face/source_mode must be job-pairs/v1 case",
+        ));
+    }
+    if !matches!(view.report_version, Some(35 | 36)) {
+        return Err(corrupt("persisted report_version outside 35..36"));
+    }
+    if view.record_count != view.rows.len() as u64 {
+        return Err(corrupt("persisted record_count does not match rows"));
+    }
+    let mut summary = JobPairsSummary::default();
+    let mut ids = BTreeSet::new();
+    for row in &view.rows {
+        if !ids.insert(&row.record_id)
+            || !row.job_path.starts_with("app.job_pair[")
+            || !row.job_path.ends_with(']')
+        {
+            return Err(corrupt("persisted row identity or job_path is invalid"));
+        }
+        match row.state.as_str() {
+            "paired" => summary.paired += 1,
+            "scheduled_only" => summary.scheduled_only += 1,
+            "completion_only" => summary.completion_only += 1,
+            "invalid_only" => summary.invalid_only += 1,
+            _ => return Err(corrupt("persisted row state is invalid")),
+        }
+        let scheduled_expected = matches!(row.state.as_str(), "paired" | "scheduled_only");
+        if row.scheduled.is_some() != scheduled_expected
+            || row.completion_observed_count - row.completion_source_count
+                != row.completion_dropped_count
+        {
+            return Err(corrupt(
+                "persisted scheduled/completion counts are inconsistent",
+            ));
+        }
+        if row.completion_merged {
+            summary.merged_groups += 1;
+        }
+        if row.completion_dropped_count > 0 {
+            summary.dropped_completion_groups += 1;
+        }
+    }
+    if summary != view.summary {
+        return Err(corrupt("persisted summary does not match rows"));
+    }
+    Ok(view)
 }
 
 fn get_bool(rec: &StandardRecord, key: &str) -> Result<bool, OutputError> {
@@ -419,6 +471,20 @@ mod tests {
         assert_eq!(view.face, "job-pairs/v1");
         assert_eq!(view.source_mode, "read-time");
         assert!(view.rows.is_empty());
+    }
+
+    #[test]
+    fn persisted_view_roundtrip_and_summary_validation() {
+        let summary = JobPairsSummary::default();
+        let mut view = build_view(&[], &BTreeMap::new(), "abc", Some(36), &summary).unwrap();
+        view.source_mode = "case".to_string();
+        let json = serde_json::to_string_pretty(&view).unwrap();
+        assert_eq!(parse_persisted_view(&json).unwrap(), view);
+
+        let mut corrupt = view;
+        corrupt.summary.paired = 1;
+        let json = serde_json::to_string(&corrupt).unwrap();
+        assert!(parse_persisted_view(&json).is_err());
     }
 
     #[test]

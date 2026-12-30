@@ -15,10 +15,10 @@ pub mod section;
 pub use budget::SourceBudget;
 pub use container::{
     normalize_zip_entry_name_v1, open_path, open_text, open_zip, read_checkin_entry_bytes,
-    read_main_entry_bytes, read_zip_main_entry, read_zip_selected_entries,
-    read_zip_selected_matching, sniff_kind, CheckinEntryBytes, ContainerKind, ContainerMetadata,
-    EntryIndex, EntryRole, MainEntryBytes, OpenedSource, ZipMainEntry, ZipNamedEntry,
-    ZipSelectedEntries, ZIP_ENTRY_NAME_NORMALIZATION_VERSION,
+    read_history_entry_bytes, read_main_entry_bytes, read_zip_main_entry,
+    read_zip_selected_entries, read_zip_selected_matching, sniff_kind, CheckinEntryBytes,
+    ContainerKind, ContainerMetadata, EntryIndex, EntryRole, MainEntryBytes, OpenedSource,
+    ZipMainEntry, ZipNamedEntry, ZipSelectedEntries, ZIP_ENTRY_NAME_NORMALIZATION_VERSION,
 };
 pub use error::{ErrorObject, NoticeKind, ScanNotice, SourceError};
 pub use lines::{scan_lines, LineRef, ScanTotals};

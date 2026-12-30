@@ -114,6 +114,7 @@ Checksums / 校验文件：[SHA256SUMS.txt]({checksums_url}) (or `shasum -a 256 
 - Native desktop workflow: drag-and-drop bugreport `.zip` or `.txt`, stage-based progress, recent reports in the sidebar linked to the open report, duplicate-analysis prompt (open existing or analyze again), native HTML export, reveal in Finder, and open in browser.
 - Reports include Power Insights, the Battery Historian-style Timeline (pan/zoom, overlays, `Restrict domain`, `Show bars`), AWL/FGS/Job/CPU panels, and the report's own `中文 / EN` language switch.
 - Modern v36 checkin projection now feeds wakelock, foreground, CPU, wakeup-reason, and power-component records into structured analysis. Power estimates include component mappings, coverage audits, outlier warnings, corrected v2 hourly rates, and explicit observation-window semantics.
+- History findings use chronological battery-level samples with charge-state and physical-rate guards, independent per-lock Ewl overlap attribution, coverage-gated vendor-current cross-checks, and case-persisted Job summaries for AI. Unknown vendor formats are reported as unsupported without fabricated decoding.
 - Large declared bugreport ZIP entries use streaming checkin extraction while preserving source identity. Related commands expose a unified `--max-uncompressed-mb` budget; reports also support `--display-timezone`, and HTML exports include `bh-tables.json` for structured consumers.
 - **Include vendor power data** is enabled by default in the GUI and passes `vendor=true`; probing, fallback, and conversion failures are recorded in job notes. **Attach Kernel Trace** remains **Coming soon** (disabled). Previously generated reports that contain a `Vendor` tab still open normally.
 - **Full CLI preserved**: All **29 `bhistorian` subcommands** and existing invocation defaults remain supported. New optional flags cover rule thresholds, ZIP budgets, report display timezone, and bounded Job selection. The CLI `report` command auto-detects supported vendor power logs by default and supports Power Monitor, kernel trace, and multi-snapshot overlays:
@@ -153,6 +154,7 @@ Checksums / 校验文件：[SHA256SUMS.txt]({checksums_url}) (or `shasum -a 256 
 - 原生桌面流程：拖入或选择 bugreport `.zip` / `.txt`、分阶段进度显示、左侧最近分析与当前报告关联切换、同内容报告重复提示（可打开已有或仍然重算）、原生导出 HTML、在 Finder 中显示、在浏览器中打开。
 - 报告包含耗电洞察、Battery Historian 风格 Timeline（缩放、Overlay、`Restrict domain`、`Show bars`）、AWL/FGS/Job/CPU 等面板，并保留报告自带的「中文 / EN」切换。
 - 现代 v36 checkin 投影已把 wakelock、前台状态、CPU、唤醒原因和功耗组件接入结构化分析；功耗估算提供组件映射、覆盖率审计、异常值警告、修正后的 v2 小时率及明确的观测窗口语义。
+- History 异常分析改用真实电平时序并增加充放电状态与物理速率门控，Ewl 按锁独立计算 Doze 重叠；厂商电流经覆盖率校验后交叉核对，Job 摘要默认桥接给 AI。未知厂商格式明确标记不支持，不做猜解。
 - 带 main_entry 声明的大型 bugreport ZIP 使用流式 checkin 抽取并保持来源身份，相关命令统一提供 `--max-uncompressed-mb`；报告支持 `--display-timezone`，HTML 导出同时生成供结构化消费者使用的 `bh-tables.json`。
 - 界面中的「附带厂商电源数据」默认开启并传递 `vendor=true`，探测、降级和转换失败原因写入任务 notes；「附加 Kernel Trace」仍标记为 **后续支持**（禁用态）。此前已生成且包含 `Vendor` 页签的报告仍可正常打开。
 - **CLI 能力完整保留**：全部 **29 个 `bhistorian` 子命令**及既有调用方式继续受支持，并新增规则阈值、ZIP 预算、报告展示时区和 Job 数量限制等可选参数。CLI `report` 默认探测支持的厂商电源数据，外部功耗仪、内核 Trace、多快照差分等参数照常可用：

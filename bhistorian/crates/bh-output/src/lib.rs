@@ -144,8 +144,9 @@ pub use fgs_wmct::{
     WMCT_METRIC, WMCT_NOTE,
 };
 pub use findings::{
-    build_findings, build_findings_with_config, derive_findings, derive_findings_with_config,
-    Finding, FindingSummary, FindingsReport, FINDINGS_SCHEMA_VERSION, MAX_FINDINGS,
+    build_findings, build_findings_with_config, build_findings_with_config_and_limit,
+    derive_findings, derive_findings_with_config, derive_findings_with_config_and_limit, Finding,
+    FindingSummary, FindingsReport, FINDINGS_SCHEMA_VERSION, MAX_FINDINGS, MAX_FINDINGS_LIMIT,
 };
 pub use history_findings_view::{
     build_view as build_history_findings_view, is_history_findings_identity_error,

@@ -148,20 +148,75 @@ fn findings_document(
         .map_err(|e| bh_store::StoreError::Corrupt(format!("findings serialize: {e}")))
 }
 
+fn job_pairs_document(
+    input: &Path,
+    outcome: &ExtractOutcome,
+) -> Result<Option<String>, bh_store::StoreError> {
+    if !matches!(outcome.stats.report_version, Some(35 | 36)) {
+        return Ok(None);
+    }
+    let labels = &outcome.entity_mapping.shared_labels;
+    let projection = bh_checkin::project_job_pairs(
+        &outcome.raw,
+        &bh_checkin::ProjectionContext {
+            source_id: &outcome.source,
+            entry_name: &bh_source::source_display_name(input),
+            build_fingerprint: outcome.build_fingerprint.as_deref(),
+            session_sdk_version: None,
+            shared_uid_labels: if labels.is_empty() {
+                None
+            } else {
+                Some(labels)
+            },
+        },
+    );
+    let summary = bh_output::JobPairsSummary {
+        paired: projection.paired as u64,
+        scheduled_only: projection.scheduled_only as u64,
+        completion_only: projection.completion_only as u64,
+        invalid_only: projection.invalid_only as u64,
+        merged_groups: projection.merged_groups as u64,
+        dropped_completion_groups: projection.dropped_completion_groups as u64,
+    };
+    let mut view = bh_output::build_job_pairs_view(
+        &projection.records,
+        &projection.job_paths,
+        &outcome.source_id,
+        outcome.stats.report_version,
+        &summary,
+    )
+    .map_err(|e| bh_store::StoreError::Corrupt(format!("job-pairs view: {e}")))?;
+    view.source_mode = "case".to_string();
+    let json = serde_json::to_string_pretty(&view)
+        .map_err(|e| bh_store::StoreError::Corrupt(format!("job-pairs serialize: {e}")))?;
+    Ok(Some(json))
+}
+
 fn analyze_inner(
     input: &Path,
     case_dir: &Path,
     budget: &SourceBudget,
     vendor_input: Option<&Path>,
 ) -> Result<AnalysisOutcome, EngineError> {
-    let opened = open_path(input, budget)?;
-    let source_id = source_id_from_content(&opened.scan.sha256);
-    let mut records = annotation_records(&opened, &source_id);
+    let opened = match open_path(input, budget) {
+        Ok(opened) => Some(opened),
+        Err(SourceError::UnsupportedFormat { .. } | SourceError::InputLimit { .. }) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let source_id = match &opened {
+        Some(opened) => source_id_from_content(&opened.scan.sha256),
+        None => crate::extract_checkin_records_with_package_metadata(input, budget)?.source,
+    };
+    let mut records = match &opened {
+        Some(opened) => annotation_records(opened, &source_id),
+        None => Vec::new(),
+    };
 
     // checkin 语义投影（records/v1 同口径）：与 annotation 同批原子写入
     let mut checkin_projection: Option<ParseQuality> = None;
     let mut capability_observations = None;
-    match extract_records(input, budget) {
+    let mut persisted_job_pairs = None;
+    match crate::extract_checkin_records_with_package_metadata(input, budget) {
         Ok(outcome) => {
             // 来源 ID 一致性：checkin 投影必须与 annotation 同源
             if outcome.source_id != source_id.to_hex()
@@ -176,6 +231,7 @@ fn analyze_inner(
                 )));
             }
             checkin_projection = Some(outcome.parse);
+            persisted_job_pairs = job_pairs_document(input, &outcome)?;
             capability_observations = Some(
                 bh_checkin::projection_coverage(&outcome.raw, &outcome.envelope.records)
                     .into_iter()
@@ -207,6 +263,7 @@ fn analyze_inner(
     }
     // P37（Design §3.1）：findings 物化——seal 写 findings.json（analyze/analyze_with_vendor 共用）。
     builder.set_findings_deriver(Some(findings_document));
+    builder.set_job_pairs_document(persisted_job_pairs);
     // P29／M4：vendor 旁路摄入（fail-fast：失败取消构建，不发布 case）。
     if let Some(vp) = vendor_input {
         let ingest = match extract_vendor_extension(vp, budget) {

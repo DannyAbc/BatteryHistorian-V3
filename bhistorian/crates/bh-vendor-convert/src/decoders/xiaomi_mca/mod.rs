@@ -292,6 +292,7 @@ mod tests {
             .iter()
             .map(|c| format!("mca.fg.{c}")),
         );
+        n.push(bh_vendor::VENDOR_CURRENT_CHARGING_NEGATIVE_METRIC.to_string());
         n.sort();
         n
     }

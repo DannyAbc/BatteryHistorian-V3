@@ -170,7 +170,8 @@
       "type": "object",
       "required": [
         "code",
-        "detail"
+        "detail",
+        "severity"
       ],
       "properties": {
         "code": {
@@ -192,6 +193,9 @@
             "null"
           ],
           "format": "double"
+        },
+        "severity": {
+          "type": "string"
         }
       },
       "additionalProperties": false

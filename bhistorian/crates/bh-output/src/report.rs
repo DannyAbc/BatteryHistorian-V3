@@ -2030,6 +2030,8 @@ mod tests {
             rules: Vec::new(),
             findings: Vec::new(),
             skipped: Vec::new(),
+            matched_count: 0,
+            emitted_count: 0,
             truncated: false,
             history_summaries: None,
         }

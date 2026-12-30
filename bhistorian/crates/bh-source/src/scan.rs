@@ -21,6 +21,8 @@ pub struct TextScan {
     pub sections: SectionIndex,
     /// CHECKIN BATTERYSTATS section（ExtractBatterystatsCheckin 的范围版）。
     pub checkin: Option<SectionRecord>,
+    /// 首条 checkin vers 原文（供按需 section 读取保留版本门）。
+    pub vers_line: Option<String>,
     pub sha256: [u8; 32],
     pub total_bytes: u64,
     pub line_count: u64,
@@ -36,11 +38,15 @@ pub struct TextScan {
 pub fn scan_reader<R: Read>(reader: R, budget: &SourceBudget) -> Result<TextScan, SourceError> {
     let mut collector = MetaCollector::new();
     let mut sections: Vec<SectionRecord> = Vec::new();
+    let mut vers_line = None;
     // 当前打开的 section 在 sections 中的下标；body 边界在遇到下个 header / EOF 时闭合。
     let mut open: Option<usize> = None;
 
     let totals = scan_lines(reader, budget, |line| {
         collector.accept(line.line_no, line.content);
+        if vers_line.is_none() && line.content.windows(6).any(|window| window == b",vers,") {
+            vers_line = Some(String::from_utf8_lossy(line.content).into_owned());
+        }
         if let Some(name) = match_section_header(line.content) {
             if let Some(idx) = open {
                 sections[idx].body_end_byte = line.byte_start;
@@ -85,6 +91,7 @@ pub fn scan_reader<R: Read>(reader: R, budget: &SourceBudget) -> Result<TextScan
         features,
         sections: SectionIndex { sections },
         checkin,
+        vers_line,
         sha256: totals.sha256,
         total_bytes: totals.total_bytes,
         line_count: totals.line_count,

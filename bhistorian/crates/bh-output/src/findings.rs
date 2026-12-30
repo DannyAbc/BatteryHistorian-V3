@@ -32,8 +32,10 @@ use crate::{summary_window, OutputError, SummaryWindow};
 
 /// 契约版本（findings/v1）。
 pub const FINDINGS_SCHEMA_VERSION: &str = "findings/v1";
-/// findings 上限（超出截断，truncated=true；稳定序前 N）。
+/// findings 默认上限（超出截断，truncated=true）。
 pub const MAX_FINDINGS: usize = 64;
+/// CLI 可配置 findings 上限的最大值。
+pub const MAX_FINDINGS_LIMIT: usize = 10_000;
 /// 单 finding 证据 record ID 上限。
 pub const FINDING_EVIDENCE_LIMIT: usize = 8;
 
@@ -157,6 +159,12 @@ pub struct FindingsReport {
     pub findings: Vec<Finding>,
     /// 跳过规则（rule_id 字典序；前置不满足显式登记）。
     pub skipped: Vec<SkippedRule>,
+    /// 截断前匹配数量。
+    #[serde(default)]
+    pub matched_count: u64,
+    /// 截断后实际输出数量。
+    #[serde(default)]
+    pub emitted_count: u64,
     /// 是否发生 findings 截断。
     pub truncated: bool,
 }
@@ -265,7 +273,7 @@ fn rule_decls(config: &FindingsRuleConfig) -> Vec<RuleDecl> {
         },
         RuleDecl {
             rule_id: RULE_A_KWL.to_string(),
-            description: "内核 wakelock 持有时长超过 max(绝对下限, 观测时长/2)（启发式阈值·事实比较·非因果断言）"
+            description: "内核 wakelock 单次最长持有超过绝对下限；无单次统计时显式 skip"
                 .to_string(),
             thresholds: kwl,
         },
@@ -278,13 +286,13 @@ fn rule_decls(config: &FindingsRuleConfig) -> Vec<RuleDecl> {
         // P40：B 字典序追加（A 既有顺序不变，加性；findings 排序仍全规则稳定序）。
         RuleDecl {
             rule_id: RULE_B_CHG.to_string(),
-            description: "相邻充电步电平回落≥阈值（启发式阈值·事实比较·非因果断言）"
+            description: "case csd 仅含档位停留时长，本面显式 skip；充电异常由 history-findings 消费 BP/Bp/Bs 与相邻 Bl 时序评估"
                 .to_string(),
             thresholds: chg,
         },
         RuleDecl {
             rule_id: RULE_B_DSG.to_string(),
-            description: "相邻放电步掉电率≥阈值且掉幅≥阈值且时距≥阈值（启发式阈值·事实比较·非因果断言）"
+            description: "case dsd 仅含档位停留时长，本面显式 skip；快速掉电由 history-findings 消费 BP/Bp/Bs 与相邻 Bl 时序评估"
                 .to_string(),
             thresholds: dsg,
         },
@@ -297,120 +305,82 @@ fn rule_decls(config: &FindingsRuleConfig) -> Vec<RuleDecl> {
     ]
 }
 
-/// B1 step 规则登记阈值（B-CHG 无时距/掉电率门 → None；P36 设计 §4.1/§4.2）。
-struct StepThresholds {
-    min_drop_pct: f64,
-    min_interval_msec: Option<i64>,
-    min_rate_pct_per_hour: Option<f64>,
-}
-
-/// B1 step 规则共享派生（B-DSG-RAPID/B-CHG-ANOMALY）。
-/// 按 values.time_msec 升序（step 自身时域；canonical 序≠时间序，record.time
-/// 不参与——时间域红线，设计 §7）；相邻对 (prev,cur) 要求 time_cur>time_prev
-/// （非严格递增区间跳过，不猜值）＋drop≥min_drop_pct＋可选时距/掉电率门。
-/// 无效步（time/level 非有限或 level∉[0,100]）排除＋PARTIAL_DATA 计数；
-/// 缺失/有效步<2 → INSUFFICIENT_SAMPLES 显式登记（不填 0）。
+/// csd/dsd 的 time_msec 是档位停留时长，不是可差分的时序时间戳。
+/// case 投影没有 history Bl 时序，本面两条 step 规则显式不可评估；真实评估在 history-findings。
 fn derive_step_rule(
     steps: &[&StandardRecord],
     metric: &str,
     rule_id: &str,
-    thresholds: StepThresholds,
-    findings: &mut Vec<Finding>,
+    _findings: &mut Vec<Finding>,
     skipped: &mut Vec<SkippedRule>,
 ) {
-    if steps.is_empty() {
-        skipped.push(skip(
-            rule_id,
-            "INSUFFICIENT_SAMPLES",
-            format!("metric {metric} absent"),
-        ));
-        return;
+    let detail = if steps.is_empty() {
+        format!("metric {metric} absent")
+    } else {
+        format!("{metric}.time_msec is dwell duration, not a chronological timestamp")
+    };
+    skipped.push(skip(rule_id, "INSUFFICIENT_SAMPLES", detail));
+}
+
+pub(crate) fn cap_findings(findings: &mut Vec<Finding>, max_findings: usize) -> (u64, u64, bool) {
+    findings.sort_by(|a, b| {
+        (
+            &a.rule_id,
+            &a.entity_key,
+            &a.metric_name,
+            a.evidence_record_ids.first(),
+        )
+            .cmp(&(
+                &b.rule_id,
+                &b.entity_key,
+                &b.metric_name,
+                b.evidence_record_ids.first(),
+            ))
+    });
+    let mut counter: BTreeMap<&str, usize> = BTreeMap::new();
+    for f in findings.iter_mut() {
+        let n = counter.entry(f.rule_id.as_str()).or_insert(0);
+        *n += 1;
+        f.finding_id = format!("{}-{:03}", f.rule_id, n);
     }
-    let mut valid: Vec<(f64, f64, &StandardRecord)> = Vec::new();
-    let mut invalid = 0usize;
-    for &rec in steps {
-        match (num_value(rec, "time_msec"), num_value(rec, "level")) {
-            (Some(t), Some(l)) if (0.0..=100.0).contains(&l) => valid.push((t, l, rec)),
-            _ => invalid += 1,
+    let matched = findings.len();
+    if matched <= max_findings {
+        return (matched as u64, matched as u64, false);
+    }
+    let severity = |f: &Finding| {
+        if f.dimensions
+            .as_ref()
+            .and_then(|d| d.get("severity"))
+            .is_some_and(|s| s == "mild")
+        {
+            1u8
+        } else {
+            0u8
+        }
+    };
+    let mut candidates: Vec<usize> = (0..matched).collect();
+    candidates.sort_by_key(|i| (severity(&findings[*i]), *i));
+    let mut selected: BTreeMap<usize, ()> = BTreeMap::new();
+    let mut represented: BTreeMap<&str, ()> = BTreeMap::new();
+    for i in &candidates {
+        if selected.len() >= max_findings {
+            break;
+        }
+        if represented
+            .insert(findings[*i].rule_id.as_str(), ())
+            .is_none()
+        {
+            selected.insert(*i, ());
         }
     }
-    if invalid > 0 {
-        skipped.push(skip(
-            rule_id,
-            "PARTIAL_DATA",
-            format!("{invalid} {metric} records with invalid time_msec/level"),
-        ));
+    for i in candidates {
+        if selected.len() >= max_findings {
+            break;
+        }
+        selected.entry(i).or_insert(());
     }
-    if valid.len() < 2 {
-        skipped.push(skip(
-            rule_id,
-            "INSUFFICIENT_SAMPLES",
-            format!("fewer than 2 valid {metric} records"),
-        ));
-        return;
-    }
-    valid.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for pair in valid.windows(2) {
-        let (tp, lp, prev) = pair[0];
-        let (tc, lc, cur) = pair[1];
-        if tc <= tp {
-            continue; // time 非严格递增区间 → 跳过（不猜值）
-        }
-        let interval = tc - tp;
-        let drop = lp - lc;
-        if drop < thresholds.min_drop_pct {
-            continue;
-        }
-        if let Some(mi) = thresholds.min_interval_msec {
-            if interval < mi as f64 {
-                continue;
-            }
-        }
-        let rate = drop / interval * 3_600_000.0;
-        if let Some(mr) = thresholds.min_rate_pct_per_hour {
-            if rate < mr {
-                continue;
-            }
-        }
-        let mut observed = BTreeMap::new();
-        observed.insert("from_level".to_string(), agg_value(prev, "level").unwrap());
-        observed.insert("to_level".to_string(), agg_value(cur, "level").unwrap());
-        observed.insert("drop_pct".to_string(), derived_num(drop));
-        observed.insert("interval_msec".to_string(), derived_num(interval));
-        if thresholds.min_rate_pct_per_hour.is_some() {
-            observed.insert("rate_pct_per_hour".to_string(), derived_num(rate));
-        }
-        let mut threshold = BTreeMap::new();
-        threshold.insert(
-            "min_drop_pct".to_string(),
-            AggNumber::Float(thresholds.min_drop_pct),
-        );
-        if let Some(mi) = thresholds.min_interval_msec {
-            threshold.insert("min_interval_msec".to_string(), AggNumber::Int(mi));
-        }
-        if let Some(mr) = thresholds.min_rate_pct_per_hour {
-            threshold.insert("min_rate_pct_per_hour".to_string(), AggNumber::Float(mr));
-        }
-        let mut evidence_refs = [prev, cur];
-        evidence_refs.sort_by(|a, b| a.order_key.cmp(&b.order_key));
-        let evidence: Vec<String> = evidence_refs
-            .iter()
-            .map(|r| r.id.to_hex())
-            .take(FINDING_EVIDENCE_LIMIT)
-            .collect();
-        findings.push(Finding {
-            finding_id: String::new(),
-            rule_id: rule_id.to_string(),
-            nature: "derived".to_string(),
-            entity_key: String::new(),
-            metric_name: metric.to_string(),
-            observed,
-            threshold,
-            evidence_record_ids: evidence,
-            reason_code: "DERIVED_COMPUTATION".to_string(),
-            dimensions: None,
-        });
-    }
+    *findings = selected.into_keys().map(|i| findings[i].clone()).collect();
+    (matched as u64, findings.len() as u64, true)
 }
 
 /// 从规范记录派生 findings（确定性；不依赖当前时间/随机数）。
@@ -422,6 +392,15 @@ pub fn derive_findings_with_config(
     records: &[StandardRecord],
     records_sha256: &str,
     config: &FindingsRuleConfig,
+) -> FindingsReport {
+    derive_findings_with_config_and_limit(records, records_sha256, config, MAX_FINDINGS)
+}
+
+pub fn derive_findings_with_config_and_limit(
+    records: &[StandardRecord],
+    records_sha256: &str,
+    config: &FindingsRuleConfig,
+    max_findings: usize,
 ) -> FindingsReport {
     let window = summary_window(records);
     let mut findings: Vec<Finding> = Vec::new();
@@ -460,7 +439,12 @@ pub fn derive_findings_with_config(
                 let screen_on = t - so;
                 let mut invalid = 0usize;
                 for rec in &fg {
+                    if num_value(rec, "count").is_some_and(|count| count == 0.0) {
+                        invalid += 1;
+                        continue;
+                    }
                     match num_value(rec, "total_time_msec").filter(|v| *v >= 0.0) {
+                        Some(fgt) if fgt > t => invalid += 1,
                         Some(fgt) if fgt > screen_on && fgt >= config.fg_min_foreground as f64 => {
                             let mut observed = BTreeMap::new();
                             observed.insert(
@@ -520,7 +504,7 @@ pub fn derive_findings_with_config(
         }
     }
 
-    // ── A-KWL-LONG ──（观测时长＝battery.time.total_realtime_msec；不用 summary 窗口）
+    // ── A-KWL-LONG ──（只消费单次最长持有；累计 time_msec 不回答单次问题）
     if kwl.is_empty() {
         skipped.push(skip(
             RULE_A_KWL,
@@ -528,24 +512,24 @@ pub fn derive_findings_with_config(
             "metric system.kernel_wakelock absent".to_string(),
         ));
     } else {
-        let duration = total_realtime.filter(|v| *v > 0.0);
-        let threshold_ms = match duration {
-            Some(d) => (config.kwl_min_wakelock as f64).max(d / 2.0),
-            None => config.kwl_min_wakelock as f64,
-        };
         let mut invalid = 0usize;
+        let mut evaluated = 0usize;
         for rec in &kwl {
-            match num_value(rec, "time_msec").filter(|v| *v >= 0.0) {
-                Some(t) if t > threshold_ms => {
+            match num_value(rec, "max_duration_msec") {
+                Some(v) if v >= 0.0 => {
+                    evaluated += 1;
+                    if v <= config.kwl_min_wakelock as f64 {
+                        continue;
+                    }
                     let mut observed = BTreeMap::new();
                     observed.insert(
-                        "time_msec".to_string(),
-                        agg_value(rec, "time_msec").unwrap(),
+                        "max_duration_msec".to_string(),
+                        agg_value(rec, "max_duration_msec").unwrap(),
                     );
                     if let Some(c) = agg_value(rec, "count") {
                         observed.insert("count".to_string(), c);
                     }
-                    if let Some(d) = duration {
+                    if let Some(d) = total_realtime {
                         observed.insert("duration_msec".to_string(), derived_num(d));
                     }
                     let mut threshold = BTreeMap::new();
@@ -555,7 +539,7 @@ pub fn derive_findings_with_config(
                     );
                     threshold.insert(
                         "applied_threshold_msec".to_string(),
-                        derived_num(threshold_ms),
+                        AggNumber::Int(config.kwl_min_wakelock),
                     );
                     findings.push(Finding {
                         finding_id: String::new(),
@@ -570,15 +554,20 @@ pub fn derive_findings_with_config(
                         dimensions: None,
                     });
                 }
-                Some(_) => {}
-                None => invalid += 1,
+                _ => invalid += 1,
             }
         }
-        if invalid > 0 {
+        if evaluated == 0 {
+            skipped.push(skip(
+                RULE_A_KWL,
+                "INSUFFICIENT_SAMPLES",
+                "system.kernel_wakelock max_duration_msec absent or untracked (-1)".to_string(),
+            ));
+        } else if invalid > 0 {
             skipped.push(skip(
                 RULE_A_KWL,
                 "PARTIAL_DATA",
-                format!("{invalid} system.kernel_wakelock records with invalid time_msec"),
+                format!("{invalid} system.kernel_wakelock records without single-hold maximum"),
             ));
         }
     }
@@ -656,8 +645,7 @@ pub fn derive_findings_with_config(
     }
 
     // ── B1（P40）：逐次记录规则（现有 records/v1；P36 设计 §4）──
-    // 时间域红线：step 规则仅用 values.time_msec 同域差值；record.time
-    //（wall_clock）不参与（设计 §7；canonical 序≠时间序，按 time 升序）。
+    // csd/dsd 是档位停留直方图；没有时序时间戳，step 规则只登记不可评估。
     let dsd = by_metric("system.discharge_step");
     let csd = by_metric("system.charge_step");
     let wl = by_metric("app.wakelock");
@@ -665,11 +653,6 @@ pub fn derive_findings_with_config(
         &dsd,
         "system.discharge_step",
         RULE_B_DSG,
-        StepThresholds {
-            min_drop_pct: config.dsg_min_drop,
-            min_interval_msec: Some(config.dsg_min_interval),
-            min_rate_pct_per_hour: Some(config.dsg_min_rate),
-        },
         &mut findings,
         &mut skipped,
     );
@@ -677,11 +660,6 @@ pub fn derive_findings_with_config(
         &csd,
         "system.charge_step",
         RULE_B_CHG,
-        StepThresholds {
-            min_drop_pct: config.chg_min_drop,
-            min_interval_msec: None,
-            min_rate_pct_per_hour: None,
-        },
         &mut findings,
         &mut skipped,
     );
@@ -765,29 +743,7 @@ pub fn derive_findings_with_config(
         }
     }
 
-    // 稳定序＋确定性 finding_id（每规则 001 起）。
-    findings.sort_by(|a, b| {
-        (
-            &a.rule_id,
-            &a.entity_key,
-            &a.metric_name,
-            a.evidence_record_ids.first(),
-        )
-            .cmp(&(
-                &b.rule_id,
-                &b.entity_key,
-                &b.metric_name,
-                b.evidence_record_ids.first(),
-            ))
-    });
-    let mut counter: BTreeMap<&str, usize> = BTreeMap::new();
-    for f in &mut findings {
-        let n = counter.entry(f.rule_id.as_str()).or_insert(0);
-        *n += 1;
-        f.finding_id = format!("{}-{:03}", f.rule_id, n);
-    }
-    let truncated = findings.len() > MAX_FINDINGS;
-    findings.truncate(MAX_FINDINGS);
+    let (matched_count, emitted_count, truncated) = cap_findings(&mut findings, max_findings);
     skipped.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
 
     FindingsReport {
@@ -802,6 +758,8 @@ pub fn derive_findings_with_config(
         rules: rule_decls(config),
         findings,
         skipped,
+        matched_count,
+        emitted_count,
         truncated,
     }
 }
@@ -817,11 +775,20 @@ pub fn build_findings_with_config(
     case: &Path,
     config: &FindingsRuleConfig,
 ) -> Result<FindingsReport, OutputError> {
+    build_findings_with_config_and_limit(case, config, MAX_FINDINGS)
+}
+
+pub fn build_findings_with_config_and_limit(
+    case: &Path,
+    config: &FindingsRuleConfig,
+    max_findings: usize,
+) -> Result<FindingsReport, OutputError> {
     let reader = CaseReader::open(case).map_err(crate::map_store_error)?;
-    Ok(derive_findings_with_config(
+    Ok(derive_findings_with_config_and_limit(
         reader.records(),
         reader.records_sha256(),
         config,
+        max_findings,
     ))
 }
 
@@ -959,7 +926,11 @@ mod tests {
             id,
             "system.kernel_wakelock",
             "",
-            vec![("time_msec", f(time_ms)), ("count", f(1.0))],
+            vec![
+                ("time_msec", f(time_ms)),
+                ("max_duration_msec", f(time_ms)),
+                ("count", f(1.0)),
+            ],
         )
     }
 
@@ -1072,12 +1043,37 @@ mod tests {
     }
 
     #[test]
-    fn kwl_rule_threshold_with_and_without_duration() {
-        // duration=7200000 → threshold=3600000；4000000 触发；3600000（＝）不触发。
+    fn fg_rule_rejects_zero_count_and_full_window_artifacts() {
+        let records = vec![
+            bt(7_200_000, 7_100_000),
+            rec(
+                2,
+                "app.foreground",
+                "package|a|1",
+                vec![("total_time_msec", f(7_200_000.0)), ("count", f(0.0))],
+            ),
+            rec(
+                3,
+                "app.foreground",
+                "package|b|1",
+                vec![("total_time_msec", f(7_300_000.0)), ("count", f(2.0))],
+            ),
+        ];
+        let r = derive_findings(&records, "x");
+        assert!(rule_findings(&r, RULE_A_FG).is_empty());
+        assert!(r
+            .skipped
+            .iter()
+            .any(|s| { s.rule_id == RULE_A_FG && s.reason_code == "PARTIAL_DATA" }));
+    }
+
+    #[test]
+    fn kwl_rule_uses_single_hold_absolute_threshold() {
+        // 只按单次最长持有判断，窗口时长不再抬高绝对阈值。
         let records = vec![
             bt(7_200_000, 0),
             kwl_rec(2, 4_000_000.0),
-            kwl_rec(3, 3_600_000.0),
+            kwl_rec(3, 1_800_000.0),
         ];
         let r = derive_findings(&records, "x");
         let kwl: Vec<&Finding> = r
@@ -1088,7 +1084,7 @@ mod tests {
         assert_eq!(kwl.len(), 1);
         assert_eq!(
             kwl[0].threshold["applied_threshold_msec"],
-            AggNumber::Int(3_600_000)
+            AggNumber::Int(1_800_000)
         );
         assert_eq!(kwl[0].observed["duration_msec"], AggNumber::Int(7_200_000));
         // 无 battery.time → 绝对阈值 1800000；1800001 触发。
@@ -1110,6 +1106,26 @@ mod tests {
             .skipped
             .iter()
             .any(|s| s.rule_id == RULE_A_KWL && s.reason_code == "INSUFFICIENT_SAMPLES"));
+    }
+
+    #[test]
+    fn kwl_rule_skips_when_single_hold_is_untracked() {
+        let records = vec![rec(
+            1,
+            "system.kernel_wakelock",
+            "",
+            vec![
+                ("time_msec", f(6_475_232.0)),
+                ("max_duration_msec", f(-1.0)),
+            ],
+        )];
+        let r = derive_findings(&records, "x");
+        assert!(rule_findings(&r, RULE_A_KWL).is_empty());
+        assert!(r.skipped.iter().any(|s| {
+            s.rule_id == RULE_A_KWL
+                && s.reason_code == "INSUFFICIENT_SAMPLES"
+                && s.detail.contains("untracked")
+        }));
     }
 
     #[test]
@@ -1196,6 +1212,8 @@ mod tests {
             "确定性"
         );
         assert!(r1.truncated);
+        assert_eq!(r1.matched_count, (MAX_FINDINGS + 5) as u64);
+        assert_eq!(r1.emitted_count, MAX_FINDINGS as u64);
         assert_eq!(r1.findings.len(), MAX_FINDINGS);
         assert_eq!(r1.findings[0].finding_id, "A-FG-OFFSCREEN-001");
         // 稳定序：entity 字典序。
@@ -1203,6 +1221,21 @@ mod tests {
         let mut sorted: Vec<&str> = entities.to_vec();
         sorted.sort();
         assert_eq!(entities, sorted);
+    }
+
+    #[test]
+    fn truncation_preserves_every_rule_when_budget_allows() {
+        let mut records = vec![bt(7_200_000, 7_100_000)];
+        for i in 0..70u8 {
+            records.push(fg_rec(i + 2, &format!("package|p{i}|1"), 3_600_000.0));
+        }
+        records.push(wl_rec(100, "package|last|1", i(1_800_001), None));
+        let r = derive_findings(&records, "x");
+        assert_eq!(r.matched_count, 71);
+        assert_eq!(r.emitted_count, 64);
+        assert!(r.truncated);
+        assert_eq!(rule_findings(&r, RULE_A_FG).len(), 63);
+        assert_eq!(rule_findings(&r, RULE_B_KWL).len(), 1);
     }
 
     #[test]
@@ -1265,181 +1298,40 @@ mod tests {
     }
 
     #[test]
-    fn b_dsg_fires_and_boundaries() {
-        // rate=20（＝阈值）触发；observed 原值保真＋派生整型化；threshold 三常量。
+    fn step_rules_skip_dwell_duration_instead_of_fabricating_rates() {
         let records = vec![
-            step_rec(1, "system.discharge_step", 0.0, 90.0),
-            step_rec(2, "system.discharge_step", 3_600_000.0, 70.0),
+            step_rec(1, "system.discharge_step", 3_600_000.0, 100.0),
+            step_rec(2, "system.discharge_step", 60_000.0, 99.0),
+            step_rec(3, "system.discharge_step", 1_200_000.0, 80.0),
+            step_rec(4, "system.charge_step", 3_600_000.0, 80.0),
+            step_rec(5, "system.charge_step", 13.0, 22.0),
         ];
         let r = derive_findings(&records, "x");
-        let dsg = rule_findings(&r, RULE_B_DSG);
-        assert_eq!(dsg.len(), 1);
-        assert_eq!(dsg[0].finding_id, "B-DSG-RAPID-001");
-        assert_eq!(dsg[0].entity_key, "");
-        assert_eq!(dsg[0].metric_name, "system.discharge_step");
-        assert_eq!(dsg[0].observed["from_level"], AggNumber::Float(90.0));
-        assert_eq!(dsg[0].observed["to_level"], AggNumber::Float(70.0));
-        assert_eq!(dsg[0].observed["drop_pct"], AggNumber::Int(20));
-        assert_eq!(dsg[0].observed["interval_msec"], AggNumber::Int(3_600_000));
-        assert_eq!(dsg[0].observed["rate_pct_per_hour"], AggNumber::Int(20));
-        assert_eq!(dsg[0].threshold["min_drop_pct"], AggNumber::Float(2.0));
-        assert_eq!(
-            dsg[0].threshold["min_interval_msec"],
-            AggNumber::Int(60_000)
-        );
-        assert_eq!(
-            dsg[0].threshold["min_rate_pct_per_hour"],
-            AggNumber::Float(20.0)
-        );
-        assert_eq!(dsg[0].evidence_record_ids.len(), 2);
-        assert_eq!(dsg[0].reason_code, "DERIVED_COMPUTATION");
-        assert_eq!(dsg[0].nature, "derived");
-        // 三边界：interval=60000/drop=2（＝阈值）触发，rate=120。
-        let records = vec![
-            step_rec(1, "system.discharge_step", 0.0, 90.0),
-            step_rec(2, "system.discharge_step", 60_000.0, 88.0),
-        ];
-        let r = derive_findings(&records, "x");
-        let dsg = rule_findings(&r, RULE_B_DSG);
-        assert_eq!(dsg.len(), 1);
-        assert_eq!(dsg[0].observed["interval_msec"], AggNumber::Int(60_000));
-        assert_eq!(dsg[0].observed["drop_pct"], AggNumber::Int(2));
-        assert_eq!(dsg[0].observed["rate_pct_per_hour"], AggNumber::Int(120));
-        // 反序输入按 time 升序（fixture wire 反序语义）：2 触发＋1 慢放电不报。
-        let records = vec![
-            step_rec(4, "system.discharge_step", 7_260_000.0, 48.0),
-            step_rec(3, "system.discharge_step", 7_200_000.0, 50.0),
-            step_rec(2, "system.discharge_step", 3_600_000.0, 80.0),
-            step_rec(1, "system.discharge_step", 0.0, 90.0),
-        ];
-        let r = derive_findings(&records, "x");
-        let dsg = rule_findings(&r, RULE_B_DSG);
-        assert_eq!(dsg.len(), 2);
-        assert_eq!(dsg[0].finding_id, "B-DSG-RAPID-001");
-        assert_eq!(dsg[1].finding_id, "B-DSG-RAPID-002");
-        // 负例：rate 19.9 / drop 1.9 / interval 59999 均不报。
-        let neg = vec![
-            step_rec(1, "system.discharge_step", 0.0, 90.0),
-            step_rec(2, "system.discharge_step", 3_600_000.0, 70.1),
-        ];
-        assert!(
-            rule_findings(&derive_findings(&neg, "x"), RULE_B_DSG).is_empty(),
-            "rate 19.9 不报"
-        );
-        let neg = vec![
-            step_rec(1, "system.discharge_step", 0.0, 90.0),
-            step_rec(2, "system.discharge_step", 60_000.0, 88.1),
-        ];
-        assert!(
-            rule_findings(&derive_findings(&neg, "x"), RULE_B_DSG).is_empty(),
-            "drop 1.9 不报"
-        );
-        let neg = vec![
-            step_rec(1, "system.discharge_step", 0.0, 90.0),
-            step_rec(2, "system.discharge_step", 59_999.0, 88.0),
-        ];
-        assert!(
-            rule_findings(&derive_findings(&neg, "x"), RULE_B_DSG).is_empty(),
-            "interval 59999 不报"
-        );
+        assert!(rule_findings(&r, RULE_B_DSG).is_empty());
+        assert!(rule_findings(&r, RULE_B_CHG).is_empty());
+        for rule in [RULE_B_DSG, RULE_B_CHG] {
+            assert!(r.skipped.iter().any(|s| {
+                s.rule_id == rule
+                    && s.reason_code == "INSUFFICIENT_SAMPLES"
+                    && s.detail.contains("dwell duration")
+            }));
+        }
     }
 
     #[test]
-    fn b_dsg_skips_and_invalid() {
-        // absent → INSUFFICIENT_SAMPLES 固定模板。
+    fn b_dsg_absent_is_also_explicitly_skipped() {
         let r = derive_findings(&[bt(1000, 0)], "x");
         assert!(r.skipped.iter().any(|s| s.rule_id == RULE_B_DSG
             && s.reason_code == "INSUFFICIENT_SAMPLES"
             && s.detail == "metric system.discharge_step absent"));
-        // 单步 → INSUFFICIENT_SAMPLES。
-        let r = derive_findings(&[step_rec(1, "system.discharge_step", 0.0, 90.0)], "x");
-        assert!(r.skipped.iter().any(|s| s.rule_id == RULE_B_DSG
-            && s.reason_code == "INSUFFICIENT_SAMPLES"
-            && s.detail == "fewer than 2 valid system.discharge_step records"));
-        // level 越界/非有限 → 排除＋PARTIAL_DATA 计数；余有效步仍评估。
-        let records = vec![
-            step_rec(1, "system.discharge_step", 0.0, 90.0),
-            step_rec(2, "system.discharge_step", 60_000.0, 101.0),
-            step_rec(3, "system.discharge_step", 120_000.0, f64::NAN),
-            step_rec(4, "system.discharge_step", 180_000.0, 88.0),
-        ];
-        let r = derive_findings(&records, "x");
-        let dsg = rule_findings(&r, RULE_B_DSG);
-        assert_eq!(dsg.len(), 1, "interval 180000/drop 2/rate 40 触发");
-        assert_eq!(dsg[0].observed["interval_msec"], AggNumber::Int(180_000));
-        assert!(r.skipped.iter().any(|s| s.rule_id == RULE_B_DSG
-            && s.reason_code == "PARTIAL_DATA"
-            && s.detail.contains('2')));
-        // time 非严格递增区间 → 跳过（等时对不报，不猜值）。
-        let records = vec![
-            step_rec(1, "system.discharge_step", 0.0, 90.0),
-            step_rec(2, "system.discharge_step", 60_000.0, 88.0),
-            step_rec(3, "system.discharge_step", 60_000.0, 86.0),
-            step_rec(4, "system.discharge_step", 120_000.0, 84.0),
-        ];
-        let r = derive_findings(&records, "x");
-        assert_eq!(
-            rule_findings(&r, RULE_B_DSG).len(),
-            2,
-            "等时对跳过；两相邻有效区间触发"
-        );
     }
 
     #[test]
-    fn b_chg_fires_and_negatives() {
-        // drop=1（＝阈值）触发；无时距/掉电率门；observed 无 rate 键。
-        let records = vec![
-            step_rec(1, "system.charge_step", 0.0, 36.0),
-            step_rec(2, "system.charge_step", 3_600_000.0, 38.0),
-            step_rec(3, "system.charge_step", 7_200_000.0, 37.0),
-        ];
-        let r = derive_findings(&records, "x");
-        let chg = rule_findings(&r, RULE_B_CHG);
-        assert_eq!(chg.len(), 1);
-        assert_eq!(chg[0].finding_id, "B-CHG-ANOMALY-001");
-        assert_eq!(chg[0].observed["from_level"], AggNumber::Float(38.0));
-        assert_eq!(chg[0].observed["to_level"], AggNumber::Float(37.0));
-        assert_eq!(chg[0].observed["drop_pct"], AggNumber::Int(1));
-        assert_eq!(chg[0].observed["interval_msec"], AggNumber::Int(3_600_000));
-        assert!(!chg[0].observed.contains_key("rate_pct_per_hour"));
-        assert_eq!(chg[0].threshold.len(), 1);
-        assert_eq!(chg[0].threshold["min_drop_pct"], AggNumber::Float(1.0));
-        assert_eq!(chg[0].evidence_record_ids.len(), 2);
-        // 正常递增不报；drop 0.9 不报；小时距大回落触发（无时距门）。
-        let r = derive_findings(
-            &[
-                step_rec(1, "system.charge_step", 0.0, 36.0),
-                step_rec(2, "system.charge_step", 3_600_000.0, 38.0),
-            ],
-            "x",
-        );
-        assert!(rule_findings(&r, RULE_B_CHG).is_empty());
-        let r = derive_findings(
-            &[
-                step_rec(1, "system.charge_step", 0.0, 36.0),
-                step_rec(2, "system.charge_step", 3_600_000.0, 35.1),
-            ],
-            "x",
-        );
-        assert!(rule_findings(&r, RULE_B_CHG).is_empty(), "drop 0.9 不报");
-        let r = derive_findings(
-            &[
-                step_rec(1, "system.charge_step", 0.0, 50.0),
-                step_rec(2, "system.charge_step", 1000.0, 40.0),
-            ],
-            "x",
-        );
-        assert_eq!(rule_findings(&r, RULE_B_CHG).len(), 1, "B-CHG 无时距门");
-        // absent/单步 → skip。
+    fn b_chg_absent_is_also_explicitly_skipped() {
         let r = derive_findings(&[bt(1000, 0)], "x");
         assert!(r.skipped.iter().any(|s| s.rule_id == RULE_B_CHG
             && s.reason_code == "INSUFFICIENT_SAMPLES"
             && s.detail == "metric system.charge_step absent"));
-        let r = derive_findings(&[step_rec(1, "system.charge_step", 0.0, 36.0)], "x");
-        assert!(r
-            .skipped
-            .iter()
-            .any(|s| s.rule_id == RULE_B_CHG && s.reason_code == "INSUFFICIENT_SAMPLES"));
     }
 
     #[test]
@@ -1524,56 +1416,15 @@ mod tests {
         ];
         let r = derive_findings(&records, "x");
         let ids: Vec<&str> = r.findings.iter().map(|f| f.finding_id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec![
-                "A-FG-OFFSCREEN-001",
-                "B-CHG-ANOMALY-001",
-                "B-DSG-RAPID-001",
-                "B-KWL-MAX-001",
-            ]
-        );
-        // D4 甲：共享 64＋稳定序；B-DSG 50 区间＋B-KWL 20 实体＝70 → 截断，
-        // B-KWL 饿死至 14（洪泛风险登记；每规则上限属 fast-follow）。
-        let mut records = Vec::new();
-        for k in 0..=50i64 {
-            records.push(step_rec(
-                (k + 1) as u8,
-                "system.discharge_step",
-                (k * 60_000) as f64,
-                (100 - 2 * k) as f64,
-            ));
-        }
-        for k in 0..20u8 {
-            records.push(wl_rec(
-                100 + k,
-                &format!("package|p{k}|1"),
-                i(1_800_001),
-                None,
-            ));
-        }
-        let r1 = derive_findings(&records, "x");
-        let r2 = derive_findings(&records, "x");
-        assert_eq!(
-            serde_json::to_string(&r1).unwrap(),
-            serde_json::to_string(&r2).unwrap(),
-            "确定性"
-        );
-        assert!(r1.truncated);
-        assert_eq!(r1.findings.len(), MAX_FINDINGS);
-        assert_eq!(rule_findings(&r1, RULE_B_DSG).len(), 50);
-        let bkwl = rule_findings(&r1, RULE_B_KWL);
-        assert_eq!(bkwl.len(), 14, "共享预算稳定序截断：B-KWL 饿死");
-        assert_eq!(bkwl[0].finding_id, "B-KWL-MAX-001");
-        assert_eq!(bkwl[13].finding_id, "B-KWL-MAX-014");
+        assert_eq!(ids, vec!["A-FG-OFFSCREEN-001", "B-KWL-MAX-001"]);
+        assert!(r.skipped.iter().any(|s| s.rule_id == RULE_B_DSG));
+        assert!(r.skipped.iter().any(|s| s.rule_id == RULE_B_CHG));
     }
 
     #[test]
-    fn b_step_rules_use_value_time_not_record_time() {
-        // record.time（wall_clock）与 values.time_msec 不同域：record.time 误导
-        // 不影响规则（仅用 values.time_msec 同域差值；设计 §7 红线）。
-        let mut s1 = step_rec(1, "system.discharge_step", 0.0, 90.0);
-        let mut s2 = step_rec(2, "system.discharge_step", 3_600_000.0, 70.0);
+    fn b_step_rules_do_not_substitute_record_time_for_missing_chronology() {
+        let mut s1 = step_rec(1, "system.discharge_step", 13.0, 90.0);
+        let mut s2 = step_rec(2, "system.discharge_step", 3_600_000.0, 32.0);
         s1.time = Some(bh_domain::time::TimePoint::new(
             Clock::WallClock,
             1,
@@ -1587,30 +1438,7 @@ mod tests {
             bh_domain::time::TimeQuality::Exact,
         ));
         let r = derive_findings(&[s1, s2], "x");
-        let dsg = rule_findings(&r, RULE_B_DSG);
-        assert_eq!(dsg.len(), 1);
-        assert_eq!(
-            dsg[0].observed["interval_msec"],
-            AggNumber::Int(3_600_000),
-            "values 域，非 record.time 域"
-        );
-        // 反向负例：values 时距 1000ms（不触发）但 record.time 相距极远 → 仍不触发。
-        let mut s1 = step_rec(1, "system.discharge_step", 0.0, 90.0);
-        let mut s2 = step_rec(2, "system.discharge_step", 1000.0, 70.0);
-        s1.time = Some(bh_domain::time::TimePoint::new(
-            Clock::WallClock,
-            1,
-            SegmentId(0),
-            bh_domain::time::TimeQuality::Exact,
-        ));
-        s2.time = Some(bh_domain::time::TimePoint::new(
-            Clock::WallClock,
-            999_999_999,
-            SegmentId(0),
-            bh_domain::time::TimeQuality::Exact,
-        ));
-        let r = derive_findings(&[s1, s2], "x");
-        assert!(rule_findings(&r, RULE_B_DSG).is_empty(), "跨域比较禁止");
+        assert!(rule_findings(&r, RULE_B_DSG).is_empty());
     }
 
     // ── P37：物化读径（reader_findings） ──

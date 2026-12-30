@@ -16,8 +16,10 @@ use crate::error::ConvertError;
 pub const TAR_MEMBER: &str = "charge_logger.tar";
 /// 单个成员上限（字节）。
 pub const MAX_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
-/// 全部成员合计上限（字节）。
+/// 全部有效成员合计上限（字节）。
 pub const MAX_TOTAL_BYTES: u64 = 192 * 1024 * 1024;
+/// 原始 tar / zip 内 tar 容器上限（先流式筛选有效成员，再应用成员预算）。
+pub const MAX_CONTAINER_BYTES: u64 = 512 * 1024 * 1024;
 
 const BLOCK: usize = 512;
 
@@ -119,15 +121,15 @@ pub fn load_input(path: &Path) -> Result<InputBundle, ConvertError> {
 
 fn read_capped(path: &Path) -> Result<Vec<u8>, ConvertError> {
     let len = fs::metadata(path)?.len();
-    if len > MAX_TOTAL_BYTES {
+    if len > MAX_CONTAINER_BYTES {
         return Err(ConvertError::usage(format!(
-            "输入超过上限: {len} 字节 > {MAX_TOTAL_BYTES}（{}）",
+            "输入超过上限: {len} 字节 > {MAX_CONTAINER_BYTES}（{}）",
             path.display()
         )));
     }
     let mut buf = Vec::with_capacity(len as usize);
     File::open(path)?.read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_TOTAL_BYTES {
+    if buf.len() as u64 > MAX_CONTAINER_BYTES {
         return Err(ConvertError::usage("读取中输入超过大小上限".to_string()));
     }
     Ok(buf)
@@ -217,9 +219,9 @@ fn load_zip(path: &Path, label: &str) -> Result<InputBundle, ConvertError> {
         append_zip_payload(&mut archive, "", &mut files)?;
         return finish(InputKind::BugreportZip, label, files);
     };
-    if size > MAX_MEMBER_BYTES {
+    if size > MAX_CONTAINER_BYTES {
         return Err(ConvertError::usage(format!(
-            "zip 成员 {name} 声明大小 {size} 超过上限 {MAX_MEMBER_BYTES}"
+            "zip 成员 {name} 声明大小 {size} 超过上限 {MAX_CONTAINER_BYTES}"
         )));
     }
     let mut zf = archive
@@ -227,11 +229,11 @@ fn load_zip(path: &Path, label: &str) -> Result<InputBundle, ConvertError> {
         .map_err(|e| ConvertError::usage(format!("zip 成员 {name} 读取失败: {e}")))?;
     let mut buf = Vec::new();
     zf.by_ref()
-        .take(MAX_MEMBER_BYTES + 1)
+        .take(MAX_CONTAINER_BYTES + 1)
         .read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_MEMBER_BYTES {
+    if buf.len() as u64 > MAX_CONTAINER_BYTES {
         return Err(ConvertError::usage(format!(
-            "zip 成员 {name} 解压后超过上限 {MAX_MEMBER_BYTES}"
+            "zip 成员 {name} 解压后超过上限 {MAX_CONTAINER_BYTES}"
         )));
     }
     drop(zf);
@@ -252,6 +254,42 @@ fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, ConvertError> {
     Ok(entries)
 }
 
+fn collect_miui_assets(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<SourceFile>,
+) -> Result<(), ConvertError> {
+    if depth > 16 {
+        return Ok(());
+    }
+    for path in sorted_entries(dir)? {
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_miui_assets(root, &path, depth + 1, out)?;
+            continue;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|e| ConvertError::usage(format!("目录成员路径归一化失败: {e}")))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_miui_power_asset(&relative) {
+            out.push(SourceFile {
+                name: relative,
+                bytes: read_capped(&path)?,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn load_directory(dir: &Path, label: &str) -> Result<InputBundle, ConvertError> {
     let mut tar: Option<PathBuf> = None;
     let mut csv: Vec<PathBuf> = Vec::new();
@@ -268,7 +306,10 @@ fn load_directory(dir: &Path, label: &str) -> Result<InputBundle, ConvertError> 
     }
     if let Some(tar) = tar {
         let bytes = read_capped(&tar)?;
-        return bundle_from_tar(&bytes, InputKind::ChargeLoggerTar, label);
+        let bundle = bundle_from_tar(&bytes, InputKind::ChargeLoggerTar, label)?;
+        let mut files = bundle.files;
+        collect_miui_assets(dir, dir, 0, &mut files)?;
+        return finish(InputKind::ChargeLoggerTar, label, files);
     }
     let mut files = Vec::new();
     if !csv.is_empty() {
@@ -301,6 +342,7 @@ fn load_directory(dir: &Path, label: &str) -> Result<InputBundle, ConvertError> 
             }
         }
     }
+    collect_miui_assets(dir, dir, 0, &mut files)?;
     finish(InputKind::Directory, label, files)
 }
 
@@ -357,7 +399,7 @@ pub fn bundle_from_tar(
     kind: InputKind,
     label: &str,
 ) -> Result<InputBundle, ConvertError> {
-    let parsed = parse_tar(bytes)?;
+    let parsed = parse_tar_impl(bytes, true)?;
     let mut files = Vec::new();
     for file in parsed {
         if file.bytes.starts_with(b"PK\x03\x04") {
@@ -414,7 +456,7 @@ pub(crate) fn normalize_name(raw: &str) -> Option<String> {
 }
 
 /// 最小 tar 读取器：只取普通文件成员；目录、pax 头与其它类型跳过。
-pub(crate) fn parse_tar(bytes: &[u8]) -> Result<Vec<SourceFile>, ConvertError> {
+fn parse_tar_impl(bytes: &[u8], vendor_only: bool) -> Result<Vec<SourceFile>, ConvertError> {
     let mut files = Vec::new();
     let mut long_name: Option<String> = None;
     let mut off = 0usize;
@@ -463,10 +505,12 @@ pub(crate) fn parse_tar(bytes: &[u8]) -> Result<Vec<SourceFile>, ConvertError> {
                 let raw = long_name.take().unwrap_or(name);
                 // 含 `..` 等不可用路径的成员直接丢弃：调用方只按内容签名识别，不依赖它们。
                 if let Some(norm) = normalize_name(&raw) {
-                    files.push(SourceFile {
-                        name: norm,
-                        bytes: data.to_vec(),
-                    });
+                    if !vendor_only || is_vendor_payload(&norm) || data.starts_with(b"PK\x03\x04") {
+                        files.push(SourceFile {
+                            name: norm,
+                            bytes: data.to_vec(),
+                        });
+                    }
                 }
             }
             _ => {}
@@ -525,7 +569,7 @@ mod tests {
             bytes.extend_from_slice(m);
         }
         bytes.extend(tar_end());
-        parse_tar(&bytes)
+        parse_tar_impl(&bytes, false)
     }
 
     fn names(files: &[SourceFile]) -> Vec<&str> {
@@ -549,7 +593,7 @@ mod tests {
 
     #[test]
     fn empty_input_yields_no_files() {
-        assert!(parse_tar(&[]).unwrap().is_empty());
+        assert!(parse_tar_impl(&[], false).unwrap().is_empty());
         assert!(parse(&[]).unwrap().is_empty());
     }
 
@@ -585,12 +629,12 @@ mod tests {
     fn truncated_member_is_an_error() {
         let mut bytes = tar_member("big", b'0', &[7u8; 1000]);
         bytes.truncate(512 + 300);
-        assert!(parse_tar(&bytes).is_err());
+        assert!(parse_tar_impl(&bytes, false).is_err());
     }
 
     #[test]
     fn non_tar_bytes_are_an_error() {
-        assert!(parse_tar(&[b'x'; 1024]).is_err());
+        assert!(parse_tar_impl(&[b'x'; 1024], false).is_err());
     }
 
     #[test]
@@ -624,6 +668,17 @@ mod tests {
     }
 
     #[test]
+    fn bundle_from_tar_skips_unrelated_large_members() {
+        let mut tar = tar_member("unrelated/huge.log", b'0', &vec![7u8; 1024]);
+        tar.extend(tar_member("charge_logger_a.csv", b'0', b"date,time\n"));
+        tar.extend(tar_end());
+        let bundle =
+            bundle_from_tar(&tar, InputKind::ChargeLoggerTar, "charge_logger.tar").unwrap();
+        assert_eq!(bundle.files.len(), 1);
+        assert_eq!(bundle.files[0].name, "charge_logger_a.csv");
+    }
+
+    #[test]
     fn nested_zip_exposes_registered_vendor_payloads() {
         use std::io::Write as _;
         let mut cursor = std::io::Cursor::new(Vec::new());
@@ -650,6 +705,26 @@ mod tests {
             .iter()
             .any(|f| f.name == "nested.zip/inner/charge_logger_a.csv"));
         assert!(bundle.files_under("mca_log").any(|f| f.bytes == b"sample"));
+    }
+
+    #[test]
+    fn directory_discovers_miui_assets_without_decoding_them() {
+        let root =
+            std::path::PathBuf::from(format!("target/miui-directory-test-{}", std::process::id()));
+        let nested = root.join("fs/data/miuilog/power/battery-stats");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("unknown.xm"), b"unknown").unwrap();
+        std::fs::write(root.join("unrelated.bin"), b"ignored").unwrap();
+        let bundle = load_directory(&root, "synthetic").unwrap();
+        assert_eq!(bundle.files.len(), 1);
+        assert_eq!(
+            bundle.files[0].name,
+            "fs/data/miuilog/power/battery-stats/unknown.xm"
+        );
+        let hits = crate::registry::probe_all(&bundle);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].status, crate::probe::FamilyStatus::Unsupported);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

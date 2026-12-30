@@ -32,6 +32,8 @@ pub const VENDOR_EXTENSION_SCHEMA_VERSION: &str = "vendor-extension/v1";
 pub const VENDOR_EXTENSION_FILE: &str = "vendor-extension.ndjson";
 /// 唯一可信摄入适配器标识（ADR-D6）。
 pub const VENDOR_ADAPTER_ID: &str = "vendor-input";
+/// 标准电池电流指标：正值放电、负值充电；仅由厂商适配器在符号约定已取证时发射。
+pub const VENDOR_CURRENT_CHARGING_NEGATIVE_METRIC: &str = "battery.current.charging_negative";
 
 /// 预算上限（P28 §4 提案定稿；超限 INPUT_LIMIT，Design §8.3 资源预算）。
 pub const VENDOR_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;

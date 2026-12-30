@@ -40,12 +40,32 @@ impl RuleConfig {
         let mut out = HistoryRuleConfig::default();
         for (rule, values) in &self.rules {
             match rule_family(rule) {
-                Some(RuleFamily::Findings) => continue,
-                Some(RuleFamily::History) => {}
+                Some(RuleFamily::Findings) if !matches!(rule.as_str(), RULE_B_CHG | RULE_B_DSG) => {
+                    continue
+                }
+                Some(RuleFamily::Findings | RuleFamily::History) => {}
                 None => return Err(format!("unknown rule {rule}")),
             }
             for (key, value) in values {
                 match (rule.as_str(), key.as_str()) {
+                    (RULE_B_CHG, "min_drop_pct") => {
+                        out.chg_min_drop = non_negative(*value, rule, key)?
+                    }
+                    (RULE_B_CHG, "max_rate_pct_per_hour") => {
+                        out.chg_max_rate = non_negative(*value, rule, key)?
+                    }
+                    (RULE_B_DSG, "min_drop_pct") => {
+                        out.dsg_min_drop = non_negative(*value, rule, key)?
+                    }
+                    (RULE_B_DSG, "min_interval_msec") => {
+                        out.dsg_min_interval = integer(*value, rule, key)?
+                    }
+                    (RULE_B_DSG, "min_rate_pct_per_hour") => {
+                        out.dsg_min_rate = non_negative(*value, rule, key)?
+                    }
+                    (RULE_B_DSG, "max_rate_pct_per_hour") => {
+                        out.dsg_max_rate = non_negative(*value, rule, key)?
+                    }
                     ("B-SCREEN-OFF-DRAIN", "min_rate_pct_per_hour") => {
                         out.screen_min_rate = non_negative(*value, rule, key)?
                     }
@@ -173,6 +193,12 @@ pub struct HistoryRuleConfig {
     pub doze_min_hold: i64,
     pub wake_min_count: usize,
     pub wake_window: i64,
+    pub chg_min_drop: f64,
+    pub chg_max_rate: f64,
+    pub dsg_min_drop: f64,
+    pub dsg_min_interval: i64,
+    pub dsg_min_rate: f64,
+    pub dsg_max_rate: f64,
 }
 
 impl Default for HistoryRuleConfig {
@@ -188,6 +214,12 @@ impl Default for HistoryRuleConfig {
             doze_min_hold: DOZE_INTRUSION_MIN_HOLD_MSEC,
             wake_min_count: WAKEUP_STORM_MIN_COUNT,
             wake_window: WAKEUP_STORM_WINDOW_MSEC,
+            chg_min_drop: CHG_MIN_DROP_PCT,
+            chg_max_rate: crate::history_findings::STEP_MAX_RATE_PCT_PER_HOUR,
+            dsg_min_drop: DSG_MIN_DROP_PCT,
+            dsg_min_interval: DSG_MIN_INTERVAL_MSEC,
+            dsg_min_rate: DSG_MIN_RATE_PCT_PER_HOUR,
+            dsg_max_rate: crate::history_findings::STEP_MAX_RATE_PCT_PER_HOUR,
         }
     }
 }
@@ -196,6 +228,14 @@ impl HistoryRuleConfig {
     fn validate(self) -> Result<Self, String> {
         if self.wake_min_count == 0 || self.wake_window == 0 {
             return Err("B-WAKEUP-STORM min_count/window_msec must be positive".to_string());
+        }
+        if self.chg_max_rate == 0.0 || self.dsg_max_rate == 0.0 {
+            return Err("step max_rate_pct_per_hour must be positive".to_string());
+        }
+        if self.dsg_max_rate < self.dsg_min_rate {
+            return Err(
+                "B-DSG-RAPID max_rate_pct_per_hour must be >= min_rate_pct_per_hour".to_string(),
+            );
         }
         Ok(self)
     }

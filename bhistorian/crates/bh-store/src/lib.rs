@@ -55,6 +55,8 @@ const MANIFEST_FILE: &str = "manifest.json";
 const CAPABILITIES_FILE: &str = "capabilities.json";
 /// findings/v1 物化旁路文件（P37；Design §3.1；旧 case 无此文件→读时派生兼容）。
 pub const FINDINGS_FILE: &str = "findings.json";
+/// job-pairs/v1 只读派生旁路；不参与 records.jsonl 与 manifest 哈希。
+pub const JOB_PAIRS_FILE: &str = "job-pairs.json";
 
 /// 存储错误。
 #[derive(Debug)]
@@ -463,6 +465,7 @@ pub struct CaseBuilder {
     vendor: Option<VendorIngest>,
     /// findings 物化派生器（P37；None＝不写 findings.json，与 P37 前行为逐字节一致）。
     findings_deriver: Option<FindingsDeriver>,
+    job_pairs_document: Option<String>,
 }
 
 impl CaseBuilder {
@@ -484,6 +487,7 @@ impl CaseBuilder {
             capability_observations: None,
             vendor: None,
             findings_deriver: None,
+            job_pairs_document: None,
         })
     }
 
@@ -518,6 +522,10 @@ impl CaseBuilder {
     /// None→不写文件（P37 前行为）。派生失败→seal 失败，不发布 case。
     pub fn set_findings_deriver(&mut self, deriver: Option<FindingsDeriver>) {
         self.findings_deriver = deriver;
+    }
+
+    pub fn set_job_pairs_document(&mut self, document: Option<String>) {
+        self.job_pairs_document = document;
     }
 
     /// 已暂存记录数（封存后即实际写入数）。
@@ -584,6 +592,9 @@ impl CaseBuilder {
             let findings_json = deriver(&records, &records_sha256)?;
             std::fs::write(self.tmp_dir.join(FINDINGS_FILE), findings_json)?;
         }
+        if let Some(document) = &self.job_pairs_document {
+            std::fs::write(self.tmp_dir.join(JOB_PAIRS_FILE), document)?;
+        }
 
         // 原子发布：重命名临时目录为正式目录（目标不得已存在）
         if self.dir.exists() {
@@ -632,6 +643,7 @@ pub struct CaseReader {
     /// P37 findings/v1 物化（旁路 raw text；P37 前封存的旧 case 无此文件 → None；
     /// 类型/身份校验归 bh-output 读面，bh-store 契约无关）。
     findings_document: Option<String>,
+    job_pairs_document: Option<String>,
     /// 已校验 manifest 的 records.jsonl SHA-256（M1-8：tile 缓存身份）。
     records_sha256: String,
 }
@@ -738,6 +750,12 @@ impl CaseReader {
             Err(e) => return Err(StoreError::Io(format!("findings read: {e}"))),
         };
 
+        let job_pairs_document = match std::fs::read_to_string(dir.join(JOB_PAIRS_FILE)) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(StoreError::Io(format!("job-pairs read: {e}"))),
+        };
+
         let records_bytes = std::fs::read(dir.join(RECORDS_FILE))?;
         let records_sha256 = sha256_hex(&records_bytes);
         if records_sha256 != manifest.records_sha256 {
@@ -775,6 +793,7 @@ impl CaseReader {
             capability_detail_v2,
             vendor_extension,
             findings_document,
+            job_pairs_document,
             records_sha256: manifest.records_sha256,
         })
     }
@@ -816,6 +835,10 @@ impl CaseReader {
     /// 类型/身份校验归 bh-output 读面（reader_findings）；bh-store 契约无关。
     pub fn findings_document(&self) -> Option<&str> {
         self.findings_document.as_deref()
+    }
+
+    pub fn job_pairs_document(&self) -> Option<&str> {
+        self.job_pairs_document.as_deref()
     }
 
     /// 按规范排序键范围扫描（闭区间）。

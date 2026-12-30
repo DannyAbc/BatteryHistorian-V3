@@ -109,9 +109,9 @@ struct CmdHelp {
 const CMD_HELPS: &[CmdHelp] = &[
     CmdHelp {
         name: "analyze",
-        usage: "bhistorian analyze --input <bugreport> --output <case-dir> [--max-entries <N>] [--max-uncompressed-mb <N>] [--vendor-extension <path>] [--fail-on-partial]",
-        summary: "解析 bugreport（TXT/ZIP）并构建原子封存 case 目录",
-        details: r#"--input 与 --output 必填。未登记版本按 restricted 降级并写入 capabilities，不硬拒（--fail-on-partial 且整体 parse=Partial 时 exit 4）。
+        usage: "bhistorian analyze --input <bugreport|checkin.txt> --output <case-dir> [--max-entries <N>] [--max-uncompressed-mb <N>] [--vendor-extension <path>] [--fail-on-partial]",
+        summary: "解析 bugreport（TXT/ZIP）或裸 checkin 并构建原子封存 case 目录",
+        details: r#"--input 与 --output 必填，支持完整 bugreport（TXT/ZIP）或裸 checkin.txt。未登记版本按 restricted 降级并写入 capabilities，不硬拒（--fail-on-partial 且整体 parse=Partial 时 exit 4）。
 --max-entries 取 1..=262144（ZIP 条目预算）；--max-uncompressed-mb 取 1..=8192，显式同时设置 ZIP 总解压、单条目和纯文本输入上限（MiB），缺省保持原预算；--vendor-extension 挂载经校验的 vendor-extension/v1 sidecar（zero-emit，records/manifest 与不带时逐字节一致）。
 stdout：{case_dir, record_count, source_id, parse} JSON；落盘 manifest.json / records.jsonl / capabilities.json / capability-detail.json / findings.json。
 错误（exit 2/3/5）：stderr ErrorObject JSON，stdout 空。"#,
@@ -204,10 +204,11 @@ stdout：≤ --max-bytes 的 ai-context/v1 JSON（含 findings 有界摘要与 e
     },
     CmdHelp {
         name: "findings",
-        usage: "bhistorian findings --case <case-dir> [--format json] [--rules-config <rules.json>]",
+        usage: "bhistorian findings --case <case-dir> [--format json] [--rules-config <rules.json>] [--max-findings <N>]",
         summary: "读取 case 异常信号报告（findings/v1）",
         details: r#"--case 必填；--format 仅 json。默认优先读封存 findings.json，旧 case 回退读时派生。
 --rules-config 指定 JSON 阈值覆盖（如 {"rules":{"B-DSG-RAPID":{"min_rate_pct_per_hour":20}}}）；给出时从当前 case 记录重算并在 rules/threshold 中写明实际阈值，不改写封存文件。
+--max-findings 取 1..=10000（默认 64）；报告包含 matched_count/emitted_count，截断按严重度优先并保证各命中规则至少一条（预算允许时）。
 stdout：findings/v1 JSON（启发式事实比较＋evidence_record_ids，非因果断言）。"#,
     },
     CmdHelp {
@@ -281,10 +282,11 @@ stdout：records/v1 envelope 流；stderr：投影统计摘要。"#,
     },
     CmdHelp {
         name: "history-findings",
-        usage: "bhistorian history-findings [--input <bugreport>] [<bugreport>] [--rules-config <rules.json>] [--max-uncompressed-mb <N>]",
-        summary: "基于 history 的 B2 异常规则检测（findings/v1，门 35..=36）",
-        details: r#"输入用 --input 或单一位置参数；版本门 35..=36（不符 exit 3）。--rules-config 与 findings 共用 JSON 格式，可覆盖 B-SCREEN-OFF-DRAIN、B-KWL-SESSION、B-DOZE-INTRUSION、B-WAKEUP-STORM 的登记阈值。
-stdout：findings/v1 JSON（四规则 DOZE/KWL/SCREEN/WAKE，启发式·非因果）；stderr：per_rule 评估摘要 JSON。"#,
+        usage: "bhistorian history-findings [--input <bugreport>] [<bugreport>] [--rules-config <rules.json>] [--max-uncompressed-mb <N>] [--max-findings <N>]",
+        summary: "基于 history 的异常规则检测（findings/v1，门 35..=36）",
+        details: r#"输入用 --input 或单一位置参数；版本门 35..=36（不符 exit 3）。--rules-config 与 findings 共用 JSON 格式，可覆盖 B-CHG-ANOMALY、B-DSG-RAPID、B-SCREEN-OFF-DRAIN、B-KWL-SESSION、B-DOZE-INTRUSION、B-WAKEUP-STORM 的登记阈值。
+--max-findings 取 1..=10000（默认 64）；报告包含 matched_count/emitted_count，截断按严重度优先并保证各命中规则至少一条（预算允许时）。
+stdout：findings/v1 JSON（六规则 CHG/DSG/DOZE/KWL/SCREEN/WAKE，启发式·非因果）；stderr：per_rule 评估摘要 JSON。"#,
     },
     CmdHelp {
         name: "checkin-compare",
@@ -601,6 +603,7 @@ struct M19Opts {
     out: Option<PathBuf>,
     max_bytes: Option<usize>,
     max_job_rows: Option<usize>,
+    max_findings: Option<usize>,
     job_pairs_input: Option<PathBuf>,
     history_input: Option<PathBuf>,
     jbc_diagnostics_input: Option<PathBuf>,
@@ -616,7 +619,7 @@ struct M19Opts {
 }
 
 fn output_usage_error(message: impl std::fmt::Display) -> bh_output::OutputError {
-    bh_output::OutputError::Usage(format!("{message}\n{}", usage()))
+    bh_output::OutputError::Usage(message.to_string())
 }
 
 fn output_next_value(
@@ -739,6 +742,22 @@ fn parse_m19(args: &[String], allowed: &[&str]) -> Result<M19Opts, bh_output::Ou
                     .filter(|n| *n <= 64)
                     .ok_or_else(|| output_usage_error("--max-job-rows 需要 0..=64 的整数"))?;
                 o.max_job_rows = Some(n);
+            }
+            "--max-findings" => {
+                if o.max_findings.is_some() {
+                    return Err(dup());
+                }
+                let n = val
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=bh_output::MAX_FINDINGS_LIMIT).contains(n))
+                    .ok_or_else(|| {
+                        output_usage_error(format!(
+                            "--max-findings 需要 1..={} 的整数",
+                            bh_output::MAX_FINDINGS_LIMIT
+                        ))
+                    })?;
+                o.max_findings = Some(n);
             }
             "--job-pairs-input" => {
                 if o.job_pairs_input.is_some() {
@@ -1119,6 +1138,7 @@ fn cmd_export_with_source_budget(
                     source_budget,
                     &bh_output::rule_config::HistoryRuleConfig::default(),
                     &presentation,
+                    bh_output::MAX_FINDINGS,
                 ) {
                     // P102：单次派生同时携带 B2 view 与 Timeline 视图（同一 source_id）。
                     Ok(d) => d.timeline.map(|t| (d.view, t)),
@@ -1332,7 +1352,10 @@ fn cmd_ai_context(args: &[String]) -> Result<ExitCode, String> {
 
 /// P32／价值层最小面：findings/v1（A 类异常信号＋证据引用；读时派生，确定性）。
 fn cmd_findings(args: &[String]) -> Result<ExitCode, String> {
-    let opts = match parse_m19(args, &["--case", "--format", "--rules-config"]) {
+    let opts = match parse_m19(
+        args,
+        &["--case", "--format", "--rules-config", "--max-findings"],
+    ) {
         Ok(v) => v,
         Err(e) => return Ok(output_error_exit(&e)),
     };
@@ -1349,7 +1372,11 @@ fn cmd_findings(args: &[String]) -> Result<ExitCode, String> {
     }
     let result = match load_rule_config(opts.rules_config.as_deref()) {
         Ok(Some(config)) => match config.findings() {
-            Ok(config) => bh_output::build_findings_with_config(&case, &config),
+            Ok(config) => bh_output::build_findings_with_config_and_limit(
+                &case,
+                &config,
+                opts.max_findings.unwrap_or(bh_output::MAX_FINDINGS),
+            ),
             Err(e) => return Ok(output_error_exit(&bh_output::OutputError::Usage(e))),
         },
         Ok(None) => bh_output::build_findings(&case),
@@ -3220,9 +3247,8 @@ fn cmd_history_parse(args: &[String]) -> Result<ExitCode, String> {
             println!("Some timestamps were changed while processing the log.");
         }
         if !rep.errs.is_empty() {
-            if strict {
-                strict_errors.extend(rep.errs.iter().cloned());
-            } else {
+            strict_errors.extend(rep.errs.iter().cloned());
+            if !strict {
                 println!("Errors encountered:");
                 for e in &rep.errs {
                     println!("{e}");
@@ -4076,10 +4102,11 @@ fn build_timeline_context_with_raw(
 /// `history-findings`／HTML／AI 三条路径都只经此链；report/ai_context 不解析
 /// history、不计算规则、不排序 findings。`report_version` 保留 header i64，
 /// 缺 header／末行非 summary 回退 0（既有源码语义，本批不伪造缺 header 样本）。
-fn derive_history_findings_view(
+fn derive_history_findings_view_with_limit(
     input: &Path,
     config: &bh_output::rule_config::HistoryRuleConfig,
     budget: &bh_engine::SourceBudget,
+    max_findings: usize,
 ) -> Result<HistoryFindingsDerived, HistoryFindingsError> {
     derive_history_findings_view_with_aux(
         input,
@@ -4090,6 +4117,7 @@ fn derive_history_findings_view(
         budget,
         config,
         &ReportPresentation::default(),
+        max_findings,
     )
 }
 
@@ -4110,6 +4138,7 @@ fn derive_history_findings_view_for_ai(
             correct_rate_columns: true,
             display_timezone: None,
         },
+        bh_output::MAX_FINDINGS,
     )
 }
 
@@ -4122,6 +4151,7 @@ fn derive_history_findings_view_with_aux(
     source_budget: &bh_engine::SourceBudget,
     rule_config: &bh_output::rule_config::HistoryRuleConfig,
     presentation: &ReportPresentation,
+    max_findings: usize,
 ) -> Result<HistoryFindingsDerived, HistoryFindingsError> {
     derive_history_findings_with_pre(
         input,
@@ -4133,6 +4163,7 @@ fn derive_history_findings_view_with_aux(
         source_budget,
         rule_config,
         presentation,
+        max_findings,
     )
 }
 
@@ -4147,6 +4178,7 @@ fn derive_history_findings_with_pre(
     source_budget: &bh_engine::SourceBudget,
     rule_config: &bh_output::rule_config::HistoryRuleConfig,
     presentation: &ReportPresentation,
+    max_findings: usize,
 ) -> Result<HistoryFindingsDerived, HistoryFindingsError> {
     let (text, source_id, content_sha) = read_history_input_with_budget(input, source_budget)
         .map_err(HistoryFindingsError::Engine)?;
@@ -4195,13 +4227,14 @@ fn derive_history_findings_with_pre(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let report = bh_output::history_findings::derive_history_findings_with_config(
+    let report = bh_output::history_findings::derive_history_findings_with_config_and_limit(
         &envelope.records,
         &records_sha,
         skipped_lines,
         &clear_times_us,
         overflow_time_us,
         rule_config,
+        max_findings,
     );
     let mut view = bh_output::build_history_findings_view(&report, &source_id, report_version);
     // P103：同一 text 另派生 totalTime CSV/Event/Broadcast/app/timezone，构建 BH 对齐
@@ -4287,7 +4320,7 @@ fn is_history_identity_error(e: &bh_output::OutputError) -> bool {
 
 /// `history-findings`：P63/B2 findings 规则消费 history 投影（独立加性车道）。
 ///
-/// stdout 仅 findings/v1 JSON（schema 复用零改动；B2 四规则，D2=B AOSP 语义
+/// stdout 仅 findings/v1 JSON（schema 复用零改动；Bl 时序两规则＋B2 四规则，D2=B AOSP 语义
 /// 重建＋证据门）；不入共享 derive_findings/seal（既有 findings 车道零漂移）；
 /// stderr＝结构化摘要（history-records 先例）。错误出口复用登记码（零新码）：
 /// 版本门 35..=36 外→UNSUPPORTED_VERSION exit 3；输入损坏→exit 2；序列化→5。
@@ -4296,6 +4329,7 @@ fn cmd_history_findings(args: &[String]) -> Result<ExitCode, String> {
     let args = budget_args.args.as_slice();
     let mut input: Option<PathBuf> = None;
     let mut rules_config: Option<PathBuf> = None;
+    let mut max_findings = bh_output::MAX_FINDINGS;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -4317,6 +4351,25 @@ fn cmd_history_findings(args: &[String]) -> Result<ExitCode, String> {
                     return Err(format!("重复的 --rules-config\n{}", usage()));
                 }
             }
+            "--max-findings" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| format!("--max-findings 缺少值\n{}", usage()))?;
+                max_findings = match v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=bh_output::MAX_FINDINGS_LIMIT).contains(n))
+                {
+                    Some(n) => n,
+                    None => {
+                        return Ok(output_error_exit(&output_usage_error(format!(
+                            "--max-findings 需要 1..={} 的整数",
+                            bh_output::MAX_FINDINGS_LIMIT
+                        ))));
+                    }
+                };
+            }
             other if !other.starts_with('-') => {
                 if input.replace(PathBuf::from(other)).is_some() {
                     return Err(format!("history-findings 只接受一个输入\n{}", usage()));
@@ -4335,7 +4388,12 @@ fn cmd_history_findings(args: &[String]) -> Result<ExitCode, String> {
         Ok(config) => config,
         Err(e) => return Ok(output_error_exit(&bh_output::OutputError::Usage(e))),
     };
-    let derived = match derive_history_findings_view(&input, &config, &budget_args.budget) {
+    let derived = match derive_history_findings_view_with_limit(
+        &input,
+        &config,
+        &budget_args.budget,
+        max_findings,
+    ) {
         Ok(v) => v,
         Err(e) => return Ok(history_findings_error_exit(&e)),
     };
@@ -4347,8 +4405,11 @@ fn cmd_history_findings(args: &[String]) -> Result<ExitCode, String> {
     let summary = serde_json::json!({
         "findings_face": "findings/v1",
         "history_face": "history-events/v1",
+        "max_findings": max_findings,
         "report_version": derived.view.report_version,
         "records": report.case.record_count,
+        "matched": report.matched_count,
+        "emitted": report.emitted_count,
         "findings": report.findings.len(),
         "skipped": report.skipped.len(),
         "truncated": report.truncated,
@@ -4415,11 +4476,10 @@ fn read_history_input_with_budget(
     input: &Path,
     budget: &bh_source::SourceBudget,
 ) -> Result<(String, String, String), bh_engine::EngineError> {
-    use sha2::{Digest, Sha256};
-    let main =
-        bh_source::read_main_entry_bytes(input, budget).map_err(bh_engine::EngineError::Source)?;
+    let main = bh_source::read_history_entry_bytes(input, budget)
+        .map_err(bh_engine::EngineError::Source)?;
     let body = main.bytes;
-    let sha: [u8; 32] = Sha256::digest(&body).into();
+    let sha = main.sha256;
     let source_id = bh_provenance::source::source_id_from_content(&sha).to_hex();
     let content_sha: String = sha.iter().map(|b| format!("{b:02x}")).collect();
     Ok((
@@ -5478,6 +5538,7 @@ fn run_v2_export_html_inner(
             source_budget,
             &bh_output::rule_config::HistoryRuleConfig::default(),
             &presentation,
+            bh_output::MAX_FINDINGS,
         ) {
             Ok(dv) => {
                 timeline_view = dv.timeline;
@@ -5789,7 +5850,7 @@ mod cli_help_tests {
                 "--fgs-input",
                 "--wmct-input",
             ],
-            "findings" => &["--case", "--format", "--rules-config"],
+            "findings" => &["--case", "--format", "--rules-config", "--max-findings"],
             "attribute" => &["--input", "--top", "--format", "--max-uncompressed-mb"],
             "power-use" => &["--input", "--top", "--format", "--max-uncompressed-mb"],
             "power-window" => &["--input", "--top", "--format", "--max-uncompressed-mb"],
@@ -5802,7 +5863,12 @@ mod cli_help_tests {
             "job-pairs" | "jbc-diagnostics" | "history-events" | "history-records" => {
                 &["--input", "--max-uncompressed-mb"]
             }
-            "history-findings" => &["--input", "--rules-config", "--max-uncompressed-mb"],
+            "history-findings" => &[
+                "--input",
+                "--rules-config",
+                "--max-uncompressed-mb",
+                "--max-findings",
+            ],
             "power-monitor" | "broadcasts" | "dmesg" | "wearable" => &["--input"],
             "history-parse" => &[
                 "--input",

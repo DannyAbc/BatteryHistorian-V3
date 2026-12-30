@@ -284,11 +284,15 @@ fn cmd_convert(args: &[String]) -> Result<i32, ConvertError> {
     };
     assumptions.collected_at = Some(assembled.collected_at.clone());
     assumptions.collected_at_origin = Some(assembled.collected_at_origin);
-    let extra_warnings: Vec<String> = assembled
+    let mut extra_warnings: Vec<String> = assembled
         .dropped_empty
         .iter()
         .map(|m| format!("series {m} 无样本，已丢弃"))
         .collect();
+    if assembled.sampled {
+        extra_warnings
+            .push("sidecar 超过 8 MiB 预算，已执行时间桶降采样并以 PARTIAL_DATA 标记".to_string());
+    }
     let report = ConvertReport::success(
         &bundle,
         &hits,

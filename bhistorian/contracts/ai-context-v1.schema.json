@@ -124,7 +124,7 @@
       ]
     },
     "job_pairs": {
-      "description": "P74：可选 read-time job-pairs 摘要（None 时 serde 省略字段，默认 JSON 字节不变； 旧反序列化兼容——缺失该字段按 None 处理）。",
+      "description": "可选 job-pairs 摘要（显式 read-time 或 case 封存副本；None 时 serde 省略字段； 旧反序列化兼容——缺失该字段按 None 处理）。",
       "anyOf": [
         {
           "$ref": "#/definitions/AiContextJobPairs"
@@ -535,7 +535,7 @@
           "type": "string"
         },
         "findings_total": {
-          "description": "全量 findings 条数（≤64，预算裁剪不改）。",
+          "description": "截断前匹配 findings 条数（预算裁剪不改）。",
           "type": "integer",
           "format": "uint64",
           "minimum": 0.0
@@ -578,7 +578,7 @@
           }
         },
         "rules": {
-          "description": "4 规则声明（全量摘要，预算裁剪保留）。",
+          "description": "6 规则声明（全量摘要，预算裁剪保留）。",
           "type": "array",
           "items": {
             "$ref": "#/definitions/RuleDecl"
@@ -782,7 +782,7 @@
           "type": "string"
         },
         "source_mode": {
-          "description": "来源模式（read-time）。",
+          "description": "来源模式（read-time；analyze 封存副本为 case）。",
           "type": "string"
         },
         "summary": {
@@ -858,6 +858,12 @@
         "entity_key": {
           "type": "string"
         },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "metric_name": {
           "type": "string"
         },
@@ -925,11 +931,147 @@
           ],
           "format": "double"
         },
+        "screen_doze_time_msec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "screen_off_discharge_mah": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "screen_off_drain_rate_mah_per_hour": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "screen_off_drain_rate_pct_per_hour": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "screen_off_realtime_msec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "screen_on_discharge_mah": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "screen_on_drain_rate_mah_per_hour": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "screen_on_drain_rate_pct_per_hour": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "screen_on_realtime_msec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "vendor_current_audit": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AiVendorCurrentAudit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "warnings": {
           "type": "array",
           "items": {
             "type": "string"
           }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AiVendorCurrentAudit": {
+      "type": "object",
+      "required": [
+        "discharge_sample_count",
+        "metric_name",
+        "sample_count",
+        "status"
+      ],
+      "properties": {
+        "coverage_ratio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "discharge_sample_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "mean_ma": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "median_ma": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "metric_name": {
+          "type": "string"
+        },
+        "model_average_ma": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "sample_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "status": {
+          "type": "string"
+        },
+        "vendor_to_model_ratio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
         }
       },
       "additionalProperties": false
@@ -941,8 +1083,13 @@
         "first_value",
         "last_t_us",
         "last_value",
+        "max_value",
+        "mean_value",
+        "median_value",
         "metric_name",
+        "min_value",
         "sample_count",
+        "sampled",
         "unit"
       ],
       "properties": {
@@ -962,13 +1109,32 @@
           "type": "integer",
           "format": "int64"
         },
+        "max_value": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "mean_value": {
+          "type": "number",
+          "format": "double"
+        },
+        "median_value": {
+          "type": "number",
+          "format": "double"
+        },
         "metric_name": {
           "type": "string"
+        },
+        "min_value": {
+          "type": "integer",
+          "format": "int64"
         },
         "sample_count": {
           "type": "integer",
           "format": "uint64",
           "minimum": 0.0
+        },
+        "sampled": {
+          "type": "boolean"
         },
         "unit": {
           "type": "string"

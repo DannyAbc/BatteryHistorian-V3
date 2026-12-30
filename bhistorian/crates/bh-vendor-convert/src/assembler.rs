@@ -47,6 +47,8 @@ pub struct Assembled {
     pub collected_at: String,
     /// `cli` 或 `max_sample`。
     pub collected_at_origin: &'static str,
+    /// 是否为满足 sidecar 预算执行了时间桶降采样。
+    pub sampled: bool,
 }
 
 /// IR → 契约文档。series 按 `metric_name` 字典序；无任何采样即报错（退出码 3）。
@@ -94,6 +96,7 @@ pub fn assemble(bundle: &IrBundle, prov: &ProvenanceSpec) -> Result<Assembled, C
     document
         .validate()
         .map_err(|e| ConvertError::self_check(format!("契约自检失败: {e}")))?;
+    let (document, sampled) = fit_document_budget(document)?;
     let collected_at = document.provenance.collected_at.clone();
     Ok(Assembled {
         document,
@@ -101,7 +104,79 @@ pub fn assemble(bundle: &IrBundle, prov: &ProvenanceSpec) -> Result<Assembled, C
         dropped_empty,
         collected_at,
         collected_at_origin,
+        sampled,
     })
+}
+
+fn fit_document_budget(
+    mut document: VendorExtension,
+) -> Result<(VendorExtension, bool), ConvertError> {
+    let encoded = |doc: &VendorExtension| {
+        serde_json::to_vec(doc)
+            .map(|mut bytes| {
+                bytes.push(b'\n');
+                bytes
+            })
+            .map_err(|e| ConvertError::self_check(format!("sidecar 序列化失败: {e}")))
+    };
+    if encoded(&document)?.len() as u64 <= bh_vendor::VENDOR_MAX_FILE_BYTES {
+        return Ok((document, false));
+    }
+    let original = document.clone();
+    let mut scale = 0.5f64;
+    for _ in 0..24 {
+        document = original.clone();
+        let mut sampled = false;
+        for series in &mut document.series {
+            let target = ((series.samples.len() as f64 * scale).floor() as usize).max(2);
+            if target < series.samples.len() {
+                series.samples = downsample_time_buckets(&series.samples, target);
+                series.reason_code = "PARTIAL_DATA".to_string();
+                sampled = true;
+            }
+        }
+        if sampled && encoded(&document)?.len() as u64 <= bh_vendor::VENDOR_MAX_FILE_BYTES {
+            document
+                .validate()
+                .map_err(|e| ConvertError::self_check(format!("降采样契约自检失败: {e}")))?;
+            return Ok((document, true));
+        }
+        scale *= 0.5;
+    }
+    Err(ConvertError::self_check(format!(
+        "sidecar 元数据超过 {} 字节，无法通过时间桶降采样满足预算",
+        bh_vendor::VENDOR_MAX_FILE_BYTES
+    )))
+}
+
+fn downsample_time_buckets(
+    samples: &[bh_vendor::VendorSample],
+    target: usize,
+) -> Vec<bh_vendor::VendorSample> {
+    if target >= samples.len() {
+        return samples.to_vec();
+    }
+    if target <= 2 {
+        return vec![samples[0], samples[samples.len() - 1]];
+    }
+    let first = samples[0];
+    let last = samples[samples.len() - 1];
+    let span = (last.t - first.t).max(1);
+    let buckets = target - 1;
+    let mut out = Vec::with_capacity(target);
+    out.push(first);
+    for bucket in 1..buckets {
+        let from = first.t + span * (bucket as i64) / buckets as i64;
+        let to = first.t + span * (bucket as i64 + 1) / buckets as i64;
+        let start = samples.partition_point(|sample| sample.t < from);
+        let end = samples.partition_point(|sample| sample.t < to);
+        if start < end {
+            out.push(samples[start + (end - start - 1) / 2]);
+        }
+    }
+    out.push(last);
+    out.dedup_by_key(|sample| sample.t);
+    out
 }
 
 fn build_series(s: &IrSeries) -> Result<(VendorSeries, SeriesOutcome), ConvertError> {
@@ -266,6 +341,29 @@ mod tests {
             build_series(&s).unwrap_err().code,
             crate::exit_code::UNDECODABLE
         );
+    }
+
+    #[test]
+    fn oversized_sidecar_is_time_bucket_sampled_and_marked() {
+        let mut bundle = IrBundle::new("xiaomi.mca");
+        for index in 0..4 {
+            let mut series = series(&format!("current.{index}"), 1, 60, &[]);
+            for i in 0..90_000i64 {
+                series.push(base() + i * 1_000_000, i % 101 - 50);
+            }
+            bundle.series.push(series);
+        }
+        let assembled = assemble(&bundle, &prov()).unwrap();
+        assert!(assembled.sampled);
+        let mut bytes = serde_json::to_vec(&assembled.document).unwrap();
+        bytes.push(b'\n');
+        assert!(bytes.len() as u64 <= bh_vendor::VENDOR_MAX_FILE_BYTES);
+        for series in &assembled.document.series {
+            assert_eq!(series.reason_code, "PARTIAL_DATA");
+            assert!(series.samples.len() < 90_000);
+            assert_eq!(series.samples.first().unwrap().t, base());
+            assert_eq!(series.samples.last().unwrap().t, base() + 89_999_000_000);
+        }
     }
 
     #[test]

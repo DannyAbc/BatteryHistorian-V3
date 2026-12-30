@@ -8,6 +8,8 @@ pub const POWER_COMPONENT_NEGATIVE: &str = "POWER_COMPONENT_NEGATIVE";
 pub const POWER_COMPONENT_UNKNOWN: &str = "POWER_COMPONENT_UNKNOWN";
 pub const POWER_MODEL_LOW_COVERAGE: &str = "POWER_MODEL_LOW_COVERAGE";
 pub const POWER_MODEL_APP_SUM_EXCEEDS_REFERENCE: &str = "POWER_MODEL_APP_SUM_EXCEEDS_REFERENCE";
+pub const POWER_MODEL_VS_DISCHARGE_GAP: &str = "POWER_MODEL_VS_DISCHARGE_GAP";
+pub const DEFAULT_MODEL_DISCHARGE_GAP_MAX: f64 = 0.2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +25,7 @@ pub struct PowerValueIssue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PowerModelWarning {
+    pub severity: String,
     pub code: String,
     pub observed: Option<f64>,
     pub reference: Option<f64>,
@@ -148,6 +151,7 @@ pub fn build_power_model_audit(raw: &[StandardRecord], app_power_sum: f64) -> Po
     if let Some(ratio) = coverage_ratio.filter(|v| v.is_finite()) {
         if ratio < DEFAULT_MODEL_COVERAGE_MIN {
             warnings.push(PowerModelWarning {
+                severity: "warning".to_string(),
                 code: POWER_MODEL_LOW_COVERAGE.to_string(),
                 observed: Some(ratio),
                 reference: Some(DEFAULT_MODEL_COVERAGE_MIN),
@@ -157,10 +161,25 @@ pub fn build_power_model_audit(raw: &[StandardRecord], app_power_sum: f64) -> Po
             });
         }
     }
+    if let (Some(model), Some(discharge)) = (model_total_mah, discharge_total_mah) {
+        let gap = (model - discharge).abs() / discharge;
+        if gap >= DEFAULT_MODEL_DISCHARGE_GAP_MAX {
+            warnings.push(PowerModelWarning {
+                severity: "warning".to_string(),
+                code: POWER_MODEL_VS_DISCHARGE_GAP.to_string(),
+                observed: Some(gap),
+                reference: Some(DEFAULT_MODEL_DISCHARGE_GAP_MAX),
+                detail: format!(
+                    "模型算耗 {model:.3} mAh 与实测放电 {discharge:.3} mAh 相差 {gap:.1}%；模型覆盖或单位需复核"
+                ),
+            });
+        }
+    }
     if let Some((reference, _kind)) =
         reference_for(app_power_sum, model_total_mah, battery_capacity_mah)
     {
         warnings.push(PowerModelWarning {
+            severity: "warning".to_string(),
             code: POWER_MODEL_APP_SUM_EXCEEDS_REFERENCE.to_string(),
             observed: Some(app_power_sum),
             reference: Some(reference),
@@ -171,6 +190,7 @@ pub fn build_power_model_audit(raw: &[StandardRecord], app_power_sum: f64) -> Po
     for issue in &component_issues {
         if component_warning_codes.insert(issue.code.as_str()) {
             warnings.push(PowerModelWarning {
+                severity: "warning".to_string(),
                 code: issue.code.clone(),
                 observed: Some(issue.value_mah),
                 reference: Some(issue.reference_mah),
@@ -181,14 +201,16 @@ pub fn build_power_model_audit(raw: &[StandardRecord], app_power_sum: f64) -> Po
     }
     if unknown > 0 {
         warnings.push(PowerModelWarning {
+            severity: "info".to_string(),
             code: POWER_COMPONENT_UNKNOWN.to_string(),
             observed: Some(unknown as f64),
             reference: None,
             detail: "存在 wire 未命名的 ??? 组件；按原始行序保留，不推断枚举名".to_string(),
         });
     }
-    let quality_evidence =
-        (!component_issues.is_empty() || !warnings.is_empty()).then(|| "low".to_string());
+    let quality_evidence = (!component_issues.is_empty()
+        || warnings.iter().any(|warning| warning.severity == "warning"))
+    .then(|| "low".to_string());
     PowerModelAudit {
         nature: "estimated".to_string(),
         model_total_mah,
@@ -277,6 +299,27 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == POWER_MODEL_LOW_COVERAGE));
+    }
+
+    #[test]
+    fn model_discharge_gap_is_warning_and_unknown_component_is_info() {
+        let raw = vec![
+            rec(
+                "checkin.pws",
+                &[("computed_power_mah", RecordValue::Float(2332.0))],
+            ),
+            rec("checkin.dc", &[("total_mah", RecordValue::Int(3460))]),
+            rec("checkin.pwi", &[("name", RecordValue::Str("???".into()))]),
+        ];
+        let audit = build_power_model_audit(&raw, 0.0);
+        assert!(audit.warnings.iter().any(|warning| {
+            warning.code == POWER_MODEL_VS_DISCHARGE_GAP && warning.severity == "warning"
+        }));
+        assert!(audit.warnings.iter().any(|warning| {
+            warning.code == POWER_COMPONENT_UNKNOWN && warning.severity == "info"
+        }));
+        let only_unknown = build_power_model_audit(&raw[2..], 0.0);
+        assert_eq!(only_unknown.quality_evidence, None);
     }
 
     #[test]

@@ -5,10 +5,12 @@
 //! /seal/extract-records/HTML/ai-context（既有面零漂移；P61/P62 独立车道哲学＋
 //! P65 D7 教训）。
 //!
-//! 规则（D3＝4 规则全量；阈值＝登记候选常量，启发式·事实比较·非因果断言）：
+//! 规则（Bl 时序 2 项＋B2 4 项；阈值＝登记候选常量，启发式·事实比较·非因果断言）：
+//! - B-CHG-ANOMALY：充电状态恒定的相邻 Bl 电平回落；
+//! - B-DSG-RAPID：放电状态恒定的相邻 Bl 快速掉电；
 //! - B-SCREEN-OFF-DRAIN：灭屏会话（-S→+S）Bl 掉电率；
-//! - B-KWL-SESSION：全局 wakelock 位连续持有（首次 holder 标签归因＋证据门）；
-//! - B-DOZE-INTRUSION：doze 会话（+Sd→-Sd）内 wakelock 侵入持有；
+//! - B-KWL-SESSION：全局 wakelock 位连续持有（仅系统级观察＋证据门）；
+//! - B-DOZE-INTRUSION：doze 会话（+Sd→-Sd）与全局 wakelock 位的重叠；
 //! - B-WAKEUP-STORM：wr/Ewa 事件时间聚簇。
 //!
 //! D2 政策（P66 V3 证据闭合；owner 2026-11-25 晚批复）：
@@ -23,8 +25,8 @@
 //!
 //! 时间域红线（P36 §4.1）：全部比较在 time_us 同域；未锚定（time None）记录
 //! 不入区间/会话/聚簇＋PARTIAL_DATA 显式登记。缺失不填 0、不猜值（ADR-D7）。
-//! 确定性：无当前时间/随机 ID；事件序＝(time_us, record_id hex)；finding_id＝
-//! `<rule_id>-<NNN>`（稳定序内每规则 001 起，findings.rs 先例）。
+//! 确定性：无当前时间/随机 ID；事件序＝(time_us, source_event_seq, token_index)；
+//! finding_id＝`<rule_id>-<NNN>`（稳定序内每规则 001 起，findings.rs 先例）。
 
 use std::collections::BTreeMap;
 
@@ -32,8 +34,9 @@ use bh_query::AggNumber;
 use bh_record::{RecordValue, StandardRecord};
 
 use crate::findings::{
-    derived_num, num_value, skip, Finding, FindingsCase, FindingsReport, RuleDecl, SkippedRule,
-    FINDINGS_SCHEMA_VERSION, FINDING_EVIDENCE_LIMIT, MAX_FINDINGS,
+    cap_findings, derived_num, num_value, skip, Finding, FindingsCase, FindingsReport, RuleDecl,
+    SkippedRule, FINDINGS_SCHEMA_VERSION, FINDING_EVIDENCE_LIMIT, MAX_FINDINGS, RULE_B_CHG,
+    RULE_B_DSG,
 };
 use crate::rule_config::HistoryRuleConfig;
 use crate::summary_window;
@@ -62,6 +65,8 @@ pub const DOZE_INTRUSION_MIN_HOLD_MSEC: i64 = 60_000;
 pub const WAKEUP_STORM_MIN_COUNT: usize = 100;
 /// B-WAKEUP-STORM：聚簇滑窗（ms；候选常量）。
 pub const WAKEUP_STORM_WINDOW_MSEC: i64 = 600_000;
+/// Bl 相邻点物理合理性上限：满电量 10 分钟；超过时只登记数据异常。
+pub const STEP_MAX_RATE_PCT_PER_HOUR: f64 = 600.0;
 
 const M_SYS: &str = "system.history.event";
 const M_APP: &str = "app.history.event";
@@ -83,7 +88,8 @@ fn str_value(rec: &StandardRecord, key: &str) -> String {
     }
 }
 
-/// 收集指定 token 的带时间事件，(time_us, record_id hex) 确定序。
+/// 收集指定 token 的带时间事件，按原始事件序与行内 token 序排列。
+/// 老记录缺少排序字段时以 record_id 兜底；新记录不再以来源哈希重排同刻事件。
 /// OVERFLOW 后事件不入流（冻结 AnalyzeHistory 在首个 OVERFLOW 停止分析）。
 fn token_events<'a>(
     records: &'a [StandardRecord],
@@ -108,28 +114,27 @@ fn token_events<'a>(
                 })
         })
         .collect();
-    out.sort_by_key(|a| (a.t_us, a.rec.id.to_hex()));
+    out.sort_by(|a, b| {
+        let seq = |ev: &Ev| num_value(ev.rec, "source_event_seq").unwrap_or(f64::MAX) as i64;
+        let token = |ev: &Ev| num_value(ev.rec, "token_index").unwrap_or(f64::MAX) as i64;
+        (a.t_us, seq(a), token(a), a.rec.id.to_hex()).cmp(&(
+            b.t_us,
+            seq(b),
+            token(b),
+            b.rec.id.to_hex(),
+        ))
+    });
     out
 }
 
 /// wakelock 区间（D2＝B 重建；entity＝投影冻结归一 uid 键）。
 struct WInterval<'a> {
-    entity: String,
-    metric: String,
     start_us: i64,
     end_us: i64,
     start_rec: &'a StandardRecord,
     end_rec: &'a StandardRecord,
     artifacts: u64,
     censored: bool,
-    /// 归因白名单：pool_uid Int ≥0（uid 0 系统/root 保留）；负 uid（screen
-    /// 仪表 wakelock，AOSP Impl:6009）/未解析池（哨兵/缺值）→不可归因排除。
-    eligible: bool,
-}
-
-/// holder 归因 eligibility（预演裁定：screen uid -1 70h 伪影排除）。
-fn holder_eligible(rec: &StandardRecord) -> bool {
-    matches!(rec.values.get("pool_uid"), Some(RecordValue::Int(u)) if *u >= 0)
 }
 
 /// D2＝B 区间重建（全局 held 单态＝AOSP STATE_WAKE_LOCK_FLAG 语义）。
@@ -156,17 +161,14 @@ fn build_w_intervals<'a>(
                  end_rec: &'a StandardRecord,
                  censored: bool,
                  out: &mut Vec<WInterval<'a>>| {
-        if let Some((entity, metric, start_us, start_rec, artifacts)) = held.take() {
+        if let Some((_, _, start_us, start_rec, artifacts)) = held.take() {
             out.push(WInterval {
-                entity,
-                metric,
                 start_us,
                 end_us,
                 start_rec,
                 end_rec,
                 artifacts,
                 censored,
-                eligible: holder_eligible(start_rec),
             });
         }
     };
@@ -242,6 +244,128 @@ fn build_w_intervals<'a>(
             RULE_B2_KWL,
             "PARTIAL_DATA",
             "wakelock release without matching acquire; interval start unknown".to_string(),
+        ));
+    }
+    out
+}
+
+struct LockInterval<'a> {
+    entity: String,
+    name: String,
+    start_us: i64,
+    end_us: i64,
+    start_rec: &'a StandardRecord,
+    end_rec: &'a StandardRecord,
+    censored: bool,
+}
+
+fn build_ewl_intervals<'a>(
+    events: &[Ev<'a>],
+    window_end_us: Option<i64>,
+    clear_times_us: &[i64],
+    skipped: &mut Vec<SkippedRule>,
+) -> Vec<LockInterval<'a>> {
+    let mut out = Vec::new();
+    let mut open: BTreeMap<(String, String), (i64, &'a StandardRecord)> = BTreeMap::new();
+    let mut clears = clear_times_us.to_vec();
+    clears.sort_unstable();
+    let mut ci = 0usize;
+    let mut last_rec: Option<&'a StandardRecord> = None;
+    let mut unresolved = 0u64;
+    let mut orphan_releases = 0u64;
+    let close_all = |open: &mut BTreeMap<(String, String), (i64, &'a StandardRecord)>,
+                     out: &mut Vec<LockInterval<'a>>,
+                     end_us: i64,
+                     end_rec: &'a StandardRecord,
+                     censored: bool| {
+        for ((entity, name), (start_us, start_rec)) in std::mem::take(open) {
+            out.push(LockInterval {
+                entity,
+                name,
+                start_us,
+                end_us,
+                start_rec,
+                end_rec,
+                censored,
+            });
+        }
+    };
+    for ev in events {
+        while ci < clears.len() && clears[ci] <= ev.t_us {
+            if !open.is_empty() {
+                close_all(
+                    &mut open,
+                    &mut out,
+                    clears[ci],
+                    last_rec.unwrap_or(ev.rec),
+                    true,
+                );
+            }
+            ci += 1;
+        }
+        let name = match ev.rec.values.get("pool_string") {
+            Some(RecordValue::Str(name)) if !name.is_empty() => name.clone(),
+            _ => {
+                if !open.is_empty() {
+                    close_all(&mut open, &mut out, ev.t_us, ev.rec, true);
+                }
+                unresolved += 1;
+                last_rec = Some(ev.rec);
+                continue;
+            }
+        };
+        let entity = ev.rec.order_key.entity_key.0.clone();
+        let key = (entity, name);
+        match ev.tr.as_str() {
+            "+" => {
+                open.entry(key).or_insert((ev.t_us, ev.rec));
+            }
+            "-" => {
+                if let Some((start_us, start_rec)) = open.remove(&key) {
+                    out.push(LockInterval {
+                        entity: key.0,
+                        name: key.1,
+                        start_us,
+                        end_us: ev.t_us,
+                        start_rec,
+                        end_rec: ev.rec,
+                        censored: false,
+                    });
+                } else {
+                    orphan_releases += 1;
+                }
+            }
+            _ => unresolved += 1,
+        }
+        last_rec = Some(ev.rec);
+    }
+    while ci < clears.len() {
+        if !open.is_empty() {
+            close_all(
+                &mut open,
+                &mut out,
+                clears[ci],
+                last_rec.expect("open implies prior Ewl event"),
+                true,
+            );
+        }
+        ci += 1;
+    }
+    if let (Some(end), Some(end_rec)) = (window_end_us, last_rec) {
+        close_all(&mut open, &mut out, end, end_rec, true);
+    }
+    if unresolved > 0 {
+        skipped.push(skip(
+            RULE_B2_DOZE,
+            "PARTIAL_DATA",
+            format!("{unresolved} Ewl events lack a resolved lock identity; affected intervals were closed"),
+        ));
+    }
+    if orphan_releases > 0 {
+        skipped.push(skip(
+            RULE_B2_DOZE,
+            "PARTIAL_DATA",
+            format!("{orphan_releases} Ewl releases have no matching acquire"),
         ));
     }
     out
@@ -474,6 +598,223 @@ fn with_dimensions(mut finding: Finding, entries: &[(&str, &str)]) -> Finding {
     finding
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerState {
+    Charging,
+    Discharging,
+}
+
+impl PowerState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Charging => "charging",
+            Self::Discharging => "discharging",
+        }
+    }
+}
+
+struct PowerEvent<'a> {
+    t_us: i64,
+    state: PowerState,
+    rec: &'a StandardRecord,
+}
+
+fn power_events<'a>(events: &[Ev<'a>]) -> Vec<PowerEvent<'a>> {
+    events
+        .iter()
+        .filter_map(|ev| {
+            let token = str_value(ev.rec, "token");
+            let value = str_value(ev.rec, "value").to_ascii_lowercase();
+            let state = match (token.as_str(), ev.tr.as_str(), value.as_str()) {
+                ("BP", "+", _) => Some(PowerState::Charging),
+                ("BP", "-", _) => Some(PowerState::Discharging),
+                ("Bp", _, "ac" | "usb" | "wireless" | "dock" | "1" | "2" | "4" | "8") => {
+                    Some(PowerState::Charging)
+                }
+                ("Bp", _, "none" | "unplugged" | "0") => Some(PowerState::Discharging),
+                ("Bs", _, "charging" | "full") => Some(PowerState::Charging),
+                ("Bs", _, "discharging" | "not-charging" | "not_charging") => {
+                    Some(PowerState::Discharging)
+                }
+                _ => None,
+            }?;
+            Some(PowerEvent {
+                t_us: ev.t_us,
+                state,
+                rec: ev.rec,
+            })
+        })
+        .collect()
+}
+
+fn has_clear(clears: &[i64], start_us: i64, end_us: i64) -> bool {
+    clears.iter().any(|t| *t > start_us && *t <= end_us)
+}
+
+fn interval_power_state<'a>(
+    events: &[PowerEvent<'a>],
+    clears: &[i64],
+    start_us: i64,
+    end_us: i64,
+) -> Option<(PowerState, &'a StandardRecord)> {
+    let next = events.partition_point(|ev| ev.t_us <= start_us);
+    let previous = events.get(next.checked_sub(1)?)?;
+    if has_clear(clears, previous.t_us, start_us) {
+        return None;
+    }
+    if events[next..].iter().any(|ev| ev.t_us <= end_us) {
+        return None;
+    }
+    Some((previous.state, previous.rec))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_bl_step_rules(
+    bl: &[Ev<'_>],
+    power: &[PowerEvent<'_>],
+    clear_times_us: &[i64],
+    config: &HistoryRuleConfig,
+    findings: &mut Vec<Finding>,
+    skipped: &mut Vec<SkippedRule>,
+) {
+    if bl.len() < 2 {
+        for rule in [RULE_B_CHG, RULE_B_DSG] {
+            skipped.push(skip(
+                rule,
+                "INSUFFICIENT_SAMPLES",
+                "fewer than two timed Bl records in history projection".to_string(),
+            ));
+        }
+        return;
+    }
+    let mut invalid = 0u64;
+    let mut unknown_state = 0u64;
+    let mut nonphysical_chg = 0u64;
+    let mut nonphysical_dsg = 0u64;
+    for pair in bl.windows(2) {
+        let [first, last] = pair else { continue };
+        let interval_ms = (last.t_us - first.t_us) / 1000;
+        let (Some(l0), Some(l1)) = (num_value(first.rec, "num"), num_value(last.rec, "num")) else {
+            invalid += 1;
+            continue;
+        };
+        if interval_ms <= 0
+            || !(0.0..=100.0).contains(&l0)
+            || !(0.0..=100.0).contains(&l1)
+            || has_clear(clear_times_us, first.t_us, last.t_us)
+        {
+            invalid += 1;
+            continue;
+        }
+        let drop = l0 - l1;
+        if drop <= 0.0 {
+            continue;
+        }
+        let rate = drop / (interval_ms as f64 / 3_600_000.0);
+        let Some((state, state_rec)) =
+            interval_power_state(power, clear_times_us, first.t_us, last.t_us)
+        else {
+            unknown_state += 1;
+            continue;
+        };
+        let max_rate = match state {
+            PowerState::Charging => config.chg_max_rate,
+            PowerState::Discharging => config.dsg_max_rate,
+        };
+        if !rate.is_finite() || rate > max_rate {
+            match state {
+                PowerState::Charging => nonphysical_chg += 1,
+                PowerState::Discharging => nonphysical_dsg += 1,
+            }
+            continue;
+        }
+        let matched = match state {
+            PowerState::Charging => drop >= config.chg_min_drop,
+            PowerState::Discharging => {
+                interval_ms >= config.dsg_min_interval
+                    && drop >= config.dsg_min_drop
+                    && rate >= config.dsg_min_rate
+            }
+        };
+        if !matched {
+            continue;
+        }
+        let rule = match state {
+            PowerState::Charging => RULE_B_CHG,
+            PowerState::Discharging => RULE_B_DSG,
+        };
+        let mut observed = BTreeMap::new();
+        observed.insert("level_from_pct".to_string(), derived_num(l0));
+        observed.insert("level_to_pct".to_string(), derived_num(l1));
+        observed.insert("drop_pct".to_string(), derived_num(drop));
+        observed.insert("interval_msec".to_string(), AggNumber::Int(interval_ms));
+        observed.insert(
+            "drain_rate_pct_per_hour".to_string(),
+            AggNumber::Float(rate),
+        );
+        let mut threshold = BTreeMap::new();
+        threshold.insert(
+            "min_drop_pct".to_string(),
+            derived_num(match state {
+                PowerState::Charging => config.chg_min_drop,
+                PowerState::Discharging => config.dsg_min_drop,
+            }),
+        );
+        threshold.insert(
+            "max_rate_pct_per_hour".to_string(),
+            AggNumber::Float(max_rate),
+        );
+        if state == PowerState::Discharging {
+            threshold.insert(
+                "min_interval_msec".to_string(),
+                AggNumber::Int(config.dsg_min_interval),
+            );
+            threshold.insert(
+                "min_rate_pct_per_hour".to_string(),
+                AggNumber::Float(config.dsg_min_rate),
+            );
+        }
+        findings.push(with_dimensions(
+            mk_finding(
+                rule,
+                String::new(),
+                M_SYS.to_string(),
+                observed,
+                threshold,
+                vec![first.rec, last.rec, state_rec],
+            ),
+            &[("source", "history_bl"), ("power_state", state.as_str())],
+        ));
+    }
+    if invalid > 0 {
+        for rule in [RULE_B_CHG, RULE_B_DSG] {
+            skipped.push(skip(
+                rule,
+                "PARTIAL_DATA",
+                format!("{invalid} Bl intervals have invalid levels/time or cross RESET/START"),
+            ));
+        }
+    }
+    if unknown_state > 0 {
+        for rule in [RULE_B_CHG, RULE_B_DSG] {
+            skipped.push(skip(
+                rule,
+                "PARTIAL_DATA",
+                format!("{unknown_state} Bl drop intervals lack a constant known BP/Bp/Bs state"),
+            ));
+        }
+    }
+    for (rule, count) in [(RULE_B_CHG, nonphysical_chg), (RULE_B_DSG, nonphysical_dsg)] {
+        if count > 0 {
+            skipped.push(skip(
+                rule,
+                "PARTIAL_DATA",
+                format!("{count} Bl intervals exceed the physical rate sanity limit"),
+            ));
+        }
+    }
+}
+
 fn history_rule_decls(config: &HistoryRuleConfig) -> Vec<RuleDecl> {
     let mut screen = BTreeMap::new();
     screen.insert(
@@ -519,15 +860,51 @@ fn history_rule_decls(config: &HistoryRuleConfig) -> Vec<RuleDecl> {
         "window_msec".to_string(),
         AggNumber::Int(config.wake_window),
     );
+    let mut chg = BTreeMap::new();
+    chg.insert(
+        "min_drop_pct".to_string(),
+        AggNumber::Float(config.chg_min_drop),
+    );
+    chg.insert(
+        "max_rate_pct_per_hour".to_string(),
+        AggNumber::Float(config.chg_max_rate),
+    );
+    let mut dsg = BTreeMap::new();
+    dsg.insert(
+        "min_drop_pct".to_string(),
+        AggNumber::Float(config.dsg_min_drop),
+    );
+    dsg.insert(
+        "min_interval_msec".to_string(),
+        AggNumber::Int(config.dsg_min_interval),
+    );
+    dsg.insert(
+        "min_rate_pct_per_hour".to_string(),
+        AggNumber::Float(config.dsg_min_rate),
+    );
+    dsg.insert(
+        "max_rate_pct_per_hour".to_string(),
+        AggNumber::Float(config.dsg_max_rate),
+    );
     vec![
         RuleDecl {
+            rule_id: RULE_B_CHG.to_string(),
+            description: "充电状态保持不变的相邻 Bl 电平回落≥阈值；仅使用 history 时序，拒绝非物理速率，不使用 csd 停留时长".to_string(),
+            thresholds: chg,
+        },
+        RuleDecl {
+            rule_id: RULE_B_DSG.to_string(),
+            description: "放电状态保持不变的相邻 Bl 快速掉电达到掉幅/时距/速率阈值；仅使用 history 时序，拒绝非物理速率，不使用 dsd 停留时长".to_string(),
+            thresholds: dsg,
+        },
+        RuleDecl {
             rule_id: RULE_B2_DOZE.to_string(),
-            description: "Sd 或 di=full/light 会话内全局 wakelock 区间与首次取得者标签重叠≥阈值；doze_source 分源，启发式·非因果断言".to_string(),
+            description: "Sd/di 会话分别与全局 w 位、独立 Ewl 锁状态求重叠；w 仅系统级，Ewl 按 UID+锁名归因并标 per_lock_event；不归并并发锁".to_string(),
             thresholds: doze,
         },
         RuleDecl {
             rule_id: RULE_B2_KWL.to_string(),
-            description: "全局 wakelock 位连续区间≥阈值，并按首次取得者标签归因；非 per-pool/per-UID 锁会话，含歧义与删失标记".to_string(),
+            description: "全局 w 位连续区间仅作系统级观察；Ewl 按 UID+锁名独立重建并发锁会话，≥阈值时标 per_lock_event，含删失标记".to_string(),
             thresholds: kwl,
         },
         RuleDecl {
@@ -578,20 +955,29 @@ fn derive_wakeup_storms_for_source(
         let count = j - i + 1;
         if count >= min_count {
             let end_us = events[j].t_us;
-            let mut per_entity: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut per_group: BTreeMap<String, usize> = BTreeMap::new();
             for ev in &events[i..=j] {
-                *per_entity
-                    .entry(ev.rec.order_key.entity_key.0.as_str())
-                    .or_insert(0) += 1;
+                let group = if source == "kernel_wr" {
+                    str_value(ev.rec, "pool_string")
+                } else {
+                    ev.rec.order_key.entity_key.0.clone()
+                };
+                *per_group.entry(group).or_insert(0) += 1;
             }
-            let (top_entity, top_count) = per_entity
+            let (top_group, top_count) = per_group
                 .iter()
                 .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
-                .map(|(k, v)| (k.to_string(), *v))
+                .map(|(k, v)| (k.clone(), *v))
                 .unwrap();
             let top_rec = events[i..=j]
                 .iter()
-                .find(|ev| ev.rec.order_key.entity_key.0 == top_entity)
+                .find(|ev| {
+                    if source == "kernel_wr" {
+                        str_value(ev.rec, "pool_string") == top_group
+                    } else {
+                        ev.rec.order_key.entity_key.0 == top_group
+                    }
+                })
                 .unwrap()
                 .rec;
             let mut observed = BTreeMap::new();
@@ -639,12 +1025,8 @@ fn derive_wakeup_storms_for_source(
                     );
                 }
             }
-            let top_reason = if source == "kernel_wr" {
-                let value = str_value(top_rec, "pool_string");
-                (!value.is_empty()).then_some(value)
-            } else {
-                None
-            };
+            let top_reason =
+                (source == "kernel_wr" && !top_group.is_empty()).then_some(top_group.clone());
             let mut dimensions = vec![("source", source)];
             if let Some(reason) = top_reason.as_deref() {
                 dimensions.push(("top_reason", reason));
@@ -652,11 +1034,16 @@ fn derive_wakeup_storms_for_source(
             let mut threshold = BTreeMap::new();
             threshold.insert("min_count".to_string(), AggNumber::Int(min_count as i64));
             threshold.insert("window_msec".to_string(), AggNumber::Int(window_msec));
-            let metric = if top_entity.is_empty() { M_SYS } else { M_APP };
+            let entity = if source == "kernel_wr" {
+                String::new()
+            } else {
+                top_group.clone()
+            };
+            let metric = if entity.is_empty() { M_SYS } else { M_APP };
             findings.push(with_dimensions(
                 mk_finding(
                     RULE_B2_WAKE,
-                    top_entity,
+                    entity,
                     metric.to_string(),
                     observed,
                     threshold,
@@ -703,6 +1090,26 @@ pub fn derive_history_findings_with_config(
     overflow_time_us: Option<i64>,
     config: &HistoryRuleConfig,
 ) -> FindingsReport {
+    derive_history_findings_with_config_and_limit(
+        records,
+        records_sha256,
+        skipped_history_lines,
+        clear_times_us,
+        overflow_time_us,
+        config,
+        MAX_FINDINGS,
+    )
+}
+
+pub fn derive_history_findings_with_config_and_limit(
+    records: &[StandardRecord],
+    records_sha256: &str,
+    skipped_history_lines: u64,
+    clear_times_us: &[i64],
+    overflow_time_us: Option<i64>,
+    config: &HistoryRuleConfig,
+    max_findings: usize,
+) -> FindingsReport {
     let window = summary_window(records);
     let mut findings: Vec<Finding> = Vec::new();
     let mut skipped: Vec<SkippedRule> = Vec::new();
@@ -711,7 +1118,13 @@ pub fn derive_history_findings_with_config(
     let sd = token_events(records, &["Sd"], overflow_time_us);
     let di = token_events(records, &["di"], overflow_time_us);
     let w = token_events(records, &["w"], overflow_time_us);
+    let ewl = token_events(records, &["Ewl"], overflow_time_us);
     let bl = token_events(records, &["Bl"], overflow_time_us);
+    let power = power_events(&token_events(
+        records,
+        &["BP", "Bp", "Bs"],
+        overflow_time_us,
+    ));
     let wake = token_events(records, &["wr", "Ewa"], overflow_time_us);
     // 有效分析窗末＝OVERFLOW 前一刻（冻结停止点）或记录窗末。
     let eff_end = match overflow_time_us {
@@ -723,15 +1136,39 @@ pub fn derive_history_findings_with_config(
         (r.order_key.metric_name == M_SYS || r.order_key.metric_name == M_APP) && r.time.is_some()
     });
     if !any_timed {
-        for rule in [RULE_B2_DOZE, RULE_B2_KWL, RULE_B2_SCREEN, RULE_B2_WAKE] {
+        for rule in [
+            RULE_B_CHG,
+            RULE_B_DSG,
+            RULE_B2_DOZE,
+            RULE_B2_KWL,
+            RULE_B2_SCREEN,
+            RULE_B2_WAKE,
+        ] {
             skipped.push(skip(
                 rule,
                 "PARTIAL_DATA",
                 "history records unanchored (time_us null)".to_string(),
             ));
         }
-        return assemble(records, records_sha256, window, findings, skipped, config);
+        return assemble(
+            records,
+            records_sha256,
+            window,
+            findings,
+            skipped,
+            config,
+            max_findings,
+        );
     }
+
+    derive_bl_step_rules(
+        &bl,
+        &power,
+        clear_times_us,
+        config,
+        &mut findings,
+        &mut skipped,
+    );
 
     // ── B-KWL-SESSION（D2=B 区间重建）──
     let intervals = build_w_intervals(
@@ -741,19 +1178,47 @@ pub fn derive_history_findings_with_config(
         clear_times_us,
         &mut skipped,
     );
-    if w.is_empty() {
+    if w.is_empty() && ewl.is_empty() {
         skipped.push(skip(
             RULE_B2_KWL,
             "INSUFFICIENT_SAMPLES",
-            "token w absent in history projection".to_string(),
+            "tokens w/Ewl absent in history projection".to_string(),
         ));
     }
-    let mut ineligible = 0u64;
-    for iv in &intervals {
-        if !iv.eligible {
-            ineligible += 1;
+    let lock_intervals = build_ewl_intervals(&ewl, eff_end, clear_times_us, &mut skipped);
+    for iv in &lock_intervals {
+        let hold_ms = (iv.end_us - iv.start_us) / 1000;
+        if hold_ms < config.kwl_min_hold {
             continue;
         }
+        let mut observed = BTreeMap::new();
+        observed.insert("hold_msec".to_string(), AggNumber::Int(hold_ms));
+        observed.insert(
+            "censored".to_string(),
+            AggNumber::Int(if iv.censored { 1 } else { 0 }),
+        );
+        let mut threshold = BTreeMap::new();
+        threshold.insert(
+            "min_hold_msec".to_string(),
+            AggNumber::Int(config.kwl_min_hold),
+        );
+        let metric = if iv.entity.is_empty() { M_SYS } else { M_APP };
+        findings.push(with_dimensions(
+            mk_finding(
+                RULE_B2_KWL,
+                iv.entity.clone(),
+                metric.to_string(),
+                observed,
+                threshold,
+                vec![iv.start_rec, iv.end_rec],
+            ),
+            &[
+                ("attribution_scope", "per_lock_event"),
+                ("lock_name", &iv.name),
+            ],
+        ));
+    }
+    for iv in &intervals {
         let hold_ms = (iv.end_us - iv.start_us) / 1000;
         if hold_ms < config.kwl_min_hold {
             continue;
@@ -782,22 +1247,13 @@ pub fn derive_history_findings_with_config(
         findings.push(with_dimensions(
             mk_finding(
                 RULE_B2_KWL,
-                iv.entity.clone(),
-                iv.metric.clone(),
+                String::new(),
+                M_SYS.to_string(),
                 observed,
                 threshold,
                 vec![iv.start_rec, iv.end_rec],
             ),
-            &[("attribution_scope", "global_flag_initial_holder")],
-        ));
-    }
-
-    if ineligible > 0 {
-        skipped.push(skip(
-            RULE_B2_KWL,
-            "PARTIAL_DATA",
-            "wakelock holder uid negative or unresolved; interval not attributable to app uid"
-                .to_string(),
+            &[("attribution_scope", "global_flag_only")],
         ));
     }
 
@@ -810,6 +1266,11 @@ pub fn derive_history_findings_with_config(
         ));
     }
     let screen_sessions = build_sessions(&s, "-", "+", eff_end, clear_times_us);
+    let mut aggregate_session_count = 0usize;
+    let mut aggregate_duration_ms = 0i64;
+    let mut aggregate_drop = 0.0f64;
+    let mut aggregate_censored = false;
+    let mut aggregate_evidence: Vec<&StandardRecord> = Vec::new();
     for ses in &screen_sessions {
         let dur_ms = (ses.end_us - ses.start_us) / 1000;
         if dur_ms <= 0 {
@@ -828,6 +1289,11 @@ pub fn derive_history_findings_with_config(
             continue;
         };
         let drop = l0 - l1;
+        aggregate_session_count += 1;
+        aggregate_duration_ms += dur_ms;
+        aggregate_drop += drop;
+        aggregate_censored |= ses.censored;
+        aggregate_evidence.extend([ses.start_rec, ses.end_rec, first.rec, last.rec]);
         let rate = drop / (dur_ms as f64 / 3.6e6);
         let standard = dur_ms >= config.screen_min_session
             && drop >= config.screen_min_drop
@@ -887,6 +1353,76 @@ pub fn derive_history_findings_with_config(
         ));
     }
 
+    if aggregate_session_count >= 2 && aggregate_duration_ms > 0 {
+        let rate = aggregate_drop / (aggregate_duration_ms as f64 / 3.6e6);
+        let standard = aggregate_duration_ms >= config.screen_min_session
+            && aggregate_drop >= config.screen_min_drop
+            && rate >= config.screen_min_rate;
+        let mild = rate >= config.screen_mild_min_rate
+            && (aggregate_duration_ms >= config.screen_mild_min_session
+                || aggregate_drop >= config.screen_mild_min_drop);
+        if standard || mild {
+            let severity = if standard { "standard" } else { "mild" };
+            let mut observed = BTreeMap::new();
+            observed.insert(
+                "drain_rate_pct_per_hour".to_string(),
+                AggNumber::Float(rate),
+            );
+            observed.insert("drop_pct".to_string(), derived_num(aggregate_drop));
+            observed.insert(
+                "session_msec".to_string(),
+                AggNumber::Int(aggregate_duration_ms),
+            );
+            observed.insert(
+                "session_count".to_string(),
+                AggNumber::Int(aggregate_session_count as i64),
+            );
+            observed.insert(
+                "censored".to_string(),
+                AggNumber::Int(if aggregate_censored { 1 } else { 0 }),
+            );
+            let mut threshold = BTreeMap::new();
+            threshold.insert(
+                "min_rate_pct_per_hour".to_string(),
+                AggNumber::Float(config.screen_min_rate),
+            );
+            threshold.insert(
+                "min_session_msec".to_string(),
+                AggNumber::Int(config.screen_min_session),
+            );
+            threshold.insert(
+                "min_drop_pct".to_string(),
+                AggNumber::Float(config.screen_min_drop),
+            );
+            threshold.insert(
+                "mild_min_rate_pct_per_hour".to_string(),
+                AggNumber::Float(config.screen_mild_min_rate),
+            );
+            threshold.insert(
+                "mild_min_session_msec".to_string(),
+                AggNumber::Int(config.screen_mild_min_session),
+            );
+            threshold.insert(
+                "mild_min_drop_pct".to_string(),
+                AggNumber::Float(config.screen_mild_min_drop),
+            );
+            findings.push(with_dimensions(
+                mk_finding(
+                    RULE_B2_SCREEN,
+                    String::new(),
+                    M_SYS.to_string(),
+                    observed,
+                    threshold,
+                    aggregate_evidence,
+                ),
+                &[
+                    ("severity", severity),
+                    ("aggregation", "all_valid_screen_off_sessions"),
+                ],
+            ));
+        }
+    }
+
     // ── B-DOZE-INTRUSION：screen doze 与 device idle 分源建会话 ──
     if sd.is_empty() && di.is_empty() {
         skipped.push(skip(
@@ -895,11 +1431,11 @@ pub fn derive_history_findings_with_config(
             "tokens Sd/di absent in history projection".to_string(),
         ));
     }
-    if w.is_empty() && (!sd.is_empty() || !di.is_empty()) {
+    if w.is_empty() && ewl.is_empty() && (!sd.is_empty() || !di.is_empty()) {
         skipped.push(skip(
             RULE_B2_DOZE,
             "INSUFFICIENT_SAMPLES",
-            "token w absent in history projection".to_string(),
+            "tokens w/Ewl absent in history projection".to_string(),
         ));
     }
     let mut doze_sessions: Vec<DozeSession> =
@@ -924,9 +1460,6 @@ pub fn derive_history_findings_with_config(
         let ses = &doze.session;
         let ses_ms = (ses.end_us - ses.start_us) / 1000;
         for iv in &intervals {
-            if !iv.eligible {
-                continue;
-            }
             let overlap_us = ses.end_us.min(iv.end_us) - ses.start_us.max(iv.start_us);
             let overlap_ms = overlap_us / 1000;
             if overlap_ms < config.doze_min_hold {
@@ -946,13 +1479,56 @@ pub fn derive_history_findings_with_config(
             findings.push(with_dimensions(
                 mk_finding(
                     RULE_B2_DOZE,
-                    iv.entity.clone(),
-                    iv.metric.clone(),
+                    String::new(),
+                    M_SYS.to_string(),
                     observed,
                     threshold,
                     vec![ses.start_rec, ses.end_rec, iv.start_rec, iv.end_rec],
                 ),
                 &[("doze_source", doze.source)],
+            ));
+        }
+    }
+
+    for doze in &doze_sessions {
+        let ses = &doze.session;
+        let ses_ms = (ses.end_us - ses.start_us) / 1000;
+        for iv in &lock_intervals {
+            let overlap_us = ses.end_us.min(iv.end_us) - ses.start_us.max(iv.start_us);
+            let overlap_ms = overlap_us / 1000;
+            if overlap_ms < config.doze_min_hold {
+                continue;
+            }
+            let mut observed = BTreeMap::new();
+            observed.insert(
+                "intrusion_hold_msec".to_string(),
+                AggNumber::Int(overlap_ms),
+            );
+            observed.insert("doze_session_msec".to_string(), AggNumber::Int(ses_ms));
+            observed.insert(
+                "censored".to_string(),
+                AggNumber::Int(if iv.censored { 1 } else { 0 }),
+            );
+            let mut threshold = BTreeMap::new();
+            threshold.insert(
+                "min_intrusion_hold_msec".to_string(),
+                AggNumber::Int(config.doze_min_hold),
+            );
+            let metric = if iv.entity.is_empty() { M_SYS } else { M_APP };
+            findings.push(with_dimensions(
+                mk_finding(
+                    RULE_B2_DOZE,
+                    iv.entity.clone(),
+                    metric.to_string(),
+                    observed,
+                    threshold,
+                    vec![ses.start_rec, ses.end_rec, iv.start_rec, iv.end_rec],
+                ),
+                &[
+                    ("doze_source", doze.source),
+                    ("attribution_scope", "per_lock_event"),
+                    ("lock_name", &iv.name),
+                ],
             ));
         }
     }
@@ -986,7 +1562,15 @@ pub fn derive_history_findings_with_config(
         &mut findings,
     );
 
-    assemble(records, records_sha256, window, findings, skipped, config)
+    assemble(
+        records,
+        records_sha256,
+        window,
+        findings,
+        skipped,
+        config,
+        max_findings,
+    )
 }
 
 fn assemble(
@@ -996,29 +1580,9 @@ fn assemble(
     mut findings: Vec<Finding>,
     mut skipped: Vec<SkippedRule>,
     config: &HistoryRuleConfig,
+    max_findings: usize,
 ) -> FindingsReport {
-    findings.sort_by(|a, b| {
-        (
-            &a.rule_id,
-            &a.entity_key,
-            &a.metric_name,
-            a.evidence_record_ids.first(),
-        )
-            .cmp(&(
-                &b.rule_id,
-                &b.entity_key,
-                &b.metric_name,
-                b.evidence_record_ids.first(),
-            ))
-    });
-    let mut counter: BTreeMap<&str, usize> = BTreeMap::new();
-    for f in &mut findings {
-        let n = counter.entry(f.rule_id.as_str()).or_insert(0);
-        *n += 1;
-        f.finding_id = format!("{}-{:03}", f.rule_id, n);
-    }
-    let truncated = findings.len() > MAX_FINDINGS;
-    findings.truncate(MAX_FINDINGS);
+    let (matched_count, emitted_count, truncated) = cap_findings(&mut findings, max_findings);
     skipped.sort_by(|a, b| {
         (&a.rule_id, &a.reason_code, &a.detail).cmp(&(&b.rule_id, &b.reason_code, &b.detail))
     });
@@ -1034,6 +1598,8 @@ fn assemble(
         rules: history_rule_decls(config),
         findings,
         skipped,
+        matched_count,
+        emitted_count,
         truncated,
     }
 }
@@ -1073,6 +1639,8 @@ mod tests {
             record_id: Id32([id; 32]),
         };
         let mut values: BTreeMap<String, RecordValue> = BTreeMap::new();
+        values.insert("source_event_seq".to_string(), RecordValue::Int(id as i64));
+        values.insert("token_index".to_string(), RecordValue::Int(0));
         values.insert("token".to_string(), RecordValue::Str(token.to_string()));
         if !tr.is_empty() {
             values.insert("transition".to_string(), RecordValue::Str(tr.to_string()));
@@ -1106,6 +1674,15 @@ mod tests {
         }
     }
 
+    fn ewl(id: u8, entity: &str, tr: &str, name: &str, t_ms: i64) -> StandardRecord {
+        let mut rec = hrec(id, entity, "Ewl", tr, "1", t_ms, None);
+        rec.values.insert(
+            "pool_string".to_string(),
+            RecordValue::Str(name.to_string()),
+        );
+        rec
+    }
+
     fn derive(recs: &[StandardRecord], gate: u64) -> FindingsReport {
         derive_history_findings(recs, "0".repeat(64).as_str(), gate, &[], None)
     }
@@ -1118,9 +1695,9 @@ mod tests {
     fn empty_records_all_skipped() {
         let r = derive(&[], 0);
         assert!(r.findings.is_empty());
-        assert_eq!(r.skipped.len(), 4);
+        assert_eq!(r.skipped.len(), 6);
         assert_eq!(r.schema_version, "findings/v1");
-        assert_eq!(r.rules.len(), 4);
+        assert_eq!(r.rules.len(), 6);
     }
 
     #[test]
@@ -1130,7 +1707,7 @@ mod tests {
         rec.order_key.optional_time = None;
         let r = derive(&[rec], 0);
         assert!(r.findings.is_empty());
-        assert_eq!(r.skipped.len(), 4);
+        assert_eq!(r.skipped.len(), 6);
         assert!(r.skipped.iter().all(|s| s.reason_code == "PARTIAL_DATA"));
     }
 
@@ -1176,7 +1753,7 @@ mod tests {
         let r = derive(&recs, 1686);
         let f = by_rule(&r, RULE_B2_KWL);
         assert_eq!(f.len(), 1); // B 区间 2_400_000ms ≥30min
-        assert_eq!(f[0].entity_key, "uid|2000|0");
+        assert_eq!(f[0].entity_key, "");
         assert_eq!(
             f[0].observed["transition_artifact_count"],
             AggNumber::Int(1)
@@ -1195,7 +1772,7 @@ mod tests {
         let r = derive(&recs, 0);
         let f = by_rule(&r, RULE_B2_KWL);
         assert_eq!(f.len(), 1);
-        assert_eq!(f[0].entity_key, "uid|2000|0");
+        assert_eq!(f[0].entity_key, "");
         assert_eq!(
             f[0].observed["transition_artifact_count"],
             AggNumber::Int(0)
@@ -1217,7 +1794,7 @@ mod tests {
         let r = derive(&recs, 0);
         let f = by_rule(&r, RULE_B2_KWL);
         assert_eq!(f.len(), 1);
-        assert_eq!(f[0].entity_key, "uid|2000|0");
+        assert_eq!(f[0].entity_key, "");
         assert_eq!(
             f[0].observed["transition_artifact_count"],
             AggNumber::Int(0)
@@ -1251,6 +1828,83 @@ mod tests {
     }
 
     #[test]
+    fn bl_discharge_step_uses_chronology_and_constant_power_state() {
+        let recs = vec![
+            hrec(1, "", "BP", "-", "", 0, None),
+            hrec(2, "", "Bl", "", "", 0, Some(100)),
+            hrec(3, "", "Bl", "", "", 1_800_000, Some(90)),
+        ];
+        let r = derive(&recs, 0);
+        let f = by_rule(&r, RULE_B_DSG);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].observed["interval_msec"], AggNumber::Int(1_800_000));
+        assert_eq!(f[0].observed["drop_pct"], AggNumber::Int(10));
+        assert_eq!(
+            f[0].observed["drain_rate_pct_per_hour"],
+            AggNumber::Float(20.0)
+        );
+        assert_eq!(f[0].dimensions.as_ref().unwrap()["source"], "history_bl");
+        assert!(by_rule(&r, RULE_B_CHG).is_empty());
+    }
+
+    #[test]
+    fn bl_interval_may_start_at_reset_anchor() {
+        let recs = vec![
+            hrec(1, "", "BP", "-", "", 0, None),
+            hrec(2, "", "Bl", "", "", 0, Some(100)),
+            hrec(3, "", "Bl", "", "", 1_800_000, Some(90)),
+        ];
+        let r = derive_history_findings(&recs, "0".repeat(64).as_str(), 0, &[0], None);
+        assert_eq!(by_rule(&r, RULE_B_DSG).len(), 1);
+        assert!(!r
+            .skipped
+            .iter()
+            .any(|s| { s.rule_id == RULE_B_DSG && s.detail.contains("cross RESET/START") }));
+    }
+
+    #[test]
+    fn bl_charging_drop_is_not_reported_as_discharge() {
+        let recs = vec![
+            hrec(1, "", "BP", "+", "", 0, None),
+            hrec(2, "", "Bl", "", "", 0, Some(50)),
+            hrec(3, "", "Bl", "", "", 3_600_000, Some(49)),
+        ];
+        let r = derive(&recs, 0);
+        let f = by_rule(&r, RULE_B_CHG);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].observed["drop_pct"], AggNumber::Int(1));
+        assert_eq!(f[0].dimensions.as_ref().unwrap()["power_state"], "charging");
+        assert!(by_rule(&r, RULE_B_DSG).is_empty());
+    }
+
+    #[test]
+    fn bl_nonphysical_short_drop_is_data_error_not_finding() {
+        let recs = vec![
+            hrec(1, "", "BP", "-", "", 0, None),
+            hrec(2, "", "Bl", "", "", 0, Some(100)),
+            hrec(3, "", "Bl", "", "", 13, Some(42)),
+        ];
+        let r = derive(&recs, 0);
+        assert!(by_rule(&r, RULE_B_DSG).is_empty());
+        assert!(r.skipped.iter().any(|s| {
+            s.rule_id == RULE_B_DSG && s.detail.contains("physical rate sanity limit")
+        }));
+    }
+
+    #[test]
+    fn bl_drop_without_power_state_is_explicitly_partial() {
+        let recs = vec![
+            hrec(1, "", "Bl", "", "", 0, Some(100)),
+            hrec(2, "", "Bl", "", "", 3_600_000, Some(90)),
+        ];
+        let r = derive(&recs, 0);
+        assert!(by_rule(&r, RULE_B_DSG).is_empty());
+        assert!(r.skipped.iter().any(|s| {
+            s.rule_id == RULE_B_DSG && s.detail.contains("constant known BP/Bp/Bs state")
+        }));
+    }
+
+    #[test]
     fn screen_off_drain_trigger() {
         // 灭屏 1h（0→3_600_000ms），Bl 100→95（5pct/h ≥3）。
         let recs = vec![
@@ -1272,6 +1926,43 @@ mod tests {
     }
 
     #[test]
+    fn screen_off_aggregate_detects_fragmented_heavy_drain() {
+        let recs = vec![
+            hrec(1, "", "S", "-", "", 0, None),
+            hrec(2, "", "Bl", "", "", 0, Some(100)),
+            hrec(3, "", "Bl", "", "", 300_000, Some(94)),
+            hrec(4, "", "S", "+", "", 300_000, None),
+            hrec(5, "", "S", "-", "", 600_000, None),
+            hrec(6, "", "Bl", "", "", 600_000, Some(90)),
+            hrec(7, "", "Bl", "", "", 900_000, Some(84)),
+            hrec(8, "", "S", "+", "", 900_000, None),
+        ];
+        let r = derive(&recs, 0);
+        let f = by_rule(&r, RULE_B2_SCREEN);
+        assert_eq!(f.len(), 3);
+        let aggregate = f
+            .iter()
+            .find(|finding| {
+                finding
+                    .dimensions
+                    .as_ref()
+                    .and_then(|d| d.get("aggregation"))
+                    == Some(&"all_valid_screen_off_sessions".to_string())
+            })
+            .unwrap();
+        assert_eq!(aggregate.observed["session_count"], AggNumber::Int(2));
+        assert_eq!(aggregate.observed["drop_pct"], AggNumber::Int(12));
+        assert_eq!(
+            aggregate.observed["drain_rate_pct_per_hour"],
+            AggNumber::Float(72.0)
+        );
+        assert_eq!(
+            aggregate.dimensions.as_ref().unwrap()["severity"],
+            "standard"
+        );
+    }
+
+    #[test]
     fn screen_off_below_threshold_no_finding() {
         // 1h 掉 1pct（<2pct 噪声门）。
         let recs = vec![
@@ -1282,6 +1973,27 @@ mod tests {
         ];
         let r = derive(&recs, 0);
         assert!(by_rule(&r, RULE_B2_SCREEN).is_empty());
+    }
+
+    #[test]
+    fn ewl_long_session_has_real_lock_identity() {
+        let recs = vec![
+            ewl(1, "uid|1000|0", "+", "WorkManager:upload", 0),
+            ewl(2, "uid|1000|0", "-", "WorkManager:upload", 2_400_000),
+        ];
+        let r = derive(&recs, 0);
+        let f = by_rule(&r, RULE_B2_KWL);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].entity_key, "uid|1000|0");
+        assert_eq!(f[0].observed["hold_msec"], AggNumber::Int(2_400_000));
+        assert_eq!(
+            f[0].dimensions.as_ref().unwrap()["lock_name"],
+            "WorkManager:upload"
+        );
+        assert_eq!(
+            f[0].dimensions.as_ref().unwrap()["attribution_scope"],
+            "per_lock_event"
+        );
     }
 
     #[test]
@@ -1300,7 +2012,50 @@ mod tests {
             f[0].observed["intrusion_hold_msec"],
             AggNumber::Int(600_000)
         );
-        assert_eq!(f[0].entity_key, "uid|1000|0");
+        assert_eq!(f[0].entity_key, "");
+        assert_eq!(f[0].metric_name, M_SYS);
+    }
+
+    #[test]
+    fn ewl_doze_overlap_keeps_concurrent_locks_separate() {
+        let recs = vec![
+            hrec(1, "", "Sd", "+", "", 0, None),
+            ewl(2, "uid|1000|0", "+", "lock-a", 600_000),
+            ewl(3, "uid|2000|0", "+", "lock-b", 700_000),
+            ewl(4, "uid|1000|0", "-", "lock-a", 1_200_000),
+            ewl(5, "uid|2000|0", "-", "lock-b", 1_300_000),
+            hrec(6, "", "Sd", "-", "", 3_600_000, None),
+        ];
+        let r = derive(&recs, 0);
+        let f = by_rule(&r, RULE_B2_DOZE);
+        assert_eq!(f.len(), 2);
+        let a = f
+            .iter()
+            .find(|finding| finding.entity_key == "uid|1000|0")
+            .unwrap();
+        let b = f
+            .iter()
+            .find(|finding| finding.entity_key == "uid|2000|0")
+            .unwrap();
+        assert_eq!(a.observed["intrusion_hold_msec"], AggNumber::Int(600_000));
+        assert_eq!(b.observed["intrusion_hold_msec"], AggNumber::Int(600_000));
+        assert_eq!(a.dimensions.as_ref().unwrap()["lock_name"], "lock-a");
+        assert_eq!(b.dimensions.as_ref().unwrap()["lock_name"], "lock-b");
+    }
+
+    #[test]
+    fn ewl_orphan_release_does_not_fabricate_a_lock_session() {
+        let recs = vec![
+            hrec(1, "", "Sd", "+", "", 0, None),
+            ewl(2, "uid|1000|0", "-", "lock-a", 600_000),
+            hrec(3, "", "Sd", "-", "", 3_600_000, None),
+        ];
+        let r = derive(&recs, 0);
+        assert!(by_rule(&r, RULE_B2_DOZE).is_empty());
+        assert!(r
+            .skipped
+            .iter()
+            .any(|s| { s.rule_id == RULE_B2_DOZE && s.detail.contains("no matching acquire") }));
     }
 
     #[test]
@@ -1350,7 +2105,7 @@ mod tests {
                 .insert("pool_uid".to_string(), RecordValue::Int(0));
             rec.values.insert(
                 "pool_string".to_string(),
-                RecordValue::Str("test_wakeup_reason".to_string()),
+                RecordValue::Str(if k < 40 { "minority" } else { "majority" }.to_string()),
             );
             recs.push(rec);
         }
@@ -1360,12 +2115,12 @@ mod tests {
         assert!(!f[0].observed.contains_key("top_uid"));
         assert!(!f[0].observed.contains_key("top_uid_count"));
         assert!(!f[0].observed.contains_key("top_uid_share"));
-        assert_eq!(f[0].observed["top_event_count"], AggNumber::Int(120));
-        assert_eq!(f[0].observed["top_event_share"], AggNumber::Float(1.0));
+        assert_eq!(f[0].observed["top_event_count"], AggNumber::Int(80));
         assert_eq!(
-            f[0].dimensions.as_ref().unwrap()["top_reason"],
-            "test_wakeup_reason"
+            f[0].observed["top_event_share"],
+            AggNumber::Float(80.0 / 120.0)
         );
+        assert_eq!(f[0].dimensions.as_ref().unwrap()["top_reason"], "majority");
         assert_eq!(f[0].dimensions.as_ref().unwrap()["source"], "kernel_wr");
     }
 
@@ -1381,32 +2136,28 @@ mod tests {
     }
 
     #[test]
-    fn kwl_screen_holder_excluded() {
-        // screen 仪表 wakelock（uid -1，AOSP Impl:6009）→不可归因排除＋登记。
+    fn kwl_screen_holder_is_not_app_attributed() {
         let mut a = hrec(1, "", "w", "+", "195", 0, None);
         a.values
             .insert("pool_uid".to_string(), RecordValue::Int(-1));
         let b = hrec(2, "", "w", "-", "", 2_400_000, None);
         let r = derive(&[a, b], 0);
-        assert!(by_rule(&r, RULE_B2_KWL).is_empty());
-        assert!(r
-            .skipped
-            .iter()
-            .any(|s| s.detail.contains("not attributable")));
+        let f = by_rule(&r, RULE_B2_KWL);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].entity_key, "");
+        assert_eq!(f[0].metric_name, M_SYS);
     }
 
     #[test]
-    fn kwl_unresolved_pool_excluded() {
-        // 未解析池（无 pool_uid，哨兵/缺值）→排除＋登记。
+    fn kwl_unresolved_pool_is_not_app_attributed() {
         let mut a = hrec(1, "", "w", "+", "32766", 0, None);
         a.values.remove("pool_uid");
         let b = hrec(2, "", "w", "-", "", 2_400_000, None);
         let r = derive(&[a, b], 0);
-        assert!(by_rule(&r, RULE_B2_KWL).is_empty());
-        assert!(r
-            .skipped
-            .iter()
-            .any(|s| s.detail.contains("not attributable")));
+        let f = by_rule(&r, RULE_B2_KWL);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].entity_key, "");
+        assert_eq!(f[0].metric_name, M_SYS);
     }
 
     #[test]
@@ -1518,13 +2269,38 @@ mod tests {
         let r = derive(&recs, 0);
         let f = by_rule(&r, RULE_B2_KWL);
         assert_eq!(f.len(), 1);
-        assert_eq!(f[0].entity_key, "uid|1000|0");
+        assert_eq!(f[0].entity_key, "");
         assert_eq!(f[0].observed["start_pool_index"], AggNumber::Int(1));
         assert_eq!(f[0].observed["end_pool_index"], AggNumber::Int(2));
         assert_eq!(
             f[0].dimensions.as_ref().unwrap()["attribution_scope"],
-            "global_flag_initial_holder"
+            "global_flag_only"
         );
+    }
+
+    #[test]
+    fn same_time_events_follow_source_sequence_not_record_hash() {
+        let mut acquire = hrec(200, "uid|1000|0", "w", "+", "1", 0, None);
+        acquire
+            .values
+            .insert("source_event_seq".to_string(), RecordValue::Int(0));
+        acquire
+            .values
+            .insert("token_index".to_string(), RecordValue::Int(0));
+        let mut release = hrec(1, "", "w", "-", "", 0, None);
+        release
+            .values
+            .insert("source_event_seq".to_string(), RecordValue::Int(0));
+        release
+            .values
+            .insert("token_index".to_string(), RecordValue::Int(1));
+        let end = hrec(2, "", "Bl", "", "", 2_400_000, Some(80));
+        let r = derive(&[acquire, release, end], 0);
+        assert!(by_rule(&r, RULE_B2_KWL).is_empty());
+        assert!(r
+            .skipped
+            .iter()
+            .all(|s| !s.detail.contains("release without matching")));
     }
 
     #[test]
