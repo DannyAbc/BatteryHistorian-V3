@@ -9,7 +9,7 @@
 
 ## 1.1 GitHub 发布与安全规则
 
-- 正式 Release 只能由合并进 `main` 的提交所对应的 tag 生成。优先通过 `.github/workflows/release-macos.yml`（手动 `workflow_dispatch`）在 GitHub Actions 干净环境中构建；当托管 Mac runner 容量不可用时，允许在本地从该 tag 对应 commit 的 `git archive` 干净导出目录中构建，并通过 `tools/github_release.py` 走 REST API 上传，构建后必须核对 `BUILD-INFO.json` 的 commit 与线上资产 SHA256。
+- 正式 Release 只能由合并进 `main` 的提交所对应的 tag 生成。通过 `.github/workflows/release-macos.yml` 在 GitHub Actions 干净环境中构建：可手动 `workflow_dispatch`，也可推送 `v*-preview` tag 触发预览发布，两者都执行相同的 `main` 祖先校验；当托管 Mac runner 容量不可用时，允许在本地从该 tag 对应 commit 的 `git archive` 干净导出目录中构建，并通过 `tools/github_release.py` 走 REST API 上传，构建后必须核对 `BUILD-INFO.json` 的 commit 与线上资产 SHA256。
 - Actions 中使用 GitHub 自动注入的 `GITHUB_TOKEN` 上传；本地上传时 Token 只能由用户通过 macOS Keychain（`security add-generic-password ... -w` 隐藏输入）保存并由脚本内部读取。**严禁要求用户把个人 Access Token 粘贴到聊天里**，也不得把 Token、证书或 `.p8` 私钥写入仓库、shell 参数或日志。
 - 用户真实 bugreport 及其生成的 HTML 报告可能包含设备、包名等隐私信息，**严禁提交进 Git 或作为 Release 资产上传**；CI 冒烟只能使用合成测试数据。
 

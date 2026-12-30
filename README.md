@@ -211,7 +211,7 @@ bash tools/build_macos_app.sh
 
 仓库工作流为 `.github/workflows/release-macos.yml`，在 GitHub 托管的 `macos-15`（Apple Silicon arm64）runner 上原生与交叉编译 **universal2（arm64 + x86_64）** 包，只使用 GitHub 自动注入的 `GITHUB_TOKEN`，不需要把个人 Access Token 发给任何人或写入仓库。
 
-- **手动触发方式**：workflow 仅使用 `workflow_dispatch` 手动触发（避免云端 Mac runner 容量波动时每次 push 都积压队列）。
+- **触发方式**：可手动 `workflow_dispatch`；推送匹配 `v*-preview` 的 tag 也会触发预览发布。普通分支 push 不触发，避免云端 Mac runner 队列积压；两种发布方式都校验 tag commit 已合入 `main`。
 - **测试构建（不碰 Releases）**：在 GitHub 网页 `Actions → Release macOS (BH-V3) → Run workflow` 保持 `publish=false`（默认），可用 `source_ref` 指定分支（默认 `develop`）。生成 universal2 DMG/ZIP、校验文件和冒烟测试后只上传到该次运行的 Artifacts，不修改任何 GitHub Release。
 - **正式发布（要求 tag 已推送且 commit 已合入 `main`）**：在 Actions 页面手动运行时设 `publish=true` 并填入已存在的 `tag`（例如 `v0.2.0-preview`）。
   - 工作流会校验 tag 对应提交确实在 `origin/main` 历史中、跑 `cargo test -p bh-cli` 和真实合成日志报告冒烟，然后把 universal2 的 `.dmg`、`.zip`、`SHA256SUMS.txt`、`BUILD-INFO.json` 上传/更新到该 tag 对应的 GitHub Release（tag 名含 `-` 时自动标记为 prerelease），并自动生成带下载链接的 Release Notes。
