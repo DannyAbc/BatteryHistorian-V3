@@ -251,6 +251,7 @@ fn build_w_intervals<'a>(
 
 struct LockInterval<'a> {
     entity: String,
+    pool_idx: i64,
     name: String,
     start_us: i64,
     end_us: i64,
@@ -265,23 +266,26 @@ fn build_ewl_intervals<'a>(
     clear_times_us: &[i64],
     skipped: &mut Vec<SkippedRule>,
 ) -> Vec<LockInterval<'a>> {
+    type OpenLock<'a> = (i64, &'a StandardRecord, String, String);
+
     let mut out = Vec::new();
-    let mut open: BTreeMap<(String, String), (i64, &'a StandardRecord)> = BTreeMap::new();
+    let mut open: BTreeMap<i64, OpenLock<'a>> = BTreeMap::new();
     let mut clears = clear_times_us.to_vec();
     clears.sort_unstable();
     let mut ci = 0usize;
     let mut last_rec: Option<&'a StandardRecord> = None;
     let mut unresolved = 0u64;
     let mut orphan_releases = 0u64;
-    let close_all = |open: &mut BTreeMap<(String, String), (i64, &'a StandardRecord)>,
+    let close_all = |open: &mut BTreeMap<i64, OpenLock<'a>>,
                      out: &mut Vec<LockInterval<'a>>,
                      end_us: i64,
                      end_rec: &'a StandardRecord,
                      censored: bool| {
-        for ((entity, name), (start_us, start_rec)) in std::mem::take(open) {
+        for (pool_idx, (start_us, start_rec, entity, name)) in std::mem::take(open) {
             out.push(LockInterval {
                 entity,
                 name,
+                pool_idx,
                 start_us,
                 end_us,
                 start_rec,
@@ -303,28 +307,35 @@ fn build_ewl_intervals<'a>(
             }
             ci += 1;
         }
+        let Some(pool_idx) = (match ev.rec.values.get("pool_index") {
+            Some(RecordValue::Int(index)) => Some(*index),
+            _ => None,
+        }) else {
+            unresolved += 1;
+            last_rec = Some(ev.rec);
+            continue;
+        };
         let name = match ev.rec.values.get("pool_string") {
             Some(RecordValue::Str(name)) if !name.is_empty() => name.clone(),
-            _ => {
-                if !open.is_empty() {
-                    close_all(&mut open, &mut out, ev.t_us, ev.rec, true);
-                }
-                unresolved += 1;
-                last_rec = Some(ev.rec);
-                continue;
-            }
+            _ => format!("<unnamed:{pool_idx}>"),
         };
-        let entity = ev.rec.order_key.entity_key.0.clone();
-        let key = (entity, name);
+        let base = ev.rec.order_key.entity_key.0.clone();
+        let entity = if base.is_empty() {
+            format!("lock|{name}|{pool_idx}")
+        } else {
+            format!("{base}|{name}|{pool_idx}")
+        };
         match ev.tr.as_str() {
             "+" => {
-                open.entry(key).or_insert((ev.t_us, ev.rec));
+                open.entry(pool_idx)
+                    .or_insert((ev.t_us, ev.rec, entity, name));
             }
             "-" => {
-                if let Some((start_us, start_rec)) = open.remove(&key) {
+                if let Some((start_us, start_rec, entity, name)) = open.remove(&pool_idx) {
                     out.push(LockInterval {
-                        entity: key.0,
-                        name: key.1,
+                        entity,
+                        name,
+                        pool_idx,
                         start_us,
                         end_us: ev.t_us,
                         start_rec,
@@ -335,7 +346,7 @@ fn build_ewl_intervals<'a>(
                     orphan_releases += 1;
                 }
             }
-            _ => unresolved += 1,
+            _ => {}
         }
         last_rec = Some(ev.rec);
     }
@@ -358,7 +369,9 @@ fn build_ewl_intervals<'a>(
         skipped.push(skip(
             RULE_B2_DOZE,
             "PARTIAL_DATA",
-            format!("{unresolved} Ewl events lack a resolved lock identity; affected intervals were closed"),
+            format!(
+                "{unresolved} Ewl events lack a pool index; unrelated intervals were left open"
+            ),
         ));
     }
     if orphan_releases > 0 {
@@ -899,12 +912,12 @@ fn history_rule_decls(config: &HistoryRuleConfig) -> Vec<RuleDecl> {
         },
         RuleDecl {
             rule_id: RULE_B2_DOZE.to_string(),
-            description: "Sd/di 会话分别与全局 w 位、独立 Ewl 锁状态求重叠；w 仅系统级，Ewl 按 UID+锁名归因并标 per_lock_event；不归并并发锁".to_string(),
+            description: "Sd/di 会话分别与全局 w 位、独立 Ewl 锁状态求重叠；w 仅系统级，Ewl 按 pool_idx 配对、UID+锁名归因并标 per_lock_event；不归并并发锁".to_string(),
             thresholds: doze,
         },
         RuleDecl {
             rule_id: RULE_B2_KWL.to_string(),
-            description: "全局 w 位连续区间仅作系统级观察；Ewl 按 UID+锁名独立重建并发锁会话，≥阈值时标 per_lock_event，含删失标记".to_string(),
+            description: "全局 w 位连续区间仅作系统级观察；Ewl 按 pool_idx 独立重建并发锁会话，≥阈值时标 per_lock_event，含删失标记".to_string(),
             thresholds: kwl,
         },
         RuleDecl {
@@ -1110,6 +1123,29 @@ pub fn derive_history_findings_with_config_and_limit(
     config: &HistoryRuleConfig,
     max_findings: usize,
 ) -> FindingsReport {
+    derive_history_findings_with_power_facts(
+        records,
+        records_sha256,
+        skipped_history_lines,
+        clear_times_us,
+        overflow_time_us,
+        config,
+        max_findings,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn derive_history_findings_with_power_facts(
+    records: &[StandardRecord],
+    records_sha256: &str,
+    skipped_history_lines: u64,
+    clear_times_us: &[i64],
+    overflow_time_us: Option<i64>,
+    config: &HistoryRuleConfig,
+    max_findings: usize,
+    power_facts: Option<&crate::ai_context::PowerFacts>,
+) -> FindingsReport {
     let window = summary_window(records);
     let mut findings: Vec<Finding> = Vec::new();
     let mut skipped: Vec<SkippedRule> = Vec::new();
@@ -1193,6 +1229,7 @@ pub fn derive_history_findings_with_config_and_limit(
         }
         let mut observed = BTreeMap::new();
         observed.insert("hold_msec".to_string(), AggNumber::Int(hold_ms));
+        observed.insert("pool_index".to_string(), AggNumber::Int(iv.pool_idx));
         observed.insert(
             "censored".to_string(),
             AggNumber::Int(if iv.censored { 1 } else { 0 }),
@@ -1265,6 +1302,7 @@ pub fn derive_history_findings_with_config_and_limit(
             "token S absent in history projection".to_string(),
         ));
     }
+    let screen_findings_start = findings.len();
     let screen_sessions = build_sessions(&s, "-", "+", eff_end, clear_times_us);
     let mut aggregate_session_count = 0usize;
     let mut aggregate_duration_ms = 0i64;
@@ -1423,6 +1461,70 @@ pub fn derive_history_findings_with_config_and_limit(
         }
     }
 
+    let has_bl_screen_finding = findings[screen_findings_start..]
+        .iter()
+        .any(|finding| finding.rule_id == RULE_B2_SCREEN);
+    let bl_insufficient = aggregate_session_count == 0
+        || aggregate_duration_ms < config.screen_min_session
+        || aggregate_drop < config.screen_min_drop;
+    if bl_insufficient && !has_bl_screen_finding {
+        if let Some(facts) = power_facts {
+            let rate = facts.screen_off_drain_rate_pct_per_hour;
+            let duration_ms = facts
+                .screen_off_realtime_msec
+                .filter(|ms| ms.is_finite() && *ms >= config.screen_min_session as f64);
+            if duration_ms.is_some() {
+                if let Some(rate) = rate.filter(|rate| *rate >= config.screen_min_rate) {
+                    let mut observed = BTreeMap::new();
+                    observed.insert(
+                        "drain_rate_pct_per_hour".to_string(),
+                        AggNumber::Float(rate),
+                    );
+                    if let Some(mah_rate) = facts.screen_off_drain_rate_mah_per_hour {
+                        observed.insert(
+                            "drain_rate_mah_per_hour".to_string(),
+                            AggNumber::Float(mah_rate),
+                        );
+                    }
+                    if let Some(mah) = facts.screen_off_discharge_mah {
+                        observed.insert("discharge_mah".to_string(), derived_num(mah));
+                    }
+                    observed.insert("window_msec".to_string(), derived_num(duration_ms.unwrap()));
+                    let mut threshold = BTreeMap::new();
+                    threshold.insert(
+                        "min_rate_pct_per_hour".to_string(),
+                        AggNumber::Float(config.screen_min_rate),
+                    );
+                    threshold.insert(
+                        "min_session_msec".to_string(),
+                        AggNumber::Int(config.screen_min_session),
+                    );
+                    findings.push(with_dimensions(
+                        mk_finding(
+                            RULE_B2_SCREEN,
+                            String::new(),
+                            M_SYS.to_string(),
+                            observed,
+                            threshold,
+                            Vec::new(),
+                        ),
+                        &[
+                            ("severity", "standard"),
+                            ("evaluation_mode", "window_mah"),
+                            ("source", "battery.time+battery.discharge"),
+                        ],
+                    ));
+                } else {
+                    skipped.push(skip(
+                        RULE_B2_SCREEN,
+                        "INSUFFICIENT_SAMPLES",
+                        "Bl screen-off intervals lack usable resolution; window mAh rate is unavailable or below threshold".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
     // ── B-DOZE-INTRUSION：screen doze 与 device idle 分源建会话 ──
     if sd.is_empty() && di.is_empty() {
         skipped.push(skip(
@@ -1504,6 +1606,7 @@ pub fn derive_history_findings_with_config_and_limit(
                 "intrusion_hold_msec".to_string(),
                 AggNumber::Int(overlap_ms),
             );
+            observed.insert("pool_index".to_string(), AggNumber::Int(iv.pool_idx));
             observed.insert("doze_session_msec".to_string(), AggNumber::Int(ses_ms));
             observed.insert(
                 "censored".to_string(),
@@ -1675,11 +1778,14 @@ mod tests {
     }
 
     fn ewl(id: u8, entity: &str, tr: &str, name: &str, t_ms: i64) -> StandardRecord {
+        let pool_index = if name == "lock-b" { 2 } else { 1 };
         let mut rec = hrec(id, entity, "Ewl", tr, "1", t_ms, None);
         rec.values.insert(
             "pool_string".to_string(),
             RecordValue::Str(name.to_string()),
         );
+        rec.values
+            .insert("pool_index".to_string(), RecordValue::Int(pool_index));
         rec
     }
 
@@ -1976,6 +2082,43 @@ mod tests {
     }
 
     #[test]
+    fn screen_off_uses_window_mah_when_bl_is_insufficient() {
+        let recs = vec![
+            hrec(1, "", "S", "-", "", 0, None),
+            hrec(2, "", "Bl", "", "", 0, Some(30)),
+            hrec(3, "", "Bl", "", "", 300_000, Some(30)),
+            hrec(4, "", "S", "+", "", 300_000, None),
+        ];
+        let facts = crate::ai_context::PowerFacts {
+            screen_off_realtime_msec: Some(1_200_000.0),
+            screen_off_discharge_mah: Some(60.0),
+            screen_off_drain_rate_mah_per_hour: Some(180.0),
+            screen_off_drain_rate_pct_per_hour: Some(3.6),
+            ..Default::default()
+        };
+        let report = derive_history_findings_with_power_facts(
+            &recs,
+            &"0".repeat(64),
+            0,
+            &[],
+            None,
+            &HistoryRuleConfig::default(),
+            MAX_FINDINGS,
+            Some(&facts),
+        );
+        let findings = by_rule(&report, RULE_B2_SCREEN);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].dimensions.as_ref().unwrap()["evaluation_mode"],
+            "window_mah"
+        );
+        assert_eq!(
+            findings[0].observed["drain_rate_mah_per_hour"],
+            AggNumber::Float(180.0)
+        );
+    }
+
+    #[test]
     fn ewl_long_session_has_real_lock_identity() {
         let recs = vec![
             ewl(1, "uid|1000|0", "+", "WorkManager:upload", 0),
@@ -1984,7 +2127,7 @@ mod tests {
         let r = derive(&recs, 0);
         let f = by_rule(&r, RULE_B2_KWL);
         assert_eq!(f.len(), 1);
-        assert_eq!(f[0].entity_key, "uid|1000|0");
+        assert_eq!(f[0].entity_key, "uid|1000|0|WorkManager:upload|1");
         assert_eq!(f[0].observed["hold_msec"], AggNumber::Int(2_400_000));
         assert_eq!(
             f[0].dimensions.as_ref().unwrap()["lock_name"],
@@ -2031,11 +2174,11 @@ mod tests {
         assert_eq!(f.len(), 2);
         let a = f
             .iter()
-            .find(|finding| finding.entity_key == "uid|1000|0")
+            .find(|finding| finding.entity_key == "uid|1000|0|lock-a|1")
             .unwrap();
         let b = f
             .iter()
-            .find(|finding| finding.entity_key == "uid|2000|0")
+            .find(|finding| finding.entity_key == "uid|2000|0|lock-b|2")
             .unwrap();
         assert_eq!(a.observed["intrusion_hold_msec"], AggNumber::Int(600_000));
         assert_eq!(b.observed["intrusion_hold_msec"], AggNumber::Int(600_000));
@@ -2319,5 +2462,58 @@ mod tests {
             f[0].threshold["mild_min_rate_pct_per_hour"],
             AggNumber::Float(0.8)
         );
+    }
+    fn ewl_idx(
+        id: u8,
+        entity: &str,
+        tr: &str,
+        name: &str,
+        pool_idx: i64,
+        t_ms: i64,
+    ) -> StandardRecord {
+        let mut rec = ewl(id, entity, tr, name, t_ms);
+        rec.values
+            .insert("pool_index".to_string(), RecordValue::Int(pool_idx));
+        rec
+    }
+
+    #[test]
+    fn unnamed_ewl_does_not_close_other_locks_or_create_orphan_releases() {
+        let recs = vec![
+            ewl_idx(1, "uid|10242|0", "+", "LiveService", 439, 0),
+            ewl_idx(2, "uid|1041|0", "+", "", 337, 1_000),
+            ewl_idx(3, "uid|1041|0", "-", "", 337, 1_002),
+            ewl_idx(4, "uid|10242|0", "-", "LiveService", 439, 1_800_000),
+        ];
+        let report = derive(&recs, 0);
+        let findings = by_rule(&report, RULE_B2_KWL);
+        assert_eq!(findings.len(), 1);
+        let finding = findings[0];
+        assert_eq!(finding.observed["hold_msec"], AggNumber::Int(1_800_000));
+        assert_eq!(finding.observed["censored"], AggNumber::Int(0));
+        assert_eq!(finding.observed["pool_index"], AggNumber::Int(439));
+        assert_eq!(finding.entity_key, "uid|10242|0|LiveService|439");
+        assert_eq!(finding.evidence_record_ids.len(), 2);
+        assert!(finding.evidence_record_ids.contains(&recs[0].id.to_hex()));
+        assert!(finding.evidence_record_ids.contains(&recs[3].id.to_hex()));
+        assert!(!finding.evidence_record_ids.contains(&recs[1].id.to_hex()));
+        assert!(report
+            .skipped
+            .iter()
+            .all(|s| !s.detail.contains("no matching acquire")));
+    }
+
+    #[test]
+    fn bare_ewl_snapshot_does_not_restart_lock_session() {
+        let recs = vec![
+            ewl_idx(1, "uid|1000|0", "+", "TIME_TICK", 292, 0),
+            ewl_idx(2, "uid|1000|0", "", "TIME_TICK", 292, 600_000),
+            ewl_idx(3, "uid|1000|0", "-", "TIME_TICK", 292, 1_800_000),
+        ];
+        let report = derive(&recs, 0);
+        let findings = by_rule(&report, RULE_B2_KWL);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].observed["hold_msec"], AggNumber::Int(1_800_000));
+        assert_eq!(findings[0].observed["censored"], AggNumber::Int(0));
     }
 }

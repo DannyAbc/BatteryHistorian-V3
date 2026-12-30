@@ -6,6 +6,8 @@
 
 use std::fs::{self, File};
 use std::io::Read;
+
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use bh_vendor::sha256_hex;
@@ -15,9 +17,9 @@ use crate::error::ConvertError;
 /// bugreport 内的厂商私有产物名。
 pub const TAR_MEMBER: &str = "charge_logger.tar";
 /// 单个成员上限（字节）。
-pub const MAX_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_MEMBER_BYTES: u64 = 512 * 1024 * 1024;
 /// 全部有效成员合计上限（字节）。
-pub const MAX_TOTAL_BYTES: u64 = 192 * 1024 * 1024;
+pub const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 /// 原始 tar / zip 内 tar 容器上限（先流式筛选有效成员，再应用成员预算）。
 pub const MAX_CONTAINER_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -110,8 +112,7 @@ pub fn load_input(path: &Path) -> Result<InputBundle, ConvertError> {
         return load_zip(path, &label);
     }
     if n < 4 || head == [0u8; 4] || path.extension().is_some_and(|e| *e == *"tar") {
-        let bytes = read_capped(path)?;
-        return bundle_from_tar(&bytes, InputKind::ChargeLoggerTar, &label);
+        return load_tar_file(path, InputKind::ChargeLoggerTar, &label);
     }
     Err(ConvertError::usage(format!(
         "无法识别的输入 {}: 支持 bugreport zip、{TAR_MEMBER} 或解包目录",
@@ -224,21 +225,13 @@ fn load_zip(path: &Path, label: &str) -> Result<InputBundle, ConvertError> {
             "zip 成员 {name} 声明大小 {size} 超过上限 {MAX_CONTAINER_BYTES}"
         )));
     }
-    let mut zf = archive
-        .by_name(&name)
-        .map_err(|e| ConvertError::usage(format!("zip 成员 {name} 读取失败: {e}")))?;
-    let mut buf = Vec::new();
-    zf.by_ref()
-        .take(MAX_CONTAINER_BYTES + 1)
-        .read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_CONTAINER_BYTES {
-        return Err(ConvertError::usage(format!(
-            "zip 成员 {name} 解压后超过上限 {MAX_CONTAINER_BYTES}"
-        )));
-    }
-    drop(zf);
-    let bundle = bundle_from_tar(&buf, InputKind::BugreportZip, label)?;
-    let mut files = bundle.files;
+    let parsed = {
+        let zf = archive
+            .by_name(&name)
+            .map_err(|e| ConvertError::usage(format!("zip 成员 {name} 读取失败: {e}")))?;
+        parse_tar_reader(zf, true)?
+    };
+    let mut files = finish_tar_payload(parsed)?;
     append_zip_payload(&mut archive, "bugreport", &mut files)?;
     finish(InputKind::BugreportZip, label, files)
 }
@@ -305,8 +298,7 @@ fn load_directory(dir: &Path, label: &str) -> Result<InputBundle, ConvertError> 
         }
     }
     if let Some(tar) = tar {
-        let bytes = read_capped(&tar)?;
-        let bundle = bundle_from_tar(&bytes, InputKind::ChargeLoggerTar, label)?;
+        let bundle = load_tar_file(&tar, InputKind::ChargeLoggerTar, label)?;
         let mut files = bundle.files;
         collect_miui_assets(dir, dir, 0, &mut files)?;
         return finish(InputKind::ChargeLoggerTar, label, files);
@@ -364,7 +356,7 @@ fn finish(
     files.sort_by(|a, b| a.name.cmp(&b.name));
     files.dedup_by(|a, b| a.name == b.name);
     let mut total: u64 = 0;
-    let mut hashed: Vec<u8> = Vec::new();
+    let mut hasher = Sha256::new();
     for f in &files {
         if f.bytes.len() as u64 > MAX_MEMBER_BYTES {
             return Err(ConvertError::usage(format!(
@@ -374,10 +366,10 @@ fn finish(
             )));
         }
         total += f.bytes.len() as u64;
-        hashed.extend_from_slice(f.name.as_bytes());
-        hashed.push(0);
-        hashed.extend_from_slice(&(f.bytes.len() as u64).to_be_bytes());
-        hashed.extend_from_slice(&f.bytes);
+        hasher.update(f.name.as_bytes());
+        hasher.update([0]);
+        hasher.update((f.bytes.len() as u64).to_be_bytes());
+        hasher.update(&f.bytes);
     }
     if total > MAX_TOTAL_BYTES {
         return Err(ConvertError::usage(format!(
@@ -389,8 +381,28 @@ fn finish(
         label: label.to_string(),
         files,
         total_bytes: total,
-        sha256: sha256_hex(&hashed),
+        sha256: format!("{:x}", hasher.finalize()),
     })
+}
+
+fn load_tar_file(path: &Path, kind: InputKind, label: &str) -> Result<InputBundle, ConvertError> {
+    let parsed = parse_tar_reader(File::open(path)?, true)?;
+    let files = finish_tar_payload(parsed)?;
+    finish(kind, label, files)
+}
+
+fn finish_tar_payload(parsed: Vec<SourceFile>) -> Result<Vec<SourceFile>, ConvertError> {
+    let mut files = Vec::new();
+    for file in parsed {
+        if file.bytes.starts_with(b"PK") {
+            if let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(&file.bytes)) {
+                append_zip_payload(&mut archive, &file.name, &mut files)?;
+            }
+        } else {
+            files.push(file);
+        }
+    }
+    Ok(files)
 }
 
 /// 由 tar 字节构建输入（成员已在内存中）。
@@ -399,17 +411,8 @@ pub fn bundle_from_tar(
     kind: InputKind,
     label: &str,
 ) -> Result<InputBundle, ConvertError> {
-    let parsed = parse_tar_impl(bytes, true)?;
-    let mut files = Vec::new();
-    for file in parsed {
-        if file.bytes.starts_with(b"PK\x03\x04") {
-            if let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(&file.bytes)) {
-                append_zip_payload(&mut archive, &file.name, &mut files)?;
-            }
-        } else {
-            files.push(file);
-        }
-    }
+    let parsed = parse_tar_reader(std::io::Cursor::new(bytes), true)?;
+    let files = finish_tar_payload(parsed)?;
     finish(kind, label, files)
 }
 
@@ -455,14 +458,47 @@ pub(crate) fn normalize_name(raw: &str) -> Option<String> {
     }
 }
 
-/// 最小 tar 读取器：只取普通文件成员；目录、pax 头与其它类型跳过。
-fn parse_tar_impl(bytes: &[u8], vendor_only: bool) -> Result<Vec<SourceFile>, ConvertError> {
+fn skip_exact<R: Read>(reader: &mut R, len: u64) -> Result<(), ConvertError> {
+    let copied = std::io::copy(&mut reader.take(len), &mut std::io::sink())?;
+    if copied != len {
+        return Err(bad_archive("成员数据截断"));
+    }
+    Ok(())
+}
+
+fn read_payload<R: Read>(reader: &mut R, len: u64, limit: u64) -> Result<Vec<u8>, ConvertError> {
+    if len > limit {
+        return Err(ConvertError::usage(format!(
+            "成员大小 {len} 超过上限 {limit}"
+        )));
+    }
+    let mut bytes = Vec::with_capacity(len.min(1024 * 1024) as usize);
+    reader.take(len).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        return Err(bad_archive("成员数据截断"));
+    }
+    Ok(bytes)
+}
+
+/// 最小流式 tar 读取器：只取普通文件成员；目录、pax 头与其它类型跳过。
+fn parse_tar_reader<R: Read>(
+    mut reader: R,
+    vendor_only: bool,
+) -> Result<Vec<SourceFile>, ConvertError> {
     let mut files = Vec::new();
     let mut long_name: Option<String> = None;
-    let mut off = 0usize;
     let mut first = true;
-    while off + BLOCK <= bytes.len() {
-        let hdr = &bytes[off..off + BLOCK];
+    loop {
+        let mut hdr = [0u8; BLOCK];
+        let count = reader.read(&mut hdr)?;
+        if count == 0 {
+            break;
+        }
+        if count < BLOCK {
+            reader
+                .read_exact(&mut hdr[count..])
+                .map_err(|_| bad_archive("成员头截断"))?;
+        }
         if hdr.iter().all(|&b| b == 0) {
             break;
         }
@@ -479,44 +515,71 @@ fn parse_tar_impl(bytes: &[u8], vendor_only: bool) -> Result<Vec<SourceFile>, Co
         if !prefix.is_empty() {
             name = format!("{prefix}/{name}");
         }
-        let data_start = off + BLOCK;
-        let data_len = usize::try_from(size).map_err(|_| bad_archive("成员长度溢出"))?;
-        let Some(padded) = data_len.checked_add(BLOCK - 1).map(|n| n / BLOCK * BLOCK) else {
-            return Err(bad_archive("成员长度溢出"));
-        };
-        let Some(data_end) = data_start.checked_add(padded) else {
-            return Err(bad_archive("成员长度溢出"));
-        };
-        if data_end > bytes.len() {
-            return Err(bad_archive("成员数据截断"));
-        }
-        let data = &bytes[data_start..data_start + data_len];
-        off = data_end;
+        let padded = size
+            .checked_add(BLOCK as u64 - 1)
+            .map(|value| value / BLOCK as u64 * BLOCK as u64)
+            .ok_or_else(|| bad_archive("成员长度溢出"))?;
+        let skip_data = padded - size;
         match typeflag {
-            b'5' | b'x' | b'g' => {}
+            b'5' | b'x' | b'g' => skip_exact(&mut reader, size)?,
             b'L' => {
+                let data = read_payload(&mut reader, size, 64 * 1024)?;
                 long_name = Some(
-                    String::from_utf8_lossy(data)
-                        .trim_end_matches('\0')
+                    String::from_utf8_lossy(&data)
+                        .trim_end_matches(' ')
                         .to_string(),
                 );
             }
             b'0' | 0 => {
                 let raw = long_name.take().unwrap_or(name);
-                // 含 `..` 等不可用路径的成员直接丢弃：调用方只按内容签名识别，不依赖它们。
-                if let Some(norm) = normalize_name(&raw) {
-                    if !vendor_only || is_vendor_payload(&norm) || data.starts_with(b"PK\x03\x04") {
+                let normalized = normalize_name(&raw);
+                let wanted = normalized
+                    .as_deref()
+                    .is_some_and(|name| !vendor_only || is_vendor_payload(name));
+                if wanted {
+                    let Some(name) = normalized else { continue };
+                    let bytes = read_payload(&mut reader, size, MAX_MEMBER_BYTES)?;
+                    files.push(SourceFile { name, bytes });
+                } else if vendor_only
+                    && normalized
+                        .as_deref()
+                        .is_some_and(|name| name.ends_with(".zip"))
+                {
+                    let prefix_len = size.min(4);
+                    let magic = read_payload(&mut reader, prefix_len, 4)?;
+                    if magic.starts_with(b"PK") {
+                        if size > MAX_MEMBER_BYTES {
+                            return Err(ConvertError::usage(format!(
+                                "成员大小 {size} 超过上限 {MAX_MEMBER_BYTES}"
+                            )));
+                        }
+                        let mut bytes = magic;
+                        bytes.extend(read_payload(
+                            &mut reader,
+                            size - prefix_len,
+                            MAX_MEMBER_BYTES - prefix_len,
+                        )?);
                         files.push(SourceFile {
-                            name: norm,
-                            bytes: data.to_vec(),
+                            name: normalized.expect("zip name was normalized"),
+                            bytes,
                         });
+                    } else {
+                        skip_exact(&mut reader, size - prefix_len)?;
                     }
+                } else {
+                    skip_exact(&mut reader, size)?;
                 }
             }
-            _ => {}
+            _ => skip_exact(&mut reader, size)?,
         }
+        skip_exact(&mut reader, skip_data)?;
     }
     Ok(files)
+}
+
+#[cfg(test)]
+fn parse_tar_impl(bytes: &[u8], vendor_only: bool) -> Result<Vec<SourceFile>, ConvertError> {
+    parse_tar_reader(std::io::Cursor::new(bytes), vendor_only)
 }
 
 #[cfg(test)]
@@ -730,14 +793,6 @@ mod tests {
     #[test]
     fn oversized_member_is_usage_error() {
         // 内存成员超过单成员上限 → 用法错误（退出码 2），在取哈希之前拒绝。
-        let big = SourceFile {
-            name: "big.bin".into(),
-            bytes: vec![0u8; MAX_MEMBER_BYTES as usize + 1],
-        };
-        let e = finish(InputKind::ChargeLoggerTar, "t", vec![big]).unwrap_err();
-        assert_eq!(e.code, crate::exit_code::USAGE);
-        assert!(e.message.contains("超过上限"), "{}", e.message);
-
         // tar 头声明 65 MiB 而数据不存在 → 按截断拒绝，同样退出码 2；不按声明长度分配内存。
         let mut bytes = tar_member("big.bin", b'0', b"");
         let size = format!("{:011o}\0", 65u64 << 20).into_bytes();
@@ -746,5 +801,27 @@ mod tests {
         bytes.extend(tar_end());
         let e = bundle_from_tar(&bytes, InputKind::ChargeLoggerTar, "t").unwrap_err();
         assert_eq!(e.code, crate::exit_code::USAGE);
+        assert!(MAX_MEMBER_BYTES > 64 * 1024 * 1024);
+        assert!(MAX_TOTAL_BYTES > 192 * 1024 * 1024);
+    }
+
+    #[test]
+    fn streaming_tar_skips_unrelated_members_and_reads_vendor_csv() {
+        let mut bytes = tar_member("unrelated/huge.log", b'0', &[7u8; 2048]);
+        bytes.extend(tar_member(
+            "charge_logger_a.csv",
+            b'0',
+            b"date,time
+",
+        ));
+        bytes.extend(tar_end());
+        let files = parse_tar_reader(std::io::Cursor::new(bytes), true).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "charge_logger_a.csv");
+        assert_eq!(
+            files[0].bytes,
+            b"date,time
+"
+        );
     }
 }

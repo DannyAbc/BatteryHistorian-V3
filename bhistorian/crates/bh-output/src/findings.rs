@@ -28,7 +28,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::rule_config::FindingsRuleConfig;
-use crate::{summary_window, OutputError, SummaryWindow};
+use crate::{analysis_window, OutputError, SummaryWindow};
 
 /// 契约版本（findings/v1）。
 pub const FINDINGS_SCHEMA_VERSION: &str = "findings/v1";
@@ -402,7 +402,7 @@ pub fn derive_findings_with_config_and_limit(
     config: &FindingsRuleConfig,
     max_findings: usize,
 ) -> FindingsReport {
-    let window = summary_window(records);
+    let window = analysis_window(records);
     let mut findings: Vec<Finding> = Vec::new();
     let mut skipped: Vec<SkippedRule> = Vec::new();
 
@@ -753,7 +753,7 @@ pub fn derive_findings_with_config_and_limit(
             record_count: records.len() as u64,
         },
         window,
-        window_kind: Some(crate::summary_window_kind(records).to_string()),
+        window_kind: Some(crate::analysis_window_kind(records).to_string()),
         discharge_window: crate::discharge_window(records),
         rules: rule_decls(config),
         findings,

@@ -18,8 +18,8 @@ pub mod wakeupreason;
 
 pub use notice::{CheckinNotice, CheckinNoticeCollector, CheckinNoticeKind, CheckinNoticeTotals};
 pub use parse::{
-    parse_checkin_text, user_activity_name, CheckinParseContext, CheckinParseOutput, CheckinStats,
-    TypeStat,
+    parse_checkin_text, scrub_job_name, user_activity_name, CheckinParseContext,
+    CheckinParseOutput, CheckinStats, TypeStat,
 };
 pub use projection::{
     project_job_pairs, project_records, projection_coverage, JobPairProjection, ProjectionContext,

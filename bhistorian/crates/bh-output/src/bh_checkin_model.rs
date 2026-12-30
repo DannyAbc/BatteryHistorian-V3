@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use bh_checkin::scrub_job_name;
 use bh_domain::entity::app_id as domain_app_id;
 use bh_history::uidmap::{group_name, guess_package, known_uid, package_uid_group_name};
 use bh_history::{scrub_pii, PackageInfo};
@@ -1613,7 +1614,7 @@ fn parse_app_scheduled_job(tokens: &[&str], app: &mut BhApp) {
     let mut j = fill!(lv, AppScheduledJob, {
         s name, f total_time_msec, f count, i64 background_time_msec, i32 background_count,
     });
-    j.name = scrub_pii(&j.name);
+    j.name = scrub_job_name(&j.name);
     if let Some(x) = app.scheduled_job.iter_mut().find(|x| x.name == j.name) {
         x.total_time_msec += j.total_time_msec;
         x.count += j.count;
@@ -3135,5 +3136,14 @@ mod tests {
             assert_eq!(v.display_name, v.raw_name);
             assert_eq!(v.title, "");
         }
+    }
+    #[test]
+    fn scheduled_job_scrub_preserves_workmanager_tag_and_redacts_email() {
+        let mut app = BhApp::default();
+        let tag = "#DailyWorker#@com.android.providers.media.module/com.example.DailyWorker";
+        parse_app_scheduled_job(&[tag, "1", "1", "0", "0"], &mut app);
+        parse_app_scheduled_job(&["person@example.com", "1", "1", "0", "0"], &mut app);
+        assert_eq!(app.scheduled_job[0].name, tag);
+        assert_eq!(app.scheduled_job[1].name, "XXX@example.com");
     }
 }

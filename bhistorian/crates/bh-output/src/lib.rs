@@ -113,8 +113,9 @@ pub use aggregated_wakelock::{
     AWL_NOTE, AWL_SOURCE_MODE,
 };
 pub use ai_context::{
-    build_ai_context, build_ai_context_with_job_pairs, build_ai_context_with_views,
-    build_ai_context_with_views_and_job_limit, AiContext, AI_CONTEXT_MAX_BYTES,
+    apply_vendor_current_audit, build_ai_context, build_ai_context_with_job_pairs,
+    build_ai_context_with_views, build_ai_context_with_views_and_job_limit,
+    build_ai_context_with_views_and_job_limit_and_vendor_window, AiContext, AI_CONTEXT_MAX_BYTES,
     AI_CONTEXT_SCHEMA_VERSION,
 };
 pub use attribution::{
@@ -627,24 +628,65 @@ pub fn summary_window_kind(records: &[StandardRecord]) -> &'static str {
     }
 }
 
-pub fn discharge_window(records: &[StandardRecord]) -> Option<DischargeWindow> {
-    let record = records
+fn battery_realtime_ms(records: &[StandardRecord]) -> Option<i64> {
+    let value = records
         .iter()
-        .find(|r| r.order_key.metric_name == "battery.time")?;
-    let duration_ms = match record.values.get("battery_realtime_msec") {
-        Some(bh_record::RecordValue::Int(value)) if *value > 0 => *value,
-        Some(bh_record::RecordValue::Float(value))
-            if value.is_finite() && *value > 0.0 && *value <= i64::MAX as f64 =>
+        .find(|r| r.order_key.metric_name == "battery.time")?
+        .values
+        .get("battery_realtime_msec")?;
+    match value {
+        bh_record::RecordValue::Int(value) if *value > 0 => Some(*value),
+        bh_record::RecordValue::Float(value)
+            if value.is_finite() && *value >= 1.0 && *value <= i64::MAX as f64 =>
         {
-            *value as i64
+            Some(*value as i64)
         }
-        _ => return None,
-    };
+        _ => None,
+    }
+}
+
+pub fn discharge_window(records: &[StandardRecord]) -> Option<DischargeWindow> {
+    let duration_ms = battery_realtime_ms(records)?;
     Some(DischargeWindow {
         kind: "battery_realtime_since_charged".to_string(),
         duration_ms,
         source_field: "battery.time.battery_realtime_msec".to_string(),
     })
+}
+
+pub fn analysis_window(records: &[StandardRecord]) -> SummaryWindow {
+    let Some(record) = records
+        .iter()
+        .find(|r| r.order_key.metric_name == "battery.time")
+    else {
+        return summary_window(records);
+    };
+    let Some(start) = record.time else {
+        return summary_window(records);
+    };
+    let Some(duration_us) = battery_realtime_ms(records).and_then(|ms| ms.checked_mul(1000)) else {
+        return summary_window(records);
+    };
+    let Some(end) = start.value_us.checked_add(duration_us) else {
+        return summary_window(records);
+    };
+    SummaryWindow {
+        from: Some(start.value_us),
+        to: Some(end),
+        axis: Some(clock_tag(start.clock).to_string()),
+    }
+}
+
+pub fn analysis_window_kind(records: &[StandardRecord]) -> &'static str {
+    if records.iter().any(|r| {
+        r.order_key.metric_name == "battery.time"
+            && r.time.is_some()
+            && battery_realtime_ms(records).is_some()
+    }) {
+        "battery_realtime_since_charged"
+    } else {
+        summary_window_kind(records)
+    }
 }
 
 /// 从规范记录派生观测窗口（确定性；不依赖当前时间）。

@@ -1118,47 +1118,21 @@ pub fn read_checkin_entry_bytes(
     })
 }
 
-/// Read only the HISTORY body while preserving the complete main-report source hash.
+/// Read history records from CHECKIN BATTERYSTATS while preserving the complete main-report source hash.
 pub fn read_history_entry_bytes(
     path: &Path,
     budget: &SourceBudget,
 ) -> Result<CheckinEntryBytes, SourceError> {
-    if let Some(entry) = read_declared_zip_section(path, budget, "HISTORY")? {
-        return Ok(entry);
+    let entry = read_checkin_entry_bytes(path, budget)?;
+    if !entry.is_bare
+        && !entry.bytes.windows(4).any(|window| window == b"9,h,")
+        && !entry.bytes.windows(6).any(|window| window == b"9,hsp,")
+    {
+        return Err(SourceError::UnsupportedFormat {
+            detail: "bug report CHECKIN BATTERYSTATS section has no history records".into(),
+        });
     }
-    let main = read_main_entry_bytes(path, budget)?;
-    let scan = scan_reader(main.bytes.as_slice(), budget)?;
-    if scan.features.is_bug_report() {
-        if let Some(section) = scan.sections.find_containing("HISTORY") {
-            let (start, end) = (
-                section.body_start_byte as usize,
-                section.body_end_byte as usize,
-            );
-            let mut bytes = main.bytes[start..end].to_vec();
-            if !bytes.windows(6).any(|window| window == b",vers,") {
-                if let Some(vers_line) = scan.vers_line {
-                    let mut with_version = vers_line.into_bytes();
-                    with_version.push(b'\n');
-                    with_version.extend_from_slice(&bytes);
-                    bytes = with_version;
-                }
-            }
-            return Ok(CheckinEntryBytes {
-                name: main.name,
-                bytes,
-                sha256: main.sha256,
-                meta: scan.meta,
-                is_bare: false,
-            });
-        }
-    }
-    Ok(CheckinEntryBytes {
-        name: main.name,
-        bytes: main.bytes,
-        sha256: main.sha256,
-        meta: scan.meta,
-        is_bare: true,
-    })
+    Ok(entry)
 }
 
 fn read_declared_zip_section(
@@ -2363,6 +2337,85 @@ some dump content\n";
         assert_eq!(sniff_kind(b"PK\x03\x04rest").unwrap(), ContainerKind::Zip);
         assert_eq!(sniff_kind(b"text content").unwrap(), ContainerKind::Text);
         assert!(sniff_kind(&[0x00, 0x01, 0x02]).is_err());
+    }
+
+    fn history_temp_file(tag: &str, text: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bh-history-input-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.txt");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn make_history_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let opts: zip::write::SimpleFileOptions = Default::default();
+            for (name, content) in files {
+                writer.start_file(*name, opts).unwrap();
+                writer.write_all(content).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    const HISTORY_REPORT: &str = "== dumpstate: 2026-07-19 02:25:41\n\
+[persist.sys.timezone]: [Asia/Shanghai]\n\
+Build fingerprint: 'google/example/example:15/TEST/1:user/release-keys'\n\
+------ PERFLOCK HISTORY (/proc/perflock_records) ------\n\
+------ CHECKIN BATTERYSTATS (dumpsys batterystats --checkin) ------\n\
+9,0,i,vers,35,200,X,Y\n\
+9,hsp,1,1000,\"example\"\n\
+9,h,0:RESET:TIME:1000\n\
+9,h,5,+Ewl=1\n\
+------ SECTION DUMPSYS ------\n\
+trailer\n";
+
+    #[test]
+    fn history_uses_checkin_body_and_device_timezone_instead_of_early_history_section() {
+        let path = history_temp_file("checkin", HISTORY_REPORT);
+        let entry = read_history_entry_bytes(&path, &SourceBudget::default()).unwrap();
+        let body = String::from_utf8_lossy(&entry.bytes);
+        assert!(body.contains("9,hsp,1,1000"));
+        assert!(body.contains("9,h,5,+Ewl=1"));
+        assert!(!body.contains("PERFLOCK HISTORY"));
+        assert_eq!(entry.meta.timezone.as_deref(), Some("Asia/Shanghai"));
+        assert!(!entry.is_bare);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn history_declared_zip_uses_nested_checkin_body() {
+        let path = history_temp_file("zip", HISTORY_REPORT);
+        let zip = make_history_zip(&[
+            ("version.txt", b"2.0\n"),
+            ("main_entry.txt", b"nested/main.txt\n"),
+            ("nested/main.txt", HISTORY_REPORT.as_bytes()),
+        ]);
+        std::fs::write(&path, zip).unwrap();
+        let entry = read_history_entry_bytes(&path, &SourceBudget::default()).unwrap();
+        let body = String::from_utf8_lossy(&entry.bytes);
+        assert!(body.contains("9,hsp,1,1000"));
+        assert!(body.contains("9,h,5,+Ewl=1"));
+        assert_eq!(entry.name, "nested/main.txt");
+        assert_eq!(entry.meta.timezone.as_deref(), Some("Asia/Shanghai"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn complete_report_without_history_records_is_an_error() {
+        let text = HISTORY_REPORT
+            .replace("9,hsp,1,1000,\"example\"\n", "")
+            .replace("9,h,0:RESET:TIME:1000\n", "")
+            .replace("9,h,5,+Ewl=1\n", "");
+        let path = history_temp_file("empty", &text);
+        let err = read_history_entry_bytes(&path, &SourceBudget::default()).unwrap_err();
+        assert_eq!(err.code(), "UNSUPPORTED_FORMAT");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
 

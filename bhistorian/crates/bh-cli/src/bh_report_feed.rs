@@ -30,7 +30,11 @@ pub fn build_bh_report_data(
         upm,
         false,
     );
-    let (history, system) = if let Some(presentation) = presentation {
+    let has_checkin_stats = model.system.battery.is_some()
+        || model.system.misc.is_some()
+        || model.system.power_use_summary.is_some()
+        || !model.apps.is_empty();
+    let (history, mut system) = if let Some(presentation) = presentation {
         let timezone = presentation
             .display_timezone
             .as_deref()
@@ -47,12 +51,21 @@ pub fn build_bh_report_data(
             build_system_data(&model, true),
         )
     };
+    if !has_checkin_stats {
+        system.realtime_text = "N/A".to_string();
+        system.sections.clear();
+        system.sidebar.clear();
+    }
     let app = build_app_data(&model);
     BhReportData {
         system,
         history,
         app,
-        notes: Vec::new(),
+        notes: if has_checkin_stats {
+            Vec::new()
+        } else {
+            vec!["CHECKIN aggregate statistics unavailable; values are not evaluated".to_string()]
+        },
     }
 }
 
@@ -92,5 +105,20 @@ mod tests {
             go_time_string_in_zone(1_234, chrono_tz::UTC),
             "1970-01-01 00:00:01.234 +0000 UTC"
         );
+    }
+    #[test]
+    fn history_only_input_does_not_fabricate_checkin_aggregates() {
+        let upm = bh_history::PackageUIDMapping::default();
+        let report = super::build_bh_report_data(
+            "9,0,i,vers,35,200,X,Y\n9,h,0:RESET:TIME:1000\n",
+            &[],
+            &upm,
+            Some("Asia/Shanghai"),
+            None,
+        );
+        assert_eq!(report.system.realtime_text, "N/A");
+        assert!(report.system.sections.is_empty());
+        assert!(report.app.apps.is_empty());
+        assert_eq!(report.notes.len(), 1);
     }
 }

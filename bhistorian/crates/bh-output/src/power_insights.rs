@@ -213,6 +213,7 @@ pub struct CrossGapRef {
     pub span_text: String,
     pub delta_text: String,
     pub source_label: String,
+    pub exclusion_reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -4199,6 +4200,19 @@ pub fn build_power_insights(
                         format!("端点积分差 {} mAh", format_grouped_dec(diff, 1, 0))
                     },
                     source_label: pc.tag.clone(),
+                    exclusion_reason: {
+                        let charge_us = charging_iv
+                            .iter()
+                            .map(|iv| overlap_us(iv.0, iv.1, g.from_us, g.to_us))
+                            .sum::<i64>();
+                        if charge_us > 0 {
+                            "包含充电段，端点净变化不能作为纯放电排名".to_string()
+                        } else if g.reason.contains("采样间隔") {
+                            "采样间隔超过自适应阈值，缺少连续放电判定依据".to_string()
+                        } else {
+                            "数据源声明的采样缺口/覆盖不足".to_string()
+                        }
+                    },
                 });
             }
         }

@@ -84,7 +84,7 @@
 //!   parseAppScheduledJob 1681-1710）：`<name>,<数值列…>` 变长按位布局
 //!   （kwl 5 / wr 3 / wua 2 / sy·jb 5），BH 的 repeated 归并/累加在投影层；
 //!   kwl/wr entity 恒空串（system 级），wua/sy/jb 取行 uid 归属；name 恒
-//!   Str（wua/sy/jb 先 ScrubPII 再入值，与 pb 对齐；kwl/wr 不 scrub）；
+//!   Str（wua/sy 先 ScrubPII，jb 走保留 WorkManager 标签的专用脱敏；kwl/wr 不 scrub）；
 //!   数值列走 parse_field（Int/Float 保真/Str+NonNumericField），短行不补值、
 //!   无 MissingColumns（变长按位），>期望列 ExtraColumnsIgnored 只消费前
 //!   expected；raw 不设版本门（五分支均无 vers 检查），position=Some(line_no)
@@ -2370,6 +2370,25 @@ pub(crate) fn scrub_pii(input: &str) -> String {
     input.to_string()
 }
 
+pub fn scrub_job_name(input: &str) -> String {
+    let trimmed = input.trim();
+    if let Some(separator) = trimmed.find("#@") {
+        let tag = &trimmed[1..separator];
+        let target = &trimmed[separator + 2..];
+        if trimmed.starts_with('#')
+            && !tag.is_empty()
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+            && !target.is_empty()
+            && !trimmed.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            return trimmed.to_string();
+        }
+    }
+    scrub_pii(input)
+}
+
 /// name 键控五类的 raw 行（旧 BH parseSystemKernelWakelock/parseSystemWakeupReason/
 /// parseAppWakeupAlarm/parseAppSync/parseAppScheduledJob 各自 append 进
 /// repeated 子消息；累加/取最大在投影层）。变长按位布局：短行已给槽位产键、
@@ -2403,7 +2422,9 @@ fn build_keyed_category(
     for (i, token) in payload[..consume].iter().enumerate() {
         let field = fields[i];
         if field == "name" {
-            let name = if scrub {
+            let name = if tag == "jb" {
+                scrub_job_name(token)
+            } else if scrub {
                 scrub_pii(token)
             } else {
                 token.to_string()
@@ -6377,6 +6398,14 @@ mod keyed_raw {
         for (input, want) in cases {
             assert_eq!(scrub_pii(input), want, "ScrubPII({input:?})");
         }
+    }
+
+    #[test]
+    fn job_scrub_preserves_workmanager_tags_and_redacts_emails() {
+        let tag = "#DailyWorker#@com.android.providers.media.module/com.example.DailyWorker";
+        assert_eq!(scrub_job_name(tag), tag);
+        assert_eq!(scrub_job_name("person@example.com"), "XXX@example.com");
+        assert_eq!(scrub_job_name(" #bad tag#@example.com "), "XXX@example.com");
     }
 
     /// App 三类 raw name 为 ScrubPII 后值（与 pb 对齐）；kwl/wr 不 scrub。

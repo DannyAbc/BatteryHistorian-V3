@@ -1022,6 +1022,28 @@
         "status"
       ],
       "properties": {
+        "charging_mean_ma": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "charging_median_ma": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "charging_sample_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "coverage_ratio": {
           "type": [
             "number",
@@ -1058,6 +1080,12 @@
           ],
           "format": "double"
         },
+        "peak_windows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AiVendorCurrentWindow"
+          }
+        },
         "sample_count": {
           "type": "integer",
           "format": "uint64",
@@ -1072,6 +1100,108 @@
             "null"
           ],
           "format": "double"
+        },
+        "window_end_us": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "window_selection": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "window_start_us": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AiVendorCurrentWindow": {
+      "type": "object",
+      "required": [
+        "charging_sample_count",
+        "discharge_sample_count",
+        "from_us",
+        "sample_count",
+        "selection",
+        "to_us"
+      ],
+      "properties": {
+        "charging_mean_ma": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "charging_median_ma": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "charging_sample_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "discharge_mean_ma": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "discharge_median_ma": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "discharge_sample_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "from_us": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "max_discharge_ma": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "min_discharge_ma": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "sample_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "selection": {
+          "type": "string"
+        },
+        "to_us": {
+          "type": "integer",
+          "format": "int64"
         }
       },
       "additionalProperties": false
@@ -1093,6 +1223,34 @@
         "unit"
       ],
       "properties": {
+        "charging_mean_value": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "charging_median_value": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "discharging_mean_value": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "discharging_median_value": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "first_t_us": {
           "type": "integer",
           "format": "int64"
@@ -1135,6 +1293,12 @@
         },
         "sampled": {
           "type": "boolean"
+        },
+        "stats_scope": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "unit": {
           "type": "string"

@@ -84,8 +84,7 @@
 //!   parseAppScheduledJob）→ records/v1 新投影（system.kernel_wakelock/
 //!   system.wakeup_reason/app.sync/app.scheduled_job/app.wakeup_alarm）在已登记
 //!   report_version 11..36 输出：kwl 同名合并（time/count Float 累加、
-//!   current/max Int 取最大，-1 哨兵原样），每 name 一条、entity 空串、
-//!   path=system.kernel_wakelock[<name>]；wr **不合并**，每行一条、按 wire
+//!   current/max Int 取最大，-1 哨兵原样），每 name 一条、//!   entity=kernel_wakelock|<name>、path=system.kernel_wakelock[<name>]；wr **不合并**，每行一条、按 wire
 //!   append 序下标进 path（system.wakeup_reason[i]），values=name Str +
 //!   time/count Float；wua/sy/jb 同 uid 同名合并（sy/jb total_time_msec/
 //!   count Float 累加、background_time_msec/background_count Int 累加；
@@ -415,7 +414,7 @@ const STEP_ENUM_DEFAULTS: [&str; 3] = ["MIXED", "MIXED", "NO_DATA"];
 /// 三枚举槽位值键（槽位 2..4，与 STEP_ENUM_DEFAULTS 同序）。
 const STEP_ENUM_FIELDS: [&str; 3] = ["display_state", "power_save_mode", "idle_mode"];
 
-/// kwl/wr 两类的 records/v1 metric（System 级，entity 恒空串）。
+/// kwl/wr 两类的 records/v1 metric（System 级；kwl 实体含锁名）。
 const KERNEL_WAKELOCK_METRIC: &str = "system.kernel_wakelock";
 const WAKEUP_REASON_METRIC: &str = "system.wakeup_reason";
 
@@ -849,13 +848,9 @@ pub fn project_records(
         .and_then(|b| b.get("start_clock_time_msec"))
         .and_then(val_int)
         .unwrap_or(0);
-    let time_us = start_clock_ms.wrapping_mul(1000);
-    let time = Some(TimePoint::new(
-        Clock::WallClock,
-        time_us,
-        SegmentId(0),
-        TimeQuality::Exact,
-    ));
+    let time = start_clock_ms
+        .checked_mul(1000)
+        .map(|time_us| TimePoint::new(Clock::WallClock, time_us, SegmentId(0), TimeQuality::Exact));
 
     // ── scope：extractCSV 只保留 l 类行 + Go 零值枚举 → 恒 SINCE_CHARGED ──
     let scope = AggregationScope::since_charged();
@@ -1247,8 +1242,7 @@ pub fn project_records(
     //    五类 raw → records/v1 新投影，report_version 11..36；raw 层无
     //    版本门，本 gate 是唯一版本边界）。口径：
     //    · kwl：同名合并（time/count Float 累加、current/max Int 取最大，
-    //      -1 哨兵原样保留），每 name 一条、entity 空串、
-    //      path=system.kernel_wakelock[<name>]；
+    //      -1 哨兵原样保留），每 name 一条、    //      entity=kernel_wakelock|<name>、path=system.kernel_wakelock[<name>]；
     //    · wr：**不合并**（BH 每行 append），每行一条、wire append 序下标 i
     //      进 path（system.wakeup_reason[i]，不反序），values=name Str +
     //      time/count Float；
@@ -1305,7 +1299,7 @@ pub fn project_records(
             records.push(build_projected(
                 ctx,
                 RecordKind::Aggregate,
-                "",
+                &format!("kernel_wakelock|{name}"),
                 KERNEL_WAKELOCK_METRIC,
                 out,
                 &[("path", &format!("{KERNEL_WAKELOCK_METRIC}[{name}]"))],
@@ -1661,7 +1655,7 @@ pub fn project_records(
             records.push(build_projected(
                 ctx,
                 RecordKind::Aggregate,
-                &format!("package|{pkg}|{uid}"),
+                &format!("package|{pkg}|{uid}|{name}"),
                 "app.wakelock",
                 values,
                 &[
@@ -2559,7 +2553,7 @@ pub fn project_job_pairs(
     let mut canon: BTreeMap<(i64, String), CanonAcc> = BTreeMap::new();
     for ((uid, raw_name), acc) in &jbc_raw {
         let c = canon
-            .entry((*uid, crate::parse::scrub_pii(raw_name)))
+            .entry((*uid, crate::parse::scrub_job_name(raw_name)))
             .or_default();
         c.observed += 1;
         if acc.mismatch {
@@ -2762,7 +2756,37 @@ mod tests {
             .unwrap_or_else(|| panic!("missing record {name}"))
     }
 
-    /// 投影口径回归（synthetic 结构，规则来自 projector/frozen 源码）：
+    #[test]
+    fn wakelock_entities_include_the_lock_name() {
+        let text = "9,0,i,vers,21,21,21\n\
+9,0,i,uid,10001,com.example.app\n\
+9,10001,l,wl,first,f,1,2,0,0,0,p,3,4,0,0,0,w,5,6,0,0,0\n\
+9,10001,l,wl,second,f,2,3,0,0,0,p,4,5,0,0,0,w,6,7,0,0,0\n\
+9,0,l,kwl,alpha,1,2,0,0\n\
+9,0,l,kwl,beta,2,3,0,0\n";
+        let records = project(text);
+        let app: Vec<_> = records
+            .iter()
+            .filter(|r| r.order_key.metric_name == "app.wakelock")
+            .collect();
+        assert_eq!(app.len(), 2);
+        assert_eq!(
+            app[0].order_key.entity_key.0,
+            "package|com.example.app|10001|first"
+        );
+        assert_eq!(
+            app[1].order_key.entity_key.0,
+            "package|com.example.app|10001|second"
+        );
+        let kernel: Vec<_> = records
+            .iter()
+            .filter(|r| r.order_key.metric_name == KERNEL_WAKELOCK_METRIC)
+            .collect();
+        assert_eq!(kernel.len(), 2);
+        assert_eq!(kernel[0].order_key.entity_key.0, "kernel_wakelock|alpha");
+        assert_eq!(kernel[1].order_key.entity_key.0, "kernel_wakelock|beta");
+    }
+
     /// 7 条记录、指标/值/warnings/实体/时间/身份语义全部按投影规则。
     #[test]
     fn projects_synthetic_structure_per_projector_semantics() {
@@ -3732,7 +3756,7 @@ mod st_wl_projection {
         );
         let wl = metric(&recs, "app.wakelock");
         assert_eq!(wl.order_key.record_kind, RecordKind::Aggregate);
-        assert_eq!(wl.order_key.entity_key.0, "package|com.example.app|10001");
+        assert_eq!(wl.order_key.entity_key.0, "package|com.example.app|10001|W");
         assert_eq!(
             wl.values.get("full_time_msec"),
             Some(&RecordValue::Float(13.0))
@@ -6631,7 +6655,7 @@ mod keyed_projection {
     }
 
     /// kwl：同名 time/count Float 累加、current/max Int 取最大（-1 哨兵
-    /// 原样），每 name 一条、entity 空串、path 带 name；不同 name 各自成条。
+    /// 原样），每 name 一条、entity=kernel_wakelock|name、path 带 name；不同 name 各自成条。
     #[test]
     fn keyed_projection_kwl_merge_sum_max() {
         let recs = project(
@@ -6647,7 +6671,7 @@ mod keyed_projection {
         assert_eq!(kwls.len(), 2, "同名合并、异名各自一条");
         let foo = by_path(
             &recs,
-            "",
+            "kernel_wakelock|PowerManagerService.WakeLocks",
             KERNEL_WAKELOCK_METRIC,
             "system.kernel_wakelock[PowerManagerService.WakeLocks]",
         );
@@ -6659,11 +6683,14 @@ mod keyed_projection {
             "取最大"
         );
         assert_eq!(foo.values.get("max_duration_msec"), Some(&i(20)));
-        assert_eq!(foo.order_key.entity_key.0, "");
+        assert_eq!(
+            foo.order_key.entity_key.0,
+            "kernel_wakelock|PowerManagerService.WakeLocks"
+        );
         assert_eq!(foo.values.len(), 5);
         let radio = by_path(
             &recs,
-            "",
+            "kernel_wakelock|radio-interface",
             KERNEL_WAKELOCK_METRIC,
             "system.kernel_wakelock[radio-interface]",
         );
@@ -6849,7 +6876,7 @@ mod keyed_projection {
         );
         let kwl = by_path(
             &recs,
-            "",
+            "kernel_wakelock|foo",
             KERNEL_WAKELOCK_METRIC,
             "system.kernel_wakelock[foo]",
         );

@@ -16,7 +16,7 @@ use bh_store::CaseReader;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{summary_window, OutputError, SummaryWindow};
+use crate::{analysis_window, OutputError, SummaryWindow};
 
 /// 契约版本（ai-context/v1）。
 pub const AI_CONTEXT_SCHEMA_VERSION: &str = "ai-context/v1";
@@ -104,6 +104,23 @@ pub struct OmittedInfo {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct AiVendorCurrentWindow {
+    pub selection: String,
+    pub from_us: i64,
+    pub to_us: i64,
+    pub sample_count: u64,
+    pub discharge_sample_count: u64,
+    pub charging_sample_count: u64,
+    pub discharge_mean_ma: Option<f64>,
+    pub discharge_median_ma: Option<f64>,
+    pub charging_mean_ma: Option<f64>,
+    pub charging_median_ma: Option<f64>,
+    pub min_discharge_ma: Option<f64>,
+    pub max_discharge_ma: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AiVendorCurrentAudit {
     pub metric_name: String,
     pub status: String,
@@ -114,9 +131,25 @@ pub struct AiVendorCurrentAudit {
     pub mean_ma: Option<f64>,
     pub model_average_ma: Option<f64>,
     pub vendor_to_model_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_selection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_start_us: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_end_us: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charging_sample_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charging_mean_ma: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charging_median_ma: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peak_windows: Vec<AiVendorCurrentWindow>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub type PowerFacts = AiPowerFacts;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AiPowerFacts {
     pub model_total_mah: Option<f64>,
@@ -222,6 +255,16 @@ pub struct AiVendorSeries {
     pub max_value: i64,
     pub mean_value: f64,
     pub median_value: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discharging_mean_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discharging_median_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charging_mean_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charging_median_value: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -231,6 +274,111 @@ pub struct AiVendorSummary {
     pub calibrated: bool,
     pub vendor_id: String,
     pub series: Vec<AiVendorSeries>,
+}
+
+fn mean_and_median(values: &mut Vec<f64>) -> (Option<f64>, Option<f64>) {
+    if values.is_empty() {
+        return (None, None);
+    }
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    let median = if values.len() % 2 == 0 {
+        (values[mid - 1] + values[mid]) / 2.0
+    } else {
+        values[mid]
+    };
+    (Some(mean), Some(median))
+}
+
+fn current_stats(
+    samples: &[bh_vendor::VendorSample],
+    scale: f64,
+    selection: &str,
+    from_us: i64,
+    to_us: i64,
+) -> AiVendorCurrentWindow {
+    let mut discharge: Vec<f64> = samples
+        .iter()
+        .filter(|sample| sample.value > 0)
+        .map(|sample| sample.value as f64 * scale)
+        .collect();
+    let mut charging: Vec<f64> = samples
+        .iter()
+        .filter(|sample| sample.value < 0)
+        .map(|sample| -(sample.value as f64) * scale)
+        .collect();
+    let min_discharge = discharge.iter().copied().reduce(f64::min);
+    let max_discharge = discharge.iter().copied().reduce(f64::max);
+    let (discharge_mean_ma, discharge_median_ma) = mean_and_median(&mut discharge);
+    let (charging_mean_ma, charging_median_ma) = mean_and_median(&mut charging);
+    AiVendorCurrentWindow {
+        selection: selection.to_string(),
+        from_us,
+        to_us,
+        sample_count: samples.len() as u64,
+        discharge_sample_count: discharge.len() as u64,
+        charging_sample_count: charging.len() as u64,
+        discharge_mean_ma,
+        discharge_median_ma,
+        charging_mean_ma,
+        charging_median_ma,
+        min_discharge_ma: min_discharge,
+        max_discharge_ma: max_discharge,
+    }
+}
+
+fn peak_current_windows(series: &bh_vendor::VendorSeries) -> Vec<AiVendorCurrentWindow> {
+    const SPAN_US: i64 = 3_600_000_000;
+    let scale = if series.unit == "uA" { 0.001 } else { 1.0 };
+    let samples = &series.samples;
+    let Some(first) = samples.first() else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    for end in 0..samples.len() {
+        let to = samples[end].t;
+        if to < first.t + SPAN_US {
+            continue;
+        }
+        let from = to - SPAN_US;
+        let start = samples.partition_point(|sample| sample.t < from);
+        let stats = current_stats(
+            &samples[start..=end],
+            scale,
+            "automatic_peak_discharge",
+            from,
+            to,
+        );
+        if stats.discharge_sample_count >= 2 {
+            candidates.push(stats);
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.discharge_mean_ma
+            .unwrap_or(0.0)
+            .total_cmp(&a.discharge_mean_ma.unwrap_or(0.0))
+            .then_with(|| {
+                b.discharge_median_ma
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.discharge_median_ma.unwrap_or(0.0))
+            })
+            .then_with(|| b.to_us.cmp(&a.to_us))
+    });
+    let mut selected: Vec<AiVendorCurrentWindow> = Vec::new();
+    for candidate in candidates {
+        if selected
+            .iter()
+            .any(|window| candidate.from_us < window.to_us && candidate.to_us > window.from_us)
+        {
+            continue;
+        }
+        selected.push(candidate);
+        if selected.len() == 3 {
+            break;
+        }
+    }
+    selected
 }
 
 fn vendor_summary(ingest: &bh_vendor::VendorIngest) -> AiVendorSummary {
@@ -276,6 +424,32 @@ fn vendor_summary(ingest: &bh_vendor::VendorIngest) -> AiVendorSummary {
                 } else {
                     values[sample_count / 2] as f64
                 };
+                let is_current =
+                    s.metric_name == bh_vendor::VENDOR_CURRENT_CHARGING_NEGATIVE_METRIC;
+                let (discharging_mean_value, discharging_median_value) = is_current
+                    .then(|| {
+                        mean_and_median(
+                            &mut s
+                                .samples
+                                .iter()
+                                .filter(|sample| sample.value > 0)
+                                .map(|sample| sample.value as f64)
+                                .collect(),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                let (charging_mean_value, charging_median_value) = is_current
+                    .then(|| {
+                        mean_and_median(
+                            &mut s
+                                .samples
+                                .iter()
+                                .filter(|sample| sample.value < 0)
+                                .map(|sample| -(sample.value as f64))
+                                .collect(),
+                        )
+                    })
+                    .unwrap_or((None, None));
                 Some(AiVendorSeries {
                     metric_name: s.metric_name.clone(),
                     unit: s.unit.clone(),
@@ -289,25 +463,35 @@ fn vendor_summary(ingest: &bh_vendor::VendorIngest) -> AiVendorSummary {
                     max_value: values[sample_count - 1],
                     mean_value,
                     median_value,
+                    stats_scope: Some("full_series_mixed_charge_state".to_string()),
+                    discharging_mean_value,
+                    discharging_median_value,
+                    charging_mean_value,
+                    charging_median_value,
                 })
             })
             .collect(),
     }
 }
 
-fn vendor_current_audit(
+pub fn vendor_current_audit(
     ingest: Option<&bh_vendor::VendorIngest>,
     window: &SummaryWindow,
     discharge_total_mah: Option<f64>,
     total_realtime_msec: Option<f64>,
+    custom_window: Option<(i64, i64)>,
 ) -> Option<AiVendorCurrentAudit> {
     let series =
         ingest?.document.series.iter().find(|series| {
             series.metric_name == bh_vendor::VENDOR_CURRENT_CHARGING_NEGATIVE_METRIC
         })?;
-    let model_average_ma = match (discharge_total_mah, total_realtime_msec) {
-        (Some(mah), Some(ms)) if mah > 0.0 && ms > 0.0 => Some(mah / (ms / 3_600_000.0)),
-        _ => None,
+    let model_average_ma = if custom_window.is_none() {
+        match (discharge_total_mah, total_realtime_msec) {
+            (Some(mah), Some(ms)) if mah > 0.0 && ms > 0.0 => Some(mah / (ms / 3_600_000.0)),
+            _ => None,
+        }
+    } else {
+        None
     };
     let mut audit = AiVendorCurrentAudit {
         metric_name: series.metric_name.clone(),
@@ -319,6 +503,8 @@ fn vendor_current_audit(
         mean_ma: None,
         model_average_ma,
         vendor_to_model_ratio: None,
+        peak_windows: peak_current_windows(series),
+        ..Default::default()
     };
     if series.clock != bh_vendor::VendorClock::WallClock
         || series.entity_ref != "hardware:battery"
@@ -327,34 +513,57 @@ fn vendor_current_audit(
         audit.status = "identity_or_unit_mismatch".to_string();
         return Some(audit);
     }
-    if window.axis.as_deref() != Some("wall_clock") {
-        return Some(audit);
-    }
-    let explicit = match (window.from, window.to) {
-        (Some(from), Some(to)) if to > from => Some((from, to)),
-        _ => None,
+    let target = match custom_window {
+        Some((from, to)) if to > from => Some((from, to)),
+        Some(_) => {
+            audit.status = "invalid_custom_window".to_string();
+            return Some(audit);
+        }
+        None => {
+            if window.axis.as_deref() != Some("wall_clock") {
+                return Some(audit);
+            }
+            match (window.from, window.to) {
+                (Some(from), Some(to)) if to > from => Some((from, to)),
+                _ => {
+                    let end = window.to?;
+                    let duration = total_realtime_msec.filter(|ms| *ms > 0.0)? as i64;
+                    Some((end.checked_sub(duration.checked_mul(1000)?)?, end))
+                }
+            }
+        }
     };
-    let target = explicit.or_else(|| {
-        let end = window.to?;
-        let duration = total_realtime_msec.filter(|ms| *ms > 0.0)? as i64;
-        Some((end.checked_sub(duration.checked_mul(1000)?)?, end))
-    });
-    let Some((from, to)) = target.filter(|(from, to)| to > from) else {
+    let Some((from, to)) = target else {
         return Some(audit);
     };
     let samples: Vec<_> = series
         .samples
         .iter()
         .filter(|sample| sample.t >= from && sample.t <= to)
+        .cloned()
         .collect();
-    audit.sample_count = samples.len() as u64;
     let scale = if series.unit == "uA" { 0.001 } else { 1.0 };
-    let mut discharge: Vec<f64> = samples
-        .iter()
-        .filter(|sample| sample.value > 0)
-        .map(|sample| sample.value as f64 * scale)
-        .collect();
-    audit.discharge_sample_count = discharge.len() as u64;
+    let stats = current_stats(
+        &samples,
+        scale,
+        if custom_window.is_some() {
+            "custom"
+        } else {
+            "analysis_window"
+        },
+        from,
+        to,
+    );
+    audit.sample_count = stats.sample_count;
+    audit.discharge_sample_count = stats.discharge_sample_count;
+    audit.charging_sample_count = Some(stats.charging_sample_count);
+    audit.charging_mean_ma = stats.charging_mean_ma;
+    audit.charging_median_ma = stats.charging_median_ma;
+    audit.median_ma = stats.discharge_median_ma;
+    audit.mean_ma = stats.discharge_mean_ma;
+    audit.window_selection = Some(stats.selection);
+    audit.window_start_us = Some(from);
+    audit.window_end_us = Some(to);
     if let (Some(first), Some(last)) = (samples.first(), samples.last()) {
         let span = (last.t - first.t).max(0);
         let missing: i64 = series
@@ -368,20 +577,10 @@ fn vendor_current_audit(
             .sum();
         audit.coverage_ratio = Some((span - missing).max(0) as f64 / (to - from) as f64);
     }
-    if !discharge.is_empty() {
-        audit.mean_ma = Some(discharge.iter().sum::<f64>() / discharge.len() as f64);
-        discharge.sort_by(f64::total_cmp);
-        let mid = discharge.len() / 2;
-        audit.median_ma = Some(if discharge.len() % 2 == 0 {
-            (discharge[mid - 1] + discharge[mid]) / 2.0
-        } else {
-            discharge[mid]
-        });
-    }
     let covered = audit.coverage_ratio.is_some_and(|ratio| ratio >= 0.8);
     if !covered {
         audit.status = "insufficient_coverage".to_string();
-    } else if discharge.len() < 2 {
+    } else if audit.discharge_sample_count < 2 {
         audit.status = "insufficient_discharge_samples".to_string();
     } else {
         audit.status = "compared".to_string();
@@ -391,6 +590,33 @@ fn vendor_current_audit(
         };
     }
     Some(audit)
+}
+
+pub fn apply_vendor_current_audit(
+    facts: &mut PowerFacts,
+    ingest: Option<&bh_vendor::VendorIngest>,
+    window: &SummaryWindow,
+    custom_window: Option<(i64, i64)>,
+) {
+    facts.vendor_current_audit = vendor_current_audit(
+        ingest,
+        window,
+        facts.discharge_total_mah,
+        facts
+            .discharge_window
+            .as_ref()
+            .map(|window| window.duration_ms as f64),
+        custom_window,
+    );
+    if let Some(ratio) = facts
+        .vendor_current_audit
+        .as_ref()
+        .and_then(|audit| audit.vendor_to_model_ratio)
+    {
+        if !(1.0 / 3.0..=3.0).contains(&ratio) {
+            facts.warnings.push("VENDOR_CURRENT_MODEL_GAP".to_string());
+        }
+    }
 }
 
 /// ai-context/v1 报告。
@@ -643,6 +869,80 @@ fn detail_summary_v2(
 }
 
 /// 派生 ai-context（确定性；预算截断按固定顺序）。显式 job-pairs 缺席时读取 case 封存副本。
+pub fn derive_power_facts(
+    records: &[bh_record::StandardRecord],
+    _window: &SummaryWindow,
+) -> PowerFacts {
+    let model_total_mah = first_numeric(records, "power.summary", "computed_power_mah");
+    let discharge_total_mah = first_numeric(records, "battery.discharge", "total_mah");
+    let app_power_sum_mah = first_numeric(records, "power.use.app", "computed_power_mah");
+    let battery_capacity_mah = first_numeric(records, "power.summary", "battery_capacity_mah")
+        .or_else(|| first_numeric(records, "battery.time", "estimated_battery_capacity_mah"));
+    let coverage_ratio = match (app_power_sum_mah, model_total_mah.filter(|v| *v > 0.0)) {
+        (Some(app), Some(total)) => Some(app / total),
+        _ => None,
+    };
+    let total_realtime = first_numeric(records, "battery.time", "total_realtime_msec");
+    let screen_off_realtime = first_numeric(records, "battery.time", "screen_off_realtime_msec");
+    let screen_on_realtime = match (total_realtime, screen_off_realtime) {
+        (Some(total), Some(off)) if total >= off => Some(total - off),
+        _ => None,
+    };
+    let screen_doze_time = first_numeric(records, "battery.time", "screen_doze_time_msec");
+    let screen_off_discharge = first_numeric(records, "battery.discharge", "total_mah_screen_off");
+    let screen_on_discharge = match (discharge_total_mah, screen_off_discharge) {
+        (Some(total), Some(off)) if total >= off => Some(total - off),
+        _ => None,
+    };
+    let rate = |mah: Option<f64>, duration: Option<f64>| match (mah, duration) {
+        (Some(mah), Some(duration)) if duration > 0.0 => Some(mah / (duration / 3_600_000.0)),
+        _ => None,
+    };
+    let screen_on_rate = rate(screen_on_discharge, screen_on_realtime);
+    let screen_off_rate = rate(screen_off_discharge, screen_off_realtime);
+    let pct_rate = |value: Option<f64>| {
+        value.and_then(|rate| {
+            battery_capacity_mah
+                .filter(|capacity| *capacity > 0.0)
+                .map(|capacity| rate * 100.0 / capacity)
+        })
+    };
+    let mut warnings = Vec::new();
+    if coverage_ratio.is_some_and(|ratio| ratio < 0.3) {
+        warnings.push("POWER_MODEL_LOW_COVERAGE".to_string());
+    }
+    for rec in records
+        .iter()
+        .filter(|r| r.order_key.metric_name.starts_with("power.use."))
+    {
+        for warning in &rec.warnings {
+            let item = format!("{}: {warning}", rec.order_key.metric_name);
+            if !warnings.contains(&item) {
+                warnings.push(item);
+            }
+        }
+    }
+    PowerFacts {
+        model_total_mah,
+        battery_capacity_mah,
+        discharge_total_mah,
+        app_power_sum_mah,
+        coverage_ratio,
+        discharge_window: crate::discharge_window(records),
+        screen_on_realtime_msec: screen_on_realtime,
+        screen_off_realtime_msec: screen_off_realtime,
+        screen_doze_time_msec: screen_doze_time,
+        screen_on_discharge_mah: screen_on_discharge,
+        screen_off_discharge_mah: screen_off_discharge,
+        screen_on_drain_rate_mah_per_hour: screen_on_rate,
+        screen_off_drain_rate_mah_per_hour: screen_off_rate,
+        screen_on_drain_rate_pct_per_hour: pct_rate(screen_on_rate),
+        screen_off_drain_rate_pct_per_hour: pct_rate(screen_off_rate),
+        vendor_current_audit: None,
+        warnings,
+    }
+}
+
 pub fn build_ai_context(case: &Path, max_bytes: usize) -> Result<AiContext, OutputError> {
     build_ai_context_with_job_pairs(case, max_bytes, None)
 }
@@ -704,6 +1004,37 @@ pub fn build_ai_context_with_views_and_job_limit(
     wmct: Option<&crate::fgs_wmct::FgsWmctView>,
     job_row_limit: usize,
 ) -> Result<AiContext, OutputError> {
+    build_ai_context_with_views_and_job_limit_and_vendor_window(
+        case,
+        max_bytes,
+        job_pairs,
+        history_findings,
+        jbc_diagnostics,
+        ctf,
+        gcf,
+        awl,
+        fgs,
+        wmct,
+        job_row_limit,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_ai_context_with_views_and_job_limit_and_vendor_window(
+    case: &Path,
+    max_bytes: usize,
+    job_pairs: Option<&crate::job_pairs::JobPairsView>,
+    history_findings: Option<&crate::history_findings_view::HistoryFindingsView>,
+    jbc_diagnostics: Option<&crate::jbc_diagnostics::JbcDiagnostics>,
+    ctf: Option<&crate::cpu_frequency::CtfCpuFrequencyView>,
+    gcf: Option<&crate::cpu_frequency::GcfCpuFrequencyView>,
+    awl: Option<&crate::aggregated_wakelock::AggregatedWakelockView>,
+    fgs: Option<&crate::fgs_wmct::FgsWmctView>,
+    wmct: Option<&crate::fgs_wmct::FgsWmctView>,
+    job_row_limit: usize,
+    vendor_window: Option<(i64, i64)>,
+) -> Result<AiContext, OutputError> {
     if max_bytes == 0 || max_bytes > AI_CONTEXT_MAX_BYTES {
         return Err(OutputError::Usage(format!(
             "--max-bytes must be 1..={AI_CONTEXT_MAX_BYTES}"
@@ -740,7 +1071,7 @@ pub fn build_ai_context_with_views_and_job_limit(
     if let Some(view) = wmct {
         crate::job_pairs::validate_identity(records, &view.source_id)?;
     }
-    let window = summary_window(records);
+    let window = analysis_window(records);
     let series_meta =
         bh_query::SeriesMetadata::derive_with_vendor(records, reader.vendor_extension());
 
@@ -781,69 +1112,13 @@ pub fn build_ai_context_with_views_and_job_limit(
     let av = awl.map(crate::aggregated_wakelock::select_awl_ai);
     let fg = fgs.map(crate::fgs_wmct::select_fgs_ai);
     let wm = wmct.map(crate::fgs_wmct::select_wmct_ai);
-    let model_total_mah = first_numeric(records, "power.summary", "computed_power_mah");
-    let discharge_total_mah = first_numeric(records, "battery.discharge", "total_mah");
-    let app_power_sum_mah = first_numeric(records, "power.use.app", "computed_power_mah");
-    let battery_capacity_mah = first_numeric(records, "power.summary", "battery_capacity_mah")
-        .or_else(|| first_numeric(records, "battery.time", "estimated_battery_capacity_mah"));
-    let coverage_ratio = match (app_power_sum_mah, model_total_mah.filter(|v| *v > 0.0)) {
-        (Some(app), Some(total)) => Some(app / total),
-        _ => None,
-    };
-    let total_realtime = first_numeric(records, "battery.time", "total_realtime_msec");
-    let screen_off_realtime = first_numeric(records, "battery.time", "screen_off_realtime_msec");
-    let screen_on_realtime = match (total_realtime, screen_off_realtime) {
-        (Some(total), Some(off)) if total >= off => Some(total - off),
-        _ => None,
-    };
-    let screen_doze_time = first_numeric(records, "battery.time", "screen_doze_time_msec");
-    let screen_off_discharge = first_numeric(records, "battery.discharge", "total_mah_screen_off");
-    let screen_on_discharge = match (discharge_total_mah, screen_off_discharge) {
-        (Some(total), Some(off)) if total >= off => Some(total - off),
-        _ => None,
-    };
-    let rate = |mah: Option<f64>, duration: Option<f64>| match (mah, duration) {
-        (Some(mah), Some(duration)) if duration > 0.0 => Some(mah / (duration / 3_600_000.0)),
-        _ => None,
-    };
-    let screen_on_rate = rate(screen_on_discharge, screen_on_realtime);
-    let screen_off_rate = rate(screen_off_discharge, screen_off_realtime);
-    let pct_rate = |value: Option<f64>| {
-        value.and_then(|rate| {
-            battery_capacity_mah
-                .filter(|capacity| *capacity > 0.0)
-                .map(|capacity| rate * 100.0 / capacity)
-        })
-    };
-    let mut power_warnings = Vec::new();
-    if coverage_ratio.is_some_and(|ratio| ratio < 0.3) {
-        power_warnings.push("POWER_MODEL_LOW_COVERAGE".to_string());
-    }
-    for rec in records
-        .iter()
-        .filter(|r| r.order_key.metric_name.starts_with("power.use."))
-    {
-        for warning in &rec.warnings {
-            let item = format!("{}: {warning}", rec.order_key.metric_name);
-            if !power_warnings.contains(&item) {
-                power_warnings.push(item);
-            }
-        }
-    }
-    let vendor_current_audit = vendor_current_audit(
+    let mut power_facts = derive_power_facts(records, &window);
+    apply_vendor_current_audit(
+        &mut power_facts,
         reader.vendor_extension(),
         &window,
-        discharge_total_mah,
-        total_realtime,
+        vendor_window,
     );
-    if let Some(ratio) = vendor_current_audit
-        .as_ref()
-        .and_then(|audit| audit.vendor_to_model_ratio)
-    {
-        if !(1.0 / 3.0..=3.0).contains(&ratio) {
-            power_warnings.push("VENDOR_CURRENT_MODEL_GAP".to_string());
-        }
-    }
     let vendor_reported = reader.vendor_extension().map(vendor_summary);
     if let Some(vendor) = &vendor_reported {
         for series in &vendor.series {
@@ -857,7 +1132,9 @@ pub fn build_ai_context_with_views_and_job_limit(
                     _ => None,
                 };
                 if soh.is_some_and(|soh| (0.0..80.0).contains(&soh)) {
-                    power_warnings.push("VENDOR_SOH_BELOW_80_PERCENT".to_string());
+                    power_facts
+                        .warnings
+                        .push("VENDOR_SOH_BELOW_80_PERCENT".to_string());
                 }
             }
             if (lower.ends_with("bms_chg_full") || lower.ends_with(".fcc"))
@@ -868,9 +1145,9 @@ pub fn build_ai_context_with_views_and_job_limit(
                 } else {
                     value
                 };
-                if let Some(capacity) = battery_capacity_mah.filter(|v| *v > 0.0) {
+                if let Some(capacity) = power_facts.battery_capacity_mah.filter(|v| *v > 0.0) {
                     if fcc > 0.0 && fcc < capacity * 0.8 {
-                        power_warnings.push(
+                        power_facts.warnings.push(
                             "VENDOR_FULL_CHARGE_CAPACITY_BELOW_80_PERCENT_OF_MODEL_CAPACITY"
                                 .to_string(),
                         );
@@ -879,7 +1156,7 @@ pub fn build_ai_context_with_views_and_job_limit(
             }
         }
     }
-    power_warnings.truncate(20);
+    power_facts.warnings.truncate(20);
     let mut core_metric_rows = top_metric_rows(
         records,
         "app.wakelock",
@@ -949,29 +1226,11 @@ pub fn build_ai_context_with_views_and_job_limit(
         },
         summary: AiContextSummary {
             window: window.clone(),
-            window_kind: crate::summary_window_kind(records).to_string(),
+            window_kind: crate::analysis_window_kind(records).to_string(),
             record_count: records.len() as u64,
             top_metrics,
         },
-        power_facts: AiPowerFacts {
-            model_total_mah,
-            battery_capacity_mah,
-            discharge_total_mah,
-            app_power_sum_mah,
-            coverage_ratio,
-            discharge_window: crate::discharge_window(records),
-            screen_on_realtime_msec: screen_on_realtime,
-            screen_off_realtime_msec: screen_off_realtime,
-            screen_doze_time_msec: screen_doze_time,
-            screen_on_discharge_mah: screen_on_discharge,
-            screen_off_discharge_mah: screen_off_discharge,
-            screen_on_drain_rate_mah_per_hour: screen_on_rate,
-            screen_off_drain_rate_mah_per_hour: screen_off_rate,
-            screen_on_drain_rate_pct_per_hour: pct_rate(screen_on_rate),
-            screen_off_drain_rate_pct_per_hour: pct_rate(screen_off_rate),
-            vendor_current_audit,
-            warnings: power_warnings,
-        },
+        power_facts,
         core_metric_rows,
         series_natures: series_meta
             .series
@@ -1295,7 +1554,8 @@ mod tests {
             axis: Some("wall_clock".into()),
         };
         let audit =
-            vendor_current_audit(Some(&ingest), &window, Some(50.0), Some(3_600_000.0)).unwrap();
+            vendor_current_audit(Some(&ingest), &window, Some(50.0), Some(3_600_000.0), None)
+                .unwrap();
         assert_eq!(audit.status, "compared");
         assert_eq!(audit.sample_count, 3);
         assert_eq!(audit.discharge_sample_count, 2);
@@ -1307,7 +1567,8 @@ mod tests {
 
         let private = ingest_with_series(current_series("mca.csv.current_now"));
         assert!(
-            vendor_current_audit(Some(&private), &window, Some(50.0), Some(3_600_000.0)).is_none()
+            vendor_current_audit(Some(&private), &window, Some(50.0), Some(3_600_000.0), None)
+                .is_none()
         );
     }
 
@@ -1321,11 +1582,54 @@ mod tests {
             to: Some(10_800_000_000),
             axis: Some("wall_clock".into()),
         };
-        let audit =
-            vendor_current_audit(Some(&ingest), &window, Some(150.0), Some(10_800_000.0)).unwrap();
+        let audit = vendor_current_audit(
+            Some(&ingest),
+            &window,
+            Some(150.0),
+            Some(10_800_000.0),
+            None,
+        )
+        .unwrap();
         assert_eq!(audit.status, "insufficient_coverage");
         assert_eq!(audit.coverage_ratio, Some(1.0 / 3.0));
         assert_eq!(audit.vendor_to_model_ratio, None);
+    }
+
+    #[test]
+    fn vendor_current_audit_splits_charging_and_selects_peak_windows() {
+        let mut series = current_series(bh_vendor::VENDOR_CURRENT_CHARGING_NEGATIVE_METRIC);
+        series.samples = vec![
+            bh_vendor::VendorSample { t: 0, value: 40 },
+            bh_vendor::VendorSample { t: 30, value: -10 },
+            bh_vendor::VendorSample { t: 60, value: 20 },
+            bh_vendor::VendorSample {
+                t: 3_600_000_000,
+                value: 1000,
+            },
+            bh_vendor::VendorSample {
+                t: 3_600_000_060,
+                value: -100,
+            },
+            bh_vendor::VendorSample {
+                t: 3_600_000_120,
+                value: 1200,
+            },
+        ];
+        let ingest = ingest_with_series(series);
+        let window = SummaryWindow {
+            from: Some(0),
+            to: Some(60),
+            axis: Some("wall_clock".into()),
+        };
+        let audit =
+            vendor_current_audit(Some(&ingest), &window, None, None, Some((0, 60))).unwrap();
+        assert_eq!(audit.discharge_sample_count, 2);
+        assert_eq!(audit.charging_sample_count, Some(1));
+        assert_eq!(audit.charging_mean_ma, Some(10.0));
+        assert_eq!(audit.window_selection.as_deref(), Some("custom"));
+        let peak = &audit.peak_windows[0];
+        assert_eq!(peak.discharge_mean_ma, Some(1100.0));
+        assert_eq!(peak.charging_mean_ma, Some(100.0));
     }
 
     fn metric_record(

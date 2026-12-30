@@ -28,7 +28,7 @@ use bh_record::json::StandardRecordDto;
 use bh_store::CaseReader;
 
 use crate::{
-    summary_window, ExportManifest, OutputError, SummaryWindow, EXPORT_MANIFEST_FILE,
+    analysis_window, ExportManifest, OutputError, SummaryWindow, EXPORT_MANIFEST_FILE,
     EXPORT_SCHEMA_VERSION,
 };
 
@@ -1157,7 +1157,7 @@ fn export_html_inner(
     );
     let summary_overview_html =
         crate::report_overview::render_summary_overview_cards(records, overview_raw_text);
-    let window = summary_window(records);
+    let window = analysis_window(records);
     let caps = reader.capabilities();
     let detail = reader.capability_detail();
     let series_meta =
@@ -1805,6 +1805,16 @@ if (filter) {{
                 detail,
                 series_meta: &series_meta,
                 window: &window,
+                power_facts: {
+                    let mut facts = crate::ai_context::derive_power_facts(records, &window);
+                    crate::ai_context::apply_vendor_current_audit(
+                        &mut facts,
+                        reader.vendor_extension(),
+                        &window,
+                        None,
+                    );
+                    facts
+                },
                 findings: &findings_report,
                 job_pairs,
                 history_findings,

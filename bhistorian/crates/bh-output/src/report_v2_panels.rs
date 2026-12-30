@@ -29,6 +29,7 @@ pub(crate) struct PanelsCtx<'a> {
     pub detail: Option<&'a bh_store::CapabilityDetail>,
     pub series_meta: &'a bh_query::SeriesMetadata,
     pub window: &'a crate::SummaryWindow,
+    pub power_facts: crate::ai_context::PowerFacts,
     pub findings: &'a crate::findings::FindingsReport,
     pub job_pairs: Option<&'a crate::job_pairs::JobPairsView>,
     pub history_findings: Option<&'a crate::history_findings_view::HistoryFindingsView>,
@@ -897,6 +898,54 @@ pub(crate) fn summary_section(c: &PanelsCtx<'_>) -> String {
     }
 
     h.push_str("<h3 style=\"margin-top:14px\">放电与耗电数据速览（仅列数值事实）</h3>");
+
+    let facts = &c.power_facts;
+    h.push_str("<div class=\"pv2-card\" id=\"pv2-screen-rates\"><h3 style=\"margin-top:0\">亮屏 / 灭屏实测放电速率</h3>");
+    h.push_str("<p class=\"pv2-note\">统计区间为 since-charged 累计窗口（bt.start_clock_time + battery_realtime_msec）；mAh 来自 battery.discharge，时长来自 battery.time；%/h 使用电池容量换算。</p>");
+    h.push_str("<div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr><th>屏幕状态</th><th>时长</th><th>实测放电</th><th>mAh/h</th><th>%/h</th></tr></thead><tbody>");
+    for (label, duration, discharge, mah_rate, pct_rate) in [
+        (
+            "亮屏",
+            facts.screen_on_realtime_msec,
+            facts.screen_on_discharge_mah,
+            facts.screen_on_drain_rate_mah_per_hour,
+            facts.screen_on_drain_rate_pct_per_hour,
+        ),
+        (
+            "灭屏",
+            facts.screen_off_realtime_msec,
+            facts.screen_off_discharge_mah,
+            facts.screen_off_drain_rate_mah_per_hour,
+            facts.screen_off_drain_rate_pct_per_hour,
+        ),
+    ] {
+        let duration_text = duration
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| format_duration_ms(v as i64))
+            .unwrap_or_else(|| "—".to_string());
+        let discharge_text = discharge
+            .map(format_mah_precise)
+            .unwrap_or_else(|| "—".to_string());
+        let mah_text = mah_rate
+            .map(|v| format!("{:.2}", v))
+            .unwrap_or_else(|| "—".to_string());
+        let pct_text = pct_rate
+            .map(|v| format!("{:.2}", v))
+            .unwrap_or_else(|| "—".to_string());
+        h.push_str(&format!(
+            "<tr><td>{label}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&duration_text),
+            esc(&discharge_text),
+            mah_text,
+            pct_text
+        ));
+    }
+    h.push_str("</tbody></table></div></div>");
+    if let Ok(facts_json) = crate::report::json_for_script(facts) {
+        h.push_str(&format!(
+            "<script id=\"power-facts-data\" type=\"application/json\">{facts_json}</script>"
+        ));
+    }
     let top_wins: Vec<&DrainWindowView> = p
         .windows
         .iter()
@@ -1451,11 +1500,15 @@ pub(crate) fn power_section(c: &PanelsCtx<'_>, bridge_attached: bool) -> String 
 
     // 跨空窗净变化参考（折叠，不进主榜）
     if !p.cross_gap_refs.is_empty() {
-        h.push_str("<details class=\"pv2-details\"><summary>跨空窗净变化参考（非连续观测，窗内未采样，不进高耗电排名）</summary><div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr><th>两端时刻</th><th>端点跨度</th><th>端点差</th><th>数据源</th><th>口径</th></tr></thead><tbody>");
+        h.push_str("<details class=\"pv2-details\"><summary>跨采样间隔端点差参考（含充电或缺口时不作纯放电排名）</summary><div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr><th>两端时刻</th><th>端点跨度</th><th>端点差</th><th>数据源</th><th>不参与排名的真实原因</th></tr></thead><tbody>");
         for g in &p.cross_gap_refs {
             h.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>窗内未采样，不参与排名</td></tr>",
-                esc(&g.range_text), esc(&g.span_text), esc(&g.delta_text), esc(&g.source_label)
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                esc(&g.range_text),
+                esc(&g.span_text),
+                esc(&g.delta_text),
+                esc(&g.source_label),
+                esc(&g.exclusion_reason)
             ));
         }
         h.push_str("</tbody></table></div></details>");
@@ -4289,6 +4342,7 @@ mod tests {
         caps: bh_store::CaseCapabilities,
         series_meta: bh_query::SeriesMetadata,
         window: crate::SummaryWindow,
+        power_facts: crate::ai_context::PowerFacts,
         findings: crate::findings::FindingsReport,
         power: crate::power_insights::PowerInsightsView,
         raw_inner: BTreeMap<String, String>,
@@ -4297,7 +4351,7 @@ mod tests {
 
     impl CtxBundle {
         fn new(records: &[bh_record::StandardRecord]) -> Self {
-            let window = crate::summary_window(records);
+            let window = crate::analysis_window(records);
             Self {
                 caps: bh_store::CaseCapabilities {
                     schema_version: "capabilities/v1".to_string(),
@@ -4306,6 +4360,7 @@ mod tests {
                 },
                 series_meta: bh_query::SeriesMetadata::derive_with_vendor(&[], None),
                 window: window.clone(),
+                power_facts: crate::ai_context::PowerFacts::default(),
                 findings: crate::findings::FindingsReport {
                     schema_version: "findings/v1".to_string(),
                     case: crate::findings::FindingsCase {
@@ -4360,6 +4415,7 @@ mod tests {
                 detail: None,
                 series_meta: &self.series_meta,
                 window: &self.window,
+                power_facts: self.power_facts.clone(),
                 findings: &self.findings,
                 job_pairs: None,
                 history_findings: None,

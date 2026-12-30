@@ -951,6 +951,7 @@ pub fn render_summary_info_blocks(
     let mut max_learn_uah = None;
     let mut cap_mah_float = None;
     let mut pws_computed = None;
+    let mut measured_discharge_mah = None;
     let mut pws_min_drain = None;
     let mut pws_max_drain = None;
     let mut report_ver = None;
@@ -971,6 +972,10 @@ pub fn render_summary_info_blocks(
                     min_learn_uah.or_else(|| rv_u64(rec, "min_learned_battery_capacity_uah"));
                 max_learn_uah =
                     max_learn_uah.or_else(|| rv_u64(rec, "max_learned_battery_capacity_uah"));
+            }
+            "battery.discharge" => {
+                measured_discharge_mah =
+                    measured_discharge_mah.or_else(|| rv_f64(rec, "total_mah"));
             }
             "power.summary" => {
                 cap_mah_float = cap_mah_float.or_else(|| rv_f64(rec, "battery_capacity_mah"));
@@ -1116,7 +1121,7 @@ pub fn render_summary_info_blocks(
             ),
             _ => "放电 —".to_string(),
         };
-        Some(format!("{comp} · {bounds}"))
+        Some(format!("{comp} · 模型{bounds}"))
     } else {
         None
     };
@@ -1199,7 +1204,11 @@ pub fn render_summary_info_blocks(
                         }
                     }),
                 ),
-                ("模型算耗 / 放电区间".into(), pws_drain_s),
+                ("模型算耗 / 模型放电区间".into(), pws_drain_s),
+                (
+                    "实测放电（battery.discharge.total_mah）".into(),
+                    measured_discharge_mah.map(|v| format!("{} mAh", fmt_commas(v.round() as u64))),
+                ),
                 ("BatteryStats 估算满充容量（参考）".into(), est_cap_s),
                 ("学习容量上下界（learned，非额定）".into(), learn_cap_s),
             ],

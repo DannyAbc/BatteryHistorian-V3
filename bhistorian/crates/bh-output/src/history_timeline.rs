@@ -3650,31 +3650,72 @@ fn power_ranking(
     view: &HistoryTimelineView,
     groups: &[StatGroup],
     apps: &[AppStat],
-) -> SystemTable {
+) -> (SystemTable, Option<SystemTable>) {
     let mut entries = Vec::new();
+    let mut anomalies = Vec::new();
     if let Some(capacity) = battery_capacity(view) {
-        for (metric, name) in [
-            ("power.use.unaccounted", "UNACCOUNTED"),
-            ("power.use.screen", "SCREEN"),
-            ("power.use.cell", "CELL"),
-            ("power.use.idle", "IDLE"),
-            ("power.use.wifi", "WIFI"),
+        let app_power_sum = view
+            .raw_records
+            .iter()
+            .filter(|record| record.order_key.metric_name == "checkin.pwi")
+            .filter(|record| matches!(record.values.get("name"), Some(bh_record::RecordValue::Str(name)) if name == "uid"))
+            .filter_map(|record| record.values.get("computed_power_mah").and_then(raw_value_num))
+            .sum();
+        let audit = bh_checkin::power::build_power_model_audit(&view.raw_records, app_power_sum);
+        for (metric, name, raw_name) in [
+            ("power.use.unaccounted", "UNACCOUNTED", "unacc"),
+            ("power.use.screen", "SCREEN", "scrn"),
+            ("power.use.cell", "CELL", "cell"),
+            ("power.use.idle", "IDLE", "idle"),
+            ("power.use.wifi", "WIFI", "wifi"),
         ] {
-            if let Some(power) = find_group(groups, "power_component")
-                .and_then(|group| group.rows.iter().find(|row| row.metric == metric))
-                .and_then(|row| lookup_val(row, "computed_power_mah"))
-            {
+            let rows = find_group(groups, "power_component")
+                .map(|group| {
+                    group
+                        .rows
+                        .iter()
+                        .filter(|row| row.metric == metric)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            for row in rows {
+                let Some(power) = lookup_val(row, "computed_power_mah") else {
+                    continue;
+                };
+                let occurrence = row
+                    .values
+                    .get("raw_occurrence")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let issue = audit
+                    .component_issues
+                    .iter()
+                    .find(|issue| issue.raw_name == raw_name && issue.occurrence == occurrence);
                 let percent = 100.0 * power / capacity;
-                entries.push((
-                    percent,
-                    name.to_string(),
-                    0,
-                    vec![
+                if let Some(issue) = issue {
+                    anomalies.push((
+                        percent,
                         name.to_string(),
-                        "0".to_string(),
-                        rank_value(percent, RankKind::Percent),
-                    ],
-                ));
+                        0,
+                        vec![
+                            name.to_string(),
+                            "0".to_string(),
+                            rank_value(percent, RankKind::Percent),
+                            issue.code.clone(),
+                        ],
+                    ));
+                } else {
+                    entries.push((
+                        percent,
+                        name.to_string(),
+                        0,
+                        vec![
+                            name.to_string(),
+                            "0".to_string(),
+                            rank_value(percent, RankKind::Percent),
+                        ],
+                    ));
+                }
             }
         }
         for app in apps {
@@ -3699,7 +3740,7 @@ fn power_ranking(
             ));
         }
     }
-    ranked_table(
+    let normal = ranked_table(
         "bh-device-power-estimates",
         "Device's Power Estimates",
         vec![
@@ -3708,8 +3749,22 @@ fn power_ranking(
             "Battery Percentage Consumed".to_string(),
         ],
         entries,
-        "应用与系统组件统一按电池容量换算耗电百分比；应用保留格式化后非 0.00% 的条目",
-    )
+        "应用与正常系统组件统一按电池容量换算耗电百分比；异常分量移至独立异常区",
+    );
+    let has_anomalies = !anomalies.is_empty();
+    let quarantined = ranked_table(
+        "bh-device-power-estimate-anomalies",
+        "Quarantined Power Components (not ranked)",
+        vec![
+            "Name".to_string(),
+            "Uid".to_string(),
+            "Reported Battery Percentage".to_string(),
+            "Issue".to_string(),
+        ],
+        anomalies,
+        "model_audit.component_issues：保留源数据/单位异常原值与告警代码，不参与正常耗电排名",
+    );
+    (normal, has_anomalies.then_some(quarantined))
 }
 
 fn table_from_group(
@@ -3825,7 +3880,7 @@ fn build_system_tables(
 ) -> Vec<SystemTable> {
     let raw = accumulate_raw_apps(&view.raw_records);
     let duration_ms = report_realtime_ms(view, groups);
-    let power = power_ranking(view, groups, apps);
+    let (power, power_anomalies) = power_ranking(view, groups, apps);
     let mut out = Vec::new();
     // agg-checkin: canonical battery/power metrics, no pagination.
     let mut agg_rows = Vec::new();
@@ -3875,13 +3930,20 @@ fn build_system_tables(
         shown_rows: agg_shown,
         omitted_rows: agg_total.saturating_sub(MAX_TABLE_ROWS),
     });
-    out.push(prefer_ranked(
-        power,
-        "bh-device-power-estimates",
-        "Device's Power Estimates",
-        Some("power_component"),
-        groups,
-    ));
+    if power_anomalies.is_some() {
+        out.push(power);
+    } else {
+        out.push(prefer_ranked(
+            power,
+            "bh-device-power-estimates",
+            "Device's Power Estimates",
+            Some("power_component"),
+            groups,
+        ));
+    }
+    if let Some(anomalies) = power_anomalies {
+        out.push(anomalies);
+    }
     out.push(prefer_ranked(
         raw_keyed_ranking(
             "bh-userspace-wakelocks",
@@ -7825,6 +7887,73 @@ mod tests {
                 "~"
             ]
         );
+    }
+
+    #[test]
+    fn abnormal_power_component_is_quarantined_out_of_main_ranking() {
+        use bh_record::RecordValue::{Float, Int, Str};
+        let mut view = build_history_timeline_view(&[header()], "src", 36);
+        view.raw_records = vec![
+            raw_rec(
+                "checkin.pws",
+                0,
+                &[
+                    ("battery_capacity_mah", Float(100.0)),
+                    ("computed_power_mah", Float(10.0)),
+                ],
+            ),
+            raw_rec("checkin.dc", 0, &[("total_mah", Int(100))]),
+            raw_rec(
+                "checkin.pwi",
+                0,
+                &[
+                    ("name", Str("wifi".to_string())),
+                    ("computed_power_mah", Float(30_792_610.0)),
+                ],
+            ),
+            raw_rec(
+                "checkin.pwi",
+                0,
+                &[
+                    ("name", Str("scrn".to_string())),
+                    ("computed_power_mah", Float(0.52)),
+                ],
+            ),
+            raw_rec(
+                "power.use.wifi",
+                0,
+                &[
+                    ("computed_power_mah", Float(30_792_610.0)),
+                    ("raw_name", Str("wifi".to_string())),
+                    ("raw_occurrence", Int(0)),
+                ],
+            ),
+            raw_rec(
+                "power.use.screen",
+                0,
+                &[
+                    ("computed_power_mah", Float(0.52)),
+                    ("raw_name", Str("scrn".to_string())),
+                    ("raw_occurrence", Int(0)),
+                ],
+            ),
+        ];
+        let groups = build_stat_groups(&view.raw_records);
+        let tables = build_system_tables(&view, &groups, &[]);
+        let normal = tables
+            .iter()
+            .find(|table| table.id == "bh-device-power-estimates")
+            .unwrap();
+        assert_eq!(normal.rows.len(), 1);
+        assert_eq!(normal.rows[0][1], "SCREEN");
+        let quarantined = tables
+            .iter()
+            .find(|table| table.id == "bh-device-power-estimate-anomalies")
+            .unwrap();
+        assert_eq!(quarantined.rows[0][1], "WIFI");
+        assert!(quarantined.rows[0]
+            .iter()
+            .any(|cell| cell == "POWER_COMPONENT_EXCEEDS_REFERENCE"));
     }
 
     #[test]
