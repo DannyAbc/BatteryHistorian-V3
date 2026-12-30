@@ -28,9 +28,33 @@ pub fn decoders() -> Vec<Box<dyn Decoder>> {
 
 /// 对输入逐一探测，只返回非 Absent 的族，按注册顺序。
 pub fn probe_all(bundle: &InputBundle) -> Vec<FamilyHit> {
-    decoders()
+    let mut hits: Vec<_> = decoders()
         .iter()
         .map(|d| d.probe(bundle))
         .filter(|h| h.status != FamilyStatus::Absent)
-        .collect()
+        .collect();
+    let sources: Vec<_> = bundle
+        .files
+        .iter()
+        .filter(|f| crate::input::is_miui_power_asset_name(&f.name))
+        .map(|f| crate::probe::SourceEvidence {
+            name: f.name.clone(),
+            kind: "miui_power_asset",
+            bytes: f.bytes.len(),
+            rows: 0,
+            sha256_16: bh_vendor::sha256_hex(&f.bytes)[..16].to_string(),
+            header_ok: false,
+        })
+        .collect();
+    if !sources.is_empty() {
+        hits.push(FamilyHit {
+            family: "xiaomi.miui_power_assets",
+            status: FamilyStatus::Unsupported,
+            evidence: vec![
+                "发现 MIUI 功耗资产；尚无已取证的解码器，不生成时段 mAh 归因".to_string(),
+            ],
+            sources,
+        });
+    }
+    hits
 }

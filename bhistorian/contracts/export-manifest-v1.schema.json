@@ -36,6 +36,18 @@
       "enum": [
         "export-manifest/v1"
       ]
+    },
+    "tables_file": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tables_sha256": {
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "additionalProperties": false

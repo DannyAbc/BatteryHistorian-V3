@@ -182,6 +182,34 @@ pub fn render_power_use_html(r: &PowerUseReport) -> String {
         r.app_count,
         mah(r.app_power_sum)
     );
+    let audit = &r.model_audit;
+    let _ = writeln!(
+        h,
+        "<div class=\"kv\"><div>model_total_mah：{} · discharge_total_mah：{} · coverage_ratio：{}</div></div>",
+        escape(&audit.model_total_mah.map(format_mah_precise).unwrap_or_else(|| "—".to_string())),
+        escape(&audit.discharge_total_mah.map(format_mah_precise).unwrap_or_else(|| "—".to_string())),
+        escape(&audit.coverage_ratio.map(|v| format_percent(v * 100.0)).unwrap_or_else(|| "—".to_string())),
+    );
+    for warning in &audit.warnings {
+        let _ = writeln!(
+            h,
+            "<div class=\"banner\"><strong>{}</strong>：{}</div>",
+            escape(&warning.code),
+            escape(&warning.detail),
+        );
+    }
+    for issue in &audit.component_issues {
+        let _ = writeln!(
+            h,
+            "<div class=\"banner\">{}：{} 第 {} 行原始值 {}，参照 {}={}</div>",
+            escape(&issue.code),
+            escape(&issue.raw_name),
+            issue.occurrence + 1,
+            escape(&format_mah_precise(issue.value_mah)),
+            escape(&issue.reference_kind),
+            escape(&format_mah_precise(issue.reference_mah)),
+        );
+    }
     if let Some(sk) = &r.skipped {
         let _ = writeln!(
             h,
@@ -209,6 +237,7 @@ pub fn render_power_use_html(r: &PowerUseReport) -> String {
         let chart_items: Vec<crate::svg_charts::HBarItem> = r
             .apps
             .iter()
+            .filter(|a| a.warnings.is_none())
             .take(20)
             .map(|a| {
                 let label = if a.packages.is_empty() {
@@ -236,7 +265,7 @@ pub fn render_power_use_html(r: &PowerUseReport) -> String {
         ));
         h.push_str("</div>\n");
         h.push_str("<h3>可读耗电排名（单位已格式化，累计口径非时段差分）</h3>\n");
-        h.push_str("<table><thead><tr><th>名次</th><th>应用（包名）</th><th>uid</th><th>耗电量</th><th>占 pwi 总和比例</th></tr></thead><tbody>\n");
+        h.push_str("<table><thead><tr><th>名次</th><th>应用（包名）</th><th>uid</th><th>耗电量</th><th>占 pwi 总和比例</th><th>质量</th></tr></thead><tbody>\n");
         for a in r.apps.iter().take(50) {
             let label = if a.packages.is_empty() {
                 format!("uid {}", a.uid)
@@ -253,14 +282,20 @@ pub fn render_power_use_html(r: &PowerUseReport) -> String {
             } else {
                 ""
             };
+            let quality = a
+                .warnings
+                .as_ref()
+                .map(|w| w.join(", "))
+                .unwrap_or_default();
             let _ = writeln!(
                 h,
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td{neg}>{}</td><td>{}</td></tr>",
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td{neg}>{}</td><td>{}</td><td>{}</td></tr>",
                 a.rank,
                 escape(&label),
                 a.uid,
                 escape(&format_mah_precise(a.consumed_power_mah)),
                 escape(&share),
+                escape(&quality),
             );
         }
         h.push_str("</tbody></table>\n");
@@ -479,11 +514,24 @@ pub fn render_power_window_html(r: &PowerWindowReport) -> String {
         h.push_str("</div>\n");
     }
     h.push_str("<h3>快照元信息（时间序；身份自描述）</h3>\n");
-    h.push_str("<table><thead><tr><th>index</th><th>source_id</th><th>dumpstate_utc_us</th><th>total_realtime_msec</th><th>report_version</th><th>has_pwi_uid</th><th>device_id</th><th>build_fingerprint</th></tr></thead><tbody>\n");
+    h.push_str("<table><thead><tr><th>index</th><th>source_id</th><th>dumpstate_utc_us</th><th>total_realtime_msec</th><th>report_version</th><th>has_pwi_uid</th><th>device_id</th><th>build_fingerprint</th><th>model audit</th></tr></thead><tbody>\n");
     for sn in &r.snapshots {
+        let audit_text = sn
+            .model_audit
+            .as_ref()
+            .map(|audit| {
+                let mut parts = Vec::new();
+                if let Some(ratio) = audit.coverage_ratio {
+                    parts.push(format!("coverage={}", format_percent(ratio * 100.0)));
+                }
+                parts.extend(audit.warnings.iter().map(|w| w.code.clone()));
+                parts.extend(audit.component_issues.iter().map(|i| i.code.clone()));
+                parts.join(", ")
+            })
+            .unwrap_or_default();
         let _ = writeln!(
             h,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             sn.index,
             escape(&sn.source_id),
             opt_i64(sn.dumpstate_utc_us),
@@ -491,7 +539,8 @@ pub fn render_power_window_html(r: &PowerWindowReport) -> String {
             opt_i64(sn.report_version),
             sn.has_pwi_uid,
             opt_str(sn.device_id.as_deref()),
-            opt_str(sn.build_fingerprint.as_deref())
+            opt_str(sn.build_fingerprint.as_deref()),
+            escape(&audit_text)
         );
     }
     h.push_str("</tbody></table>\n</section>\n");
@@ -728,6 +777,11 @@ mod tests {
                     uid: 10001,
                     packages: vec!["com.example.alpha".to_string()],
                     consumed_power_mah: 94.6,
+                    screen_power_mah: None,
+                    proportional_smear_mah: None,
+                    is_system: None,
+                    quality_evidence: None,
+                    warnings: None,
                 },
                 PowerUseApp {
                     rank: 2,
@@ -735,9 +789,15 @@ mod tests {
                     uid: 10002,
                     packages: vec![],
                     consumed_power_mah: 0.0,
+                    screen_power_mah: None,
+                    proportional_smear_mah: None,
+                    is_system: None,
+                    quality_evidence: None,
+                    warnings: None,
                 },
             ],
             app_power_sum: 94.6,
+            model_audit: bh_checkin::power::build_power_model_audit(&[], 94.6),
             skipped: None,
         }
     }
@@ -804,6 +864,7 @@ mod tests {
                     skipped_power_rows: 0,
                     device_id: None,
                     build_fingerprint: Some("HUAWEI/NOH-AN00/HWNOH:12".to_string()),
+                    model_audit: None,
                 },
                 PowerWindowSnapshot {
                     index: 1,
@@ -815,6 +876,7 @@ mod tests {
                     skipped_power_rows: 0,
                     device_id: None,
                     build_fingerprint: Some("HUAWEI/NOH-AN00/HWNOH:12".to_string()),
+                    model_audit: None,
                 },
             ],
             windows: vec![window(

@@ -12,6 +12,7 @@ pub mod layout;
 pub mod names;
 pub mod notice;
 pub mod parse;
+pub mod power;
 pub mod projection;
 pub mod wakeupreason;
 
@@ -20,7 +21,10 @@ pub use parse::{
     parse_checkin_text, user_activity_name, CheckinParseContext, CheckinParseOutput, CheckinStats,
     TypeStat,
 };
-pub use projection::{project_job_pairs, project_records, JobPairProjection, ProjectionContext};
+pub use projection::{
+    project_job_pairs, project_records, projection_coverage, JobPairProjection, ProjectionContext,
+    ProjectionCoverage,
+};
 pub use wakeupreason::{
     decode_wakeup_reason, find_subsystem, go_quote, is_supported_device, mapping_counts,
     DecodedWakeupReason, FindResult, WakeupReasonError,

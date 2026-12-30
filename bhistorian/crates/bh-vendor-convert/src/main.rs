@@ -223,6 +223,12 @@ fn cmd_convert(args: &[String]) -> Result<i32, ConvertError> {
         eprintln!("未发现可识别的格式族: {}", bundle.label);
         return Ok(exit_code::OK);
     }
+    if hits[0].status == bh_vendor_convert::probe::FamilyStatus::Unsupported {
+        return Err(ConvertError::undecodable(format!(
+            "{} 资产已发现，但没有已取证的解码器；不生成 mAh 归因",
+            hits[0].family
+        )));
+    }
     let family = hits[0].family;
     let Some(decoder) = decoders().into_iter().find(|d| d.family() == family) else {
         return Err(ConvertError::self_check(format!(

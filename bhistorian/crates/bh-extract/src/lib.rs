@@ -13,7 +13,7 @@ pub mod extract;
 pub mod vendor;
 
 pub use entity::{build_entity_mapping, RawUidDecl};
-pub use extract::{extract_records, ExtractOutcome};
+pub use extract::{extract_checkin_records, extract_records, ExtractOutcome};
 pub use vendor::extract_vendor_extension;
 
 /// 抽取错误（与 engine `EngineError` 解耦）：来源错误 + 记录校验失败。

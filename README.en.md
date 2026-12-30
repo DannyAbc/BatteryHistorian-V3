@@ -126,14 +126,14 @@ Good to know:
   ```
 
 - Other useful CLI subcommands include `query` (timeline viewport queries), `validate` (case integrity check), `evidence` (look up backing records), `diff` (compare two sealed cases), `power-use` (per-app estimated mAh since last charge), `power-window` (multi-snapshot deltas), and `ai-context` (a bounded JSON summary sized for LLM prompts).
-- `--timezone` on `report`/`export` is passed only to the vendor converter. Timeline and report times always follow the timezone recorded in the log, with an explicit label if it falls back to UTC.
+- `--timezone` on `report`/`export` is passed only to the vendor converter. `report` and v2 `export` accept `--display-timezone` to select report presentation independently; the default remains the log timezone, with an explicit label if it falls back to UTC.
 
 ### 4. macOS native desktop app (BH-V3)
 
 The macOS desktop app wraps the existing v2 report in a native AppKit window with a native drop-zone home screen, stage-based progress view, and recent-analysis sidebar. Reports render in WKWebView and export as the exact same self-contained HTML used on Windows.
 
 - Output app: `dist/macos/BH-V3.app` (build command in the macOS section below). Double-click to run; no Terminal or full Xcode needed at runtime.
-- The current desktop GUI focuses on the main bugreport `.zip` / `.txt`. "Include vendor power data" and "Attach Kernel Trace" are shown disabled with a "Coming soon" badge and planned-behavior hints; new GUI jobs do not attach either input (`vendor=false`). Previously generated reports with a Vendor tab are unaffected. Power Monitor and multi-snapshot overlays remain CLI-only.
+- The desktop GUI focuses on the main bugreport `.zip` / `.txt`. "Include vendor power data" is enabled by default and passes `vendor=true`; probing, fallback, and conversion failures are recorded in job notes. "Attach Kernel Trace" remains disabled with a "Coming soon" badge. Previously generated reports with a Vendor tab are unaffected. Power Monitor and multi-snapshot overlays remain CLI-only.
 - Sidebar entries map one-to-one to their reports: clicking a row opens that report (the highlighted row tracks the visible report), and the window subtitle shows the matching job directory ID. "New Analysis" returns to the home screen; the context menu offers open in new window, reveal in Finder, and delete. History is rebuilt from disk across app restarts.
 - **Duplicate-analysis prompt**: before a new job starts, the app computes the main file's SHA256 incrementally. If a completed report with identical content still exists on disk, a dialog offers "Open Existing Report / Analyze Again / Cancel". Re-analysis is allowed; deleting all matching copies removes the prompt. Failed/uncompleted jobs are ignored.
 - **Task folder names**: `serve` creates job folders as `job-<epochMs>-<6-digit-seq>-<source-slug>` (e.g. `job-1798473957123-804205-NOH_AN00_sample`) so folders in Finder/Terminal are recognizable. Legacy `job-<digits>-<digits>` folders remain valid. Windows `serve` uses the same more readable naming; its web workflow is unchanged.

@@ -1503,10 +1503,32 @@ pub(crate) fn power_section(c: &PanelsCtx<'_>, bridge_attached: bool) -> String 
     // 5. 自本次充电以来累计专区（合并内联条形视图与排名表）
     h.push_str("<div class=\"pv2-card\" id=\"pv2-cum-section\"><h3 style=\"margin-top:0\">自本次充电以来累计耗电专区（since-charged · Estimated 模型估算）</h3>");
     h.push_str("<p class=\"pv2-note\">AOSP STATS_SINCE_CHARGED 累计口径（自上次充电会话累计，非选中时段差分），为模型估算值（含比例分摊），不与 measured 库仑计或窗口掉电相加。图表与排名已合并为下表的「数值 + 同行内联条形」。</p>");
+    if p.model_audit.quality_evidence.is_some() {
+        h.push_str("<div class=\"pv2-card pv2-explain\"><h4>模型质量与覆盖提示</h4>");
+        for warning in &p.model_audit.warnings {
+            h.push_str(&format!(
+                "<p class=\"pv2-note\"><strong>{}</strong>：{}</p>",
+                esc(&warning.code),
+                esc(&warning.detail)
+            ));
+        }
+        for issue in &p.model_audit.component_issues {
+            h.push_str(&format!(
+                "<p class=\"pv2-note\">{}：{} 第 {} 行原始值 {}，参照 {}={}；源数据单位/数值异常。</p>",
+                esc(&issue.code),
+                esc(&issue.raw_name),
+                issue.occurrence + 1,
+                esc(&format_mah_precise(issue.value_mah)),
+                esc(&issue.reference_kind),
+                esc(&format_mah_precise(issue.reference_mah)),
+            ));
+        }
+        h.push_str("</div>");
+    }
     if p.power_use_has_data {
         h.push_str(&help_block(
             "? 屏幕 mAh、比例分摊 mAh 与 Σuid 分母口径详解",
-            "<p class=\"pv2-note\">1. 数据来源：checkin <code>pwi</code> 记录（AOSP v23+ C1 布局，UID 行第 6–9 列依次为 computedPower、isSystem/shouldHide 标志、screenPowerMah、proportionalSmearMah），只读直读，未改写解析层；累计 mAh 与 <code>power-use</code> CLI 同源（build_power_use）。</p>\
+            "<p class=\"pv2-note\">1. 数据来源：checkin <code>pwi</code> 记录（AOSP v23+ C1 布局：UID 行依次为 computedPower、isSystem、screenPowerMah、proportionalSmearMah；具名系统项第二值为 shouldHide），累计 mAh 与 <code>power-use</code> CLI 同源（build_power_use）。</p>\
             <p class=\"pv2-note\">2. 其中屏幕 mAh（screenPowerMah）：POWER_COMPONENT_SCREEN 分量摊到该 UID 的估算电量。比如某应用亮屏期间贡献了屏幕消耗，这部分既算在它的累计总 mAh 里，也单独在屏幕子列标出，方便看「它的耗电是不是主要来自亮屏」。</p>\
             <p class=\"pv2-note\">3. 比例分摊 mAh（proportionalSmearMah）：整机有一部分耗电（如部分射频/基带/内核/器件公共开销）无法直接点名到某个应用，AOSP 的 ProportionalAttributionCalculator 按各 UID 自身模型功耗占比做比例分摊（smear）摊派进去。这个份额随模型重算会变（所以多快照差分时可能出现负窗，那是重分摊而非「负耗电」）。</p>\
             <p class=\"pv2-note\">4. 占比分母是 Σ 全部 pwi uid 行（应用侧模型总消耗），不是整机实测掉电，也不是整机模型算耗（后者见上方 pws 值）；具名系统项与 unacc 不在该分母内。</p>",
@@ -2242,7 +2264,9 @@ fn drain_window_card(
 
     // 右：先综合多源证据，再保留锁名与唤醒原因下钻。
     h.push_str("<div><h4>为什么耗电（窗内上下文证据）</h4>");
-    h.push_str("<div class=\"pv2-card\" style=\"padding:8px;margin:0 0 8px\" data-power-causes=\"1\">");
+    h.push_str(
+        "<div class=\"pv2-card\" style=\"padding:8px;margin:0 0 8px\" data-power-causes=\"1\">",
+    );
     h.push_str(&format!(
         "<p class=\"pv2-note\" style=\"margin-top:0\"><strong>{}</strong><br>{}</p>",
         power_bi("本窗候选原因", "Candidate factors in this window"),
@@ -2274,7 +2298,10 @@ fn drain_window_card(
         h.push_str("<details class=\"pv2-details\" data-power-evidence=\"1\"><summary>");
         h.push_str(&power_bi(
             &format!("本窗证据明细（{} 项）", w.evidence.len()),
-            &format!("Observed evidence in this window ({} items)", w.evidence.len()),
+            &format!(
+                "Observed evidence in this window ({} items)",
+                w.evidence.len()
+            ),
         ));
         h.push_str("</summary>");
         for row in &w.evidence {
@@ -4286,6 +4313,8 @@ mod tests {
                         record_count: 0,
                     },
                     window: window.clone(),
+                    window_kind: None,
+                    discharge_window: None,
                     rules: Vec::new(),
                     findings: Vec::new(),
                     skipped: Vec::new(),

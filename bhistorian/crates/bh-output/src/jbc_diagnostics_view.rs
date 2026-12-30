@@ -109,6 +109,8 @@ mod tests {
             den,
             ppm: None,
             zero_denominator_reason: reason.map(str::to_string),
+            metric_kind: "ratio".to_string(),
+            not_applicable_reason: None,
         }
     }
 

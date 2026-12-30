@@ -6,8 +6,10 @@
   "required": [
     "capabilities",
     "case",
+    "core_metric_rows",
     "findings",
     "omitted",
+    "power_facts",
     "schema_version",
     "selection_rules",
     "series_natures",
@@ -52,6 +54,12 @@
           "$ref": "#/definitions/AiContextCase"
         }
       ]
+    },
+    "core_metric_rows": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/AiMetricRow"
+      }
     },
     "ctf": {
       "description": "P85：可选 read-time ctf 摘要（None 时 serde 省略字段，默认 JSON 字节不变； 旧反序列化兼容——缺失该字段按 None 处理）。",
@@ -134,6 +142,9 @@
         }
       ]
     },
+    "power_facts": {
+      "$ref": "#/definitions/AiPowerFacts"
+    },
     "schema_version": {
       "description": "报告版本，必须为 \"ai-context/v1\"。",
       "type": "string",
@@ -163,6 +174,16 @@
     "truncated": {
       "description": "是否发生预算截断。",
       "type": "boolean"
+    },
+    "vendor_reported": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/AiVendorSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "wmct": {
       "description": "P87：可选 read-time wmct 摘要（None 时 serde 省略字段，默认 JSON 字节不变； 旧反序列化兼容——缺失该字段按 None 处理）。",
@@ -519,6 +540,15 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "history_summaries": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/BhHistoryOverview"
+          }
+        },
         "omitted_count": {
           "description": "被省略行数（findings_total-selected_count）。",
           "type": "integer",
@@ -772,7 +802,8 @@
       "required": [
         "record_count",
         "top_metrics",
-        "window"
+        "window",
+        "window_kind"
       ],
       "properties": {
         "record_count": {
@@ -807,6 +838,167 @@
               "$ref": "#/definitions/SummaryWindow"
             }
           ]
+        },
+        "window_kind": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AiMetricRow": {
+      "type": "object",
+      "required": [
+        "entity_key",
+        "metric_name",
+        "record_id",
+        "value",
+        "value_field"
+      ],
+      "properties": {
+        "entity_key": {
+          "type": "string"
+        },
+        "metric_name": {
+          "type": "string"
+        },
+        "record_id": {
+          "type": "string"
+        },
+        "value": {
+          "type": "number",
+          "format": "double"
+        },
+        "value_field": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AiPowerFacts": {
+      "type": "object",
+      "required": [
+        "warnings"
+      ],
+      "properties": {
+        "app_power_sum_mah": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "battery_capacity_mah": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "coverage_ratio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "discharge_total_mah": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "discharge_window": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DischargeWindow"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model_total_mah": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AiVendorSeries": {
+      "type": "object",
+      "required": [
+        "first_t_us",
+        "first_value",
+        "last_t_us",
+        "last_value",
+        "metric_name",
+        "sample_count",
+        "unit"
+      ],
+      "properties": {
+        "first_t_us": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "first_value": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "last_t_us": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "last_value": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "metric_name": {
+          "type": "string"
+        },
+        "sample_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "unit": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AiVendorSummary": {
+      "type": "object",
+      "required": [
+        "calibrated",
+        "nature",
+        "series",
+        "vendor_id"
+      ],
+      "properties": {
+        "calibrated": {
+          "type": "boolean"
+        },
+        "nature": {
+          "type": "string"
+        },
+        "series": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AiVendorSeries"
+          }
+        },
+        "vendor_id": {
+          "type": "string"
         }
       },
       "additionalProperties": false
@@ -855,6 +1047,44 @@
       },
       "additionalProperties": false
     },
+    "BhHistoryOverview": {
+      "type": "object",
+      "required": [
+        "duration_text",
+        "end_text",
+        "index",
+        "level_drop",
+        "option_text",
+        "rate_text",
+        "start_text"
+      ],
+      "properties": {
+        "duration_text": {
+          "type": "string"
+        },
+        "end_text": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "level_drop": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "option_text": {
+          "type": "string"
+        },
+        "rate_text": {
+          "type": "string"
+        },
+        "start_text": {
+          "type": "string"
+        }
+      }
+    },
     "CapabilityDetailSummary": {
       "description": "capability-detail 有界摘要（不嵌逐字段全表；缺口计数＋类别级状态）。",
       "type": "object",
@@ -863,12 +1093,14 @@
         "compat_profile",
         "complete_entries",
         "field_detail_omitted",
+        "layout_category_status",
         "partial_entries",
+        "projection_status_known",
         "unsupported_fields"
       ],
       "properties": {
         "category_status": {
-          "description": "类别级状态（field 不含 '.' 的条目；category→status）。",
+          "description": "类别级状态。v2 中表示实际投影状态；v1 中仅为历史布局状态。",
           "type": "array",
           "items": {
             "type": "array",
@@ -898,11 +1130,32 @@
           "description": "逐字段缺口是否被省略（预算截断时 true；完整表见 case capability-detail.json）。",
           "type": "boolean"
         },
+        "layout_category_status": {
+          "description": "v2 单独保留布局状态，避免与记录是否实际发射混淆。",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "maxItems": 2,
+            "minItems": 2
+          }
+        },
         "partial_entries": {
           "description": "partial 条目数。",
           "type": "integer",
           "format": "uint64",
           "minimum": 0.0
+        },
+        "projection_status_known": {
+          "description": "v2 的实际投影状态是否可用；v1 旧 case 为 false。",
+          "type": "boolean"
         },
         "report_version": {
           "description": "观测 reportVersion（无有效 vers 为 null）。",
@@ -1036,6 +1289,27 @@
       },
       "additionalProperties": false
     },
+    "DischargeWindow": {
+      "type": "object",
+      "required": [
+        "duration_ms",
+        "kind",
+        "source_field"
+      ],
+      "properties": {
+        "duration_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "source_field": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "EvidenceStrengthDto": {
       "type": "string",
       "enum": [
@@ -1101,6 +1375,15 @@
         "rule_id"
       ],
       "properties": {
+        "dimensions": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "entity_key": {
           "description": "实体键。",
           "type": "string"
@@ -1174,6 +1457,15 @@
         "threshold"
       ],
       "properties": {
+        "dimensions": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "entity_key": {
           "description": "实体键（无实体为空串）。",
           "type": "string"
@@ -1255,6 +1547,9 @@
     "JbcMetric": {
       "description": "单个指标（num/den/ppm + 零分母原因；整数口径）。",
       "type": "object",
+      "required": [
+        "metric_kind"
+      ],
       "properties": {
         "den": {
           "description": "分母（零分母亦照实写 0）。",
@@ -1264,6 +1559,17 @@
           ],
           "format": "uint64",
           "minimum": 0.0
+        },
+        "metric_kind": {
+          "description": "指标类别：ratio/distribution_total/count。",
+          "type": "string"
+        },
+        "not_applicable_reason": {
+          "description": "非比例或当前不可计算的原因。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "num": {
           "description": "分子（无分母语义时为 null，如逐索引份额总指标）。",
@@ -1284,7 +1590,7 @@
           "minimum": 0.0
         },
         "zero_denominator_reason": {
-          "description": "零分母／不适用原因（no_pair_keys/no_completion_groups/no_stop_events/table_unresolved）。",
+          "description": "零分母原因；den>0 时不得用此字段表示非比例语义。",
           "type": [
             "string",
             "null"

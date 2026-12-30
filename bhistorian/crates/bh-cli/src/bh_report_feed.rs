@@ -5,12 +5,14 @@ use bh_output::bh_app_stats::build_app_data;
 use bh_output::bh_checkin_model::{parse_checkin_model, BhCheckinModelInput, BhSensorInfo};
 use bh_output::bh_history_stats::build_history_data;
 use bh_output::bh_report_model::BhReportData;
-use bh_output::bh_system_stats::build_system_data;
+use bh_output::bh_system_stats::{build_system_data, build_system_data_corrected};
 
 pub fn build_bh_report_data(
     text: &str,
     pkgs: &[PackageInfo],
     upm: &PackageUIDMapping,
+    log_timezone: Option<&str>,
+    presentation: Option<&crate::ReportPresentation>,
 ) -> BhReportData {
     let sensors: BTreeMap<i32, BhSensorInfo> = BTreeMap::new();
     let model = parse_checkin_model(&BhCheckinModelInput {
@@ -28,13 +30,67 @@ pub fn build_bh_report_data(
         upm,
         false,
     );
-    let history = build_history_data(&rep.summaries, crate::go_time_string_ms);
-    let system = build_system_data(&model, true);
+    let (history, system) = if let Some(presentation) = presentation {
+        let timezone = presentation
+            .display_timezone
+            .as_deref()
+            .or(log_timezone)
+            .and_then(|name| name.parse::<chrono_tz::Tz>().ok())
+            .unwrap_or(chrono_tz::UTC);
+        (
+            build_history_data(&rep.summaries, |ms| go_time_string_in_zone(ms, timezone)),
+            build_system_data_corrected(&model, true),
+        )
+    } else {
+        (
+            build_history_data(&rep.summaries, crate::go_time_string_ms),
+            build_system_data(&model, true),
+        )
+    };
     let app = build_app_data(&model);
     BhReportData {
         system,
         history,
         app,
         notes: Vec::new(),
+    }
+}
+
+fn go_time_string_in_zone(ms: i64, timezone: chrono_tz::Tz) -> String {
+    use chrono::TimeZone;
+    let Some(utc) = chrono::Utc.timestamp_millis_opt(ms).single() else {
+        return crate::go_time_string_ms(ms);
+    };
+    let local = utc.with_timezone(&timezone);
+    let mut fraction = format!("{:03}", ms.rem_euclid(1_000));
+    while fraction.ends_with('0') {
+        fraction.pop();
+    }
+    if !fraction.is_empty() {
+        fraction.insert(0, '.');
+    }
+    format!(
+        "{}{} {} {}",
+        local.format("%Y-%m-%d %H:%M:%S"),
+        fraction,
+        local.format("%z"),
+        local.format("%Z")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::go_time_string_in_zone;
+
+    #[test]
+    fn display_timezone_changes_only_the_timestamp_representation() {
+        assert_eq!(
+            go_time_string_in_zone(0, chrono_tz::Asia::Shanghai),
+            "1970-01-01 08:00:00 +0800 CST"
+        );
+        assert_eq!(
+            go_time_string_in_zone(1_234, chrono_tz::UTC),
+            "1970-01-01 00:00:01.234 +0000 UTC"
+        );
     }
 }

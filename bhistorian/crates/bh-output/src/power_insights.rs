@@ -276,6 +276,7 @@ pub struct PowerInsightsView {
     pub power_use_app_power_sum_mah: f64,
     pub power_use_app_count: u64,
     pub power_use_has_data: bool,
+    pub model_audit: bh_checkin::power::PowerModelAudit,
     pub cumulative_apps: Vec<CumulativeAppRow>,
     pub pwi_components: Vec<PwiComponentGroup>,
     pub pwi_c1_short_rows: usize,
@@ -1013,7 +1014,11 @@ fn build_dcpu_data(
         buckets.push(DcpuBucket {
             t_us: t,
             start_us,
-            apps: app_grouped.remove(&t).unwrap_or_default().into_iter().collect(),
+            apps: app_grouped
+                .remove(&t)
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
             system_cpu_ms: sys_grouped.remove(&t),
         });
         prev_t = Some(t);
@@ -1062,11 +1067,7 @@ fn dcpu_system_cpu_ms_in_window(dcpu: &DcpuData, a: i64, b: i64) -> Option<i64> 
             continue;
         }
         found = true;
-        total = total.saturating_add(prorated_cpu_ms(
-            cpu_ms,
-            ov_us / 1_000,
-            bucket_ms,
-        ));
+        total = total.saturating_add(prorated_cpu_ms(cpu_ms, ov_us / 1_000, bucket_ms));
     }
     found.then_some(total)
 }
@@ -1109,7 +1110,14 @@ impl<'a> HistorySignals<'a> {
             if observed {
                 intervals.insert(
                     token,
-                    bool_intervals(records, token, clear_times, overflow_us, domain_end_us, "state"),
+                    bool_intervals(
+                        records,
+                        token,
+                        clear_times,
+                        overflow_us,
+                        domain_end_us,
+                        "state",
+                    ),
                 );
             }
         }
@@ -1142,9 +1150,7 @@ impl<'a> HistorySignals<'a> {
     }
 
     fn duration_us(&self, token: &str, a: i64, b: i64) -> Option<i64> {
-        self.intervals
-            .get(token)
-            .map(|iv| sum_overlap_us(iv, a, b))
+        self.intervals.get(token).map(|iv| sum_overlap_us(iv, a, b))
     }
 
     fn start_count(&self, token: &str, a: i64, b: i64) -> u64 {
@@ -1289,8 +1295,8 @@ fn collect_window_facts(
         }
     }
     let lock_ranges = merge_intervals(lock_ranges);
-    let wakelock_us = (!lock_ranges.is_empty())
-        .then(|| lock_ranges.iter().map(|(s, e)| e - s).sum::<i64>());
+    let wakelock_us =
+        (!lock_ranges.is_empty()).then(|| lock_ranges.iter().map(|(s, e)| e - s).sum::<i64>());
     let wakelock_screen_on_us = if screen_observed && wakelock_us.is_some() {
         Some(
             lock_ranges
@@ -1408,8 +1414,16 @@ fn coverage_cause(
         key,
         label_zh,
         label_en,
-        format!("状态开启占比 {} · 累计 {}", format_percent(ratio), format_duration_us(duration_us)),
-        format!("Active for {} of the window · {}", format_percent(ratio), format_duration_us(duration_us)),
+        format!(
+            "状态开启占比 {} · 累计 {}",
+            format_percent(ratio),
+            format_duration_us(duration_us)
+        ),
+        format!(
+            "Active for {} of the window · {}",
+            format_percent(ratio),
+            format_duration_us(duration_us)
+        ),
         strength_milli + ratio.round() as i64,
     );
 }
@@ -1425,8 +1439,16 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             "screen",
             "屏幕",
             "Screen",
-            format!("开启占比 {} · 亮屏 {}", format_percent(ratio), format_duration_us(screen_us)),
-            format!("On for {} · {}", format_percent(ratio), format_duration_us(screen_us)),
+            format!(
+                "开启占比 {} · 亮屏 {}",
+                format_percent(ratio),
+                format_duration_us(screen_us)
+            ),
+            format!(
+                "On for {} · {}",
+                format_percent(ratio),
+                format_duration_us(screen_us)
+            ),
             "derived",
             "history S",
         );
@@ -1436,13 +1458,24 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             let mut detail_en = format!("Screen on for {} of the window", format_percent(ratio));
             if let Some(b) = facts.brightness {
                 detail_zh.push_str(&format!(" · 亮度档位均值 {:.1}/4", b.weighted_mean));
-                detail_en.push_str(&format!(" · mean brightness level {:.1}/4", b.weighted_mean));
+                detail_en.push_str(&format!(
+                    " · mean brightness level {:.1}/4",
+                    b.weighted_mean
+                ));
             }
             cause(
                 &mut causes,
                 "screen",
-                if high_brightness { "屏幕常亮 / 高亮度" } else { "屏幕开启" },
-                if high_brightness { "Screen on / high brightness" } else { "Screen on" },
+                if high_brightness {
+                    "屏幕常亮 / 高亮度"
+                } else {
+                    "屏幕开启"
+                },
+                if high_brightness {
+                    "Screen on / high brightness"
+                } else {
+                    "Screen on"
+                },
                 detail_zh,
                 detail_en,
                 1_000 + ratio.round() as i64 + if high_brightness { 20 } else { 0 },
@@ -1476,32 +1509,81 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
     if let Some(total) = facts.wakelock_us {
         let value = match (facts.wakelock_screen_on_us, facts.wakelock_screen_off_us) {
             (Some(on), Some(off)) => (
-                format!("总持有 {} · 亮屏 {} · 熄屏 {}", format_duration_us(total), format_duration_us(on), format_duration_us(off)),
-                format!("Total {} · screen on {} · screen off {}", format_duration_us(total), format_duration_us(on), format_duration_us(off)),
+                format!(
+                    "总持有 {} · 亮屏 {} · 熄屏 {}",
+                    format_duration_us(total),
+                    format_duration_us(on),
+                    format_duration_us(off)
+                ),
+                format!(
+                    "Total {} · screen on {} · screen off {}",
+                    format_duration_us(total),
+                    format_duration_us(on),
+                    format_duration_us(off)
+                ),
             ),
             _ => (
                 format!("总持有 {} · 亮灭屏拆分缺测", format_duration_us(total)),
-                format!("Total {} · screen-state split unavailable", format_duration_us(total)),
+                format!(
+                    "Total {} · screen-state split unavailable",
+                    format_duration_us(total)
+                ),
             ),
         };
-        evidence(&mut rows, "wakelock", "部分唤醒锁", "Partial wakelocks", value.0, value.1, "derived", "history w");
+        evidence(
+            &mut rows,
+            "wakelock",
+            "部分唤醒锁",
+            "Partial wakelocks",
+            value.0,
+            value.1,
+            "derived",
+            "history w",
+        );
         if let Some(off) = facts.wakelock_screen_off_us.filter(|v| *v >= 1_000_000) {
-            let screen_off_us = facts.screen_on_us.map(|on| (win - on).max(0)).unwrap_or(win);
+            let screen_off_us = facts
+                .screen_on_us
+                .map(|on| (win - on).max(0))
+                .unwrap_or(win);
             cause(
                 &mut causes,
                 "wakelock_off",
                 "熄屏持锁",
                 "Screen-off wakelock",
-                format!("熄屏持锁 {}（占熄屏时间 {}）", format_duration_us(off), format_percent(pct(off, screen_off_us))),
-                format!("Held with screen off for {} ({} of screen-off time)", format_duration_us(off), format_percent(pct(off, screen_off_us))),
+                format!(
+                    "熄屏持锁 {}（占熄屏时间 {}）",
+                    format_duration_us(off),
+                    format_percent(pct(off, screen_off_us))
+                ),
+                format!(
+                    "Held with screen off for {} ({} of screen-off time)",
+                    format_duration_us(off),
+                    format_percent(pct(off, screen_off_us))
+                ),
                 950 + pct(off, win).round() as i64,
             );
         }
         if let Some(on) = facts.wakelock_screen_on_us.filter(|v| *v >= 1_000_000) {
-            coverage_cause(&mut causes, "wakelock_on", "亮屏持锁", "Screen-on wakelock", on, win, 400);
+            coverage_cause(
+                &mut causes,
+                "wakelock_on",
+                "亮屏持锁",
+                "Screen-on wakelock",
+                on,
+                win,
+                400,
+            );
         }
         if facts.screen_on_us.is_none() && total >= 1_000_000 {
-            coverage_cause(&mut causes, "wakelock", "部分唤醒锁", "Partial wakelock", total, win, 800);
+            coverage_cause(
+                &mut causes,
+                "wakelock",
+                "部分唤醒锁",
+                "Partial wakelock",
+                total,
+                win,
+                800,
+            );
         }
     }
     if let Some(cpu_ms) = facts.system_cpu_ms {
@@ -1516,15 +1598,32 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             format_duration_ms(cpu_ms),
             format_percent(equivalent_pct)
         );
-        evidence(&mut rows, "cpu", "整机 CPU", "Device CPU", value_zh, value_en, "derived", "history Dcpu");
+        evidence(
+            &mut rows,
+            "cpu",
+            "整机 CPU",
+            "Device CPU",
+            value_zh,
+            value_en,
+            "derived",
+            "history Dcpu",
+        );
         if cpu_ms >= 1_000 && equivalent_pct >= 2.0 {
             cause(
                 &mut causes,
                 "cpu",
                 "CPU 活跃",
                 "CPU activity",
-                format!("整机 CPU user+sys {} · 窗长当量 {}", format_duration_ms(cpu_ms), format_percent(equivalent_pct)),
-                format!("Device CPU user+sys {} · {} of window length", format_duration_ms(cpu_ms), format_percent(equivalent_pct)),
+                format!(
+                    "整机 CPU user+sys {} · 窗长当量 {}",
+                    format_duration_ms(cpu_ms),
+                    format_percent(equivalent_pct)
+                ),
+                format!(
+                    "Device CPU user+sys {} · {} of window length",
+                    format_duration_ms(cpu_ms),
+                    format_percent(equivalent_pct)
+                ),
                 900 + equivalent_pct.min(300.0).round() as i64,
             );
         }
@@ -1536,8 +1635,16 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             "mobile_radio",
             "移动网络射频",
             "Mobile radio",
-            format!("活跃占比 {} · 累计 {}", format_percent(ratio), format_duration_us(radio_us)),
-            format!("Active for {} · {}", format_percent(ratio), format_duration_us(radio_us)),
+            format!(
+                "活跃占比 {} · 累计 {}",
+                format_percent(ratio),
+                format_duration_us(radio_us)
+            ),
+            format!(
+                "Active for {} · {}",
+                format_percent(ratio),
+                format_duration_us(radio_us)
+            ),
             "derived",
             "history Pr",
         );
@@ -1552,8 +1659,16 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             cause(
                 &mut causes,
                 "mobile_radio",
-                if weak { "移动网络射频 / 弱信号" } else { "移动网络射频" },
-                if weak { "Mobile radio / weak signal" } else { "Mobile radio" },
+                if weak {
+                    "移动网络射频 / 弱信号"
+                } else {
+                    "移动网络射频"
+                },
+                if weak {
+                    "Mobile radio / weak signal"
+                } else {
+                    "Mobile radio"
+                },
                 detail_zh,
                 detail_en,
                 850 + ratio.round() as i64 + if weak { 30 } else { 0 },
@@ -1566,8 +1681,14 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             "signal",
             "移动网络信号",
             "Mobile signal",
-            format!("档位均值 {:.1}/4 · 范围 {}–{} · 变化 {} 次", s.weighted_mean, s.min, s.max, s.changes),
-            format!("Mean level {:.1}/4 · range {}–{} · {} changes", s.weighted_mean, s.min, s.max, s.changes),
+            format!(
+                "档位均值 {:.1}/4 · 范围 {}–{} · 变化 {} 次",
+                s.weighted_mean, s.min, s.max, s.changes
+            ),
+            format!(
+                "Mean level {:.1}/4 · range {}–{} · {} changes",
+                s.weighted_mean, s.min, s.max, s.changes
+            ),
             "derived",
             "history Pss",
         );
@@ -1591,12 +1712,28 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             "wifi",
             "Wi-Fi",
             "Wi-Fi",
-            format!("开启占比 {} · 累计 {}", format_percent(ratio), format_duration_us(wifi_us)),
-            format!("On for {} · {}", format_percent(ratio), format_duration_us(wifi_us)),
+            format!(
+                "开启占比 {} · 累计 {}",
+                format_percent(ratio),
+                format_duration_us(wifi_us)
+            ),
+            format!(
+                "On for {} · {}",
+                format_percent(ratio),
+                format_duration_us(wifi_us)
+            ),
             "derived",
             "history W",
         );
-        coverage_cause(&mut causes, "wifi", "Wi-Fi 开启", "Wi-Fi on", wifi_us, win, 300);
+        coverage_cause(
+            &mut causes,
+            "wifi",
+            "Wi-Fi 开启",
+            "Wi-Fi on",
+            wifi_us,
+            win,
+            300,
+        );
     }
     if let Some(radio_us) = facts.wifi_radio_us.filter(|v| *v > 0) {
         evidence(
@@ -1604,8 +1741,16 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             "wifi_radio",
             "Wi-Fi 射频",
             "Wi-Fi radio",
-            format!("活跃占比 {} · 累计 {}", format_percent(pct(radio_us, win)), format_duration_us(radio_us)),
-            format!("Active for {} · {}", format_percent(pct(radio_us, win)), format_duration_us(radio_us)),
+            format!(
+                "活跃占比 {} · 累计 {}",
+                format_percent(pct(radio_us, win)),
+                format_duration_us(radio_us)
+            ),
+            format!(
+                "Active for {} · {}",
+                format_percent(pct(radio_us, win)),
+                format_duration_us(radio_us)
+            ),
             "derived",
             "history Wr",
         );
@@ -1617,8 +1762,16 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             "wifi_scan",
             "Wi-Fi 扫描",
             "Wi-Fi scanning",
-            format!("开始 {} 次 · 扫描状态累计 {}", facts.wifi_scan_count, format_duration_us(scan_us)),
-            format!("{} starts · scanning state {}", facts.wifi_scan_count, format_duration_us(scan_us)),
+            format!(
+                "开始 {} 次 · 扫描状态累计 {}",
+                facts.wifi_scan_count,
+                format_duration_us(scan_us)
+            ),
+            format!(
+                "{} starts · scanning state {}",
+                facts.wifi_scan_count,
+                format_duration_us(scan_us)
+            ),
             "derived",
             "history Ws",
         );
@@ -1627,8 +1780,16 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             "wifi_scan",
             "Wi-Fi 扫描",
             "Wi-Fi scanning",
-            format!("扫描开始 {} 次 · 状态累计 {}", facts.wifi_scan_count, format_duration_us(scan_us)),
-            format!("{} scan starts · scanning state {}", facts.wifi_scan_count, format_duration_us(scan_us)),
+            format!(
+                "扫描开始 {} 次 · 状态累计 {}",
+                facts.wifi_scan_count,
+                format_duration_us(scan_us)
+            ),
+            format!(
+                "{} scan starts · scanning state {}",
+                facts.wifi_scan_count,
+                format_duration_us(scan_us)
+            ),
             600 + facts.wifi_scan_count.min(100) as i64,
         );
     }
@@ -1638,9 +1799,30 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
         (facts.audio_us, "audio", "音频", "Audio", "a", 650),
         (facts.video_us, "video", "视频", "Video", "v", 650),
         (facts.camera_us, "camera", "相机", "Camera", "ca", 720),
-        (facts.flashlight_us, "flashlight", "闪光灯", "Flashlight", "fl", 720),
-        (facts.bluetooth_us, "bluetooth", "蓝牙", "Bluetooth", "b", 480),
-        (facts.ble_scan_us, "ble_scan", "BLE 扫描", "BLE scanning", "bles", 580),
+        (
+            facts.flashlight_us,
+            "flashlight",
+            "闪光灯",
+            "Flashlight",
+            "fl",
+            720,
+        ),
+        (
+            facts.bluetooth_us,
+            "bluetooth",
+            "蓝牙",
+            "Bluetooth",
+            "b",
+            480,
+        ),
+        (
+            facts.ble_scan_us,
+            "ble_scan",
+            "BLE 扫描",
+            "BLE scanning",
+            "bles",
+            580,
+        ),
     ] {
         if let Some(us) = duration.filter(|v| *v > 0) {
             evidence(
@@ -1648,8 +1830,16 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
                 key,
                 zh,
                 en,
-                format!("开启占比 {} · 累计 {}", format_percent(pct(us, win)), format_duration_us(us)),
-                format!("Active for {} · {}", format_percent(pct(us, win)), format_duration_us(us)),
+                format!(
+                    "开启占比 {} · 累计 {}",
+                    format_percent(pct(us, win)),
+                    format_duration_us(us)
+                ),
+                format!(
+                    "Active for {} · {}",
+                    format_percent(pct(us, win)),
+                    format_duration_us(us)
+                ),
                 "derived",
                 &format!("history {token}"),
             );
@@ -1662,8 +1852,18 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             "scheduling",
             "任务调度",
             "Task scheduling",
-            format!("Job 累计 {} · {} 段 · Alarm {} 次", format_duration_us(facts.job_us), facts.job_count, facts.alarm_count),
-            format!("Jobs {} · {} intervals · {} alarms", format_duration_us(facts.job_us), facts.job_count, facts.alarm_count),
+            format!(
+                "Job 累计 {} · {} 段 · Alarm {} 次",
+                format_duration_us(facts.job_us),
+                facts.job_count,
+                facts.alarm_count
+            ),
+            format!(
+                "Jobs {} · {} intervals · {} alarms",
+                format_duration_us(facts.job_us),
+                facts.job_count,
+                facts.alarm_count
+            ),
             "derived",
             "history Ejb / Eal",
         );
@@ -1672,8 +1872,18 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             "scheduling",
             "Job / Alarm 调度",
             "Job / Alarm scheduling",
-            format!("Job 累计 {} · {} 段 · Alarm {} 次（按 UID 累加，可重叠）", format_duration_us(facts.job_us), facts.job_count, facts.alarm_count),
-            format!("Jobs {} · {} intervals · {} alarms (summed by UID; may overlap)", format_duration_us(facts.job_us), facts.job_count, facts.alarm_count),
+            format!(
+                "Job 累计 {} · {} 段 · Alarm {} 次（按 UID 累加，可重叠）",
+                format_duration_us(facts.job_us),
+                facts.job_count,
+                facts.alarm_count
+            ),
+            format!(
+                "Jobs {} · {} intervals · {} alarms (summed by UID; may overlap)",
+                format_duration_us(facts.job_us),
+                facts.job_count,
+                facts.alarm_count
+            ),
             500 + pct(facts.job_us, win).round() as i64 + facts.alarm_count.min(50) as i64,
         );
     }
@@ -1683,8 +1893,14 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             "wakeup",
             "唤醒活动",
             "Wakeup activity",
-            format!("应用唤醒 Ewa {} 次 · 系统唤醒原因 wr {} 次", facts.wakeup_count, facts.wakeup_reason_count),
-            format!("App wakeups (Ewa) {} · wakeup reasons (wr) {}", facts.wakeup_count, facts.wakeup_reason_count),
+            format!(
+                "应用唤醒 Ewa {} 次 · 系统唤醒原因 wr {} 次",
+                facts.wakeup_count, facts.wakeup_reason_count
+            ),
+            format!(
+                "App wakeups (Ewa) {} · wakeup reasons (wr) {}",
+                facts.wakeup_count, facts.wakeup_reason_count
+            ),
             "measured",
             "history Ewa / wr",
         );
@@ -1693,8 +1909,14 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             "wakeup",
             "系统 / 应用唤醒",
             "System / app wakeups",
-            format!("Ewa {} 次 · wr {} 次", facts.wakeup_count, facts.wakeup_reason_count),
-            format!("Ewa {} · wr {}", facts.wakeup_count, facts.wakeup_reason_count),
+            format!(
+                "Ewa {} 次 · wr {} 次",
+                facts.wakeup_count, facts.wakeup_reason_count
+            ),
+            format!(
+                "Ewa {} · wr {}",
+                facts.wakeup_count, facts.wakeup_reason_count
+            ),
             480 + (facts.wakeup_count + facts.wakeup_reason_count).min(100) as i64,
         );
     }
@@ -1708,8 +1930,16 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
                 key,
                 zh,
                 en,
-                format!("{} · 占比 {}", format_duration_us(us), format_percent(pct(us, win))),
-                format!("{} · {}", format_duration_us(us), format_percent(pct(us, win))),
+                format!(
+                    "{} · 占比 {}",
+                    format_duration_us(us),
+                    format_percent(pct(us, win))
+                ),
+                format!(
+                    "{} · {}",
+                    format_duration_us(us),
+                    format_percent(pct(us, win))
+                ),
                 "derived",
                 "history di",
             );
@@ -1721,8 +1951,16 @@ fn derive_window_attribution(facts: &WindowFacts) -> (Vec<WindowCause>, Vec<Wind
             "aod",
             "息屏显示 / 屏幕 Doze",
             "AOD / screen Doze",
-            format!("{} · 占比 {}", format_duration_us(us), format_percent(pct(us, win))),
-            format!("{} · {}", format_duration_us(us), format_percent(pct(us, win))),
+            format!(
+                "{} · 占比 {}",
+                format_duration_us(us),
+                format_percent(pct(us, win))
+            ),
+            format!(
+                "{} · {}",
+                format_duration_us(us),
+                format_percent(pct(us, win))
+            ),
             "derived",
             "history Sd",
         );
@@ -2591,15 +2829,25 @@ fn build_cumulative_and_components(
                 mah: a.consumed_power_mah,
                 mah_text: fmt_mah_nonzero(a.consumed_power_mah),
                 share_text: format_percent(share),
-                screen_mah_text: extra.map(|e| fmt_mah_nonzero(e.0)),
-                smear_mah_text: extra.map(|e| fmt_mah_nonzero(e.1)),
+                screen_mah_text: a
+                    .screen_power_mah
+                    .map(fmt_mah_nonzero)
+                    .or_else(|| extra.map(|e| fmt_mah_nonzero(e.0))),
+                smear_mah_text: a
+                    .proportional_smear_mah
+                    .map(fmt_mah_nonzero)
+                    .or_else(|| extra.map(|e| fmt_mah_nonzero(e.1))),
                 bar_width_pct: (a.consumed_power_mah / max_mah * 100.0).clamp(0.0, 100.0),
-                is_system_flag: flags.get(&(a.uid as i64)).copied(),
+                is_system_flag: a
+                    .is_system
+                    .map(|v| if v { 1 } else { 0 })
+                    .or_else(|| flags.get(&(a.uid as i64)).copied()),
             }
         })
         .collect();
 
     let mut groups: BTreeMap<String, (f64, Vec<f64>)> = BTreeMap::new();
+    let mut component_occurrences: BTreeMap<String, u64> = BTreeMap::new();
     for r in input.raw_records {
         if r.order_key.metric_name != "checkin.pwi" {
             continue;
@@ -2611,6 +2859,20 @@ fn build_cumulative_and_components(
             continue;
         }
         let Some(mah) = power_of(r) else { continue };
+        let occurrence = component_occurrences.entry(name.to_string()).or_default();
+        let current_occurrence = *occurrence;
+        *occurrence += 1;
+        if !bh_checkin::power::audit_component_value(
+            name,
+            current_occurrence,
+            mah,
+            report.model_audit.model_total_mah,
+            report.model_audit.battery_capacity_mah,
+        )
+        .is_empty()
+        {
+            continue;
+        }
         let e = groups.entry(name.to_string()).or_insert((0.0, Vec::new()));
         e.0 += mah;
         e.1.push(mah);
@@ -2667,6 +2929,7 @@ pub fn build_power_insights(
     let power_use_app_power_sum_mah = pu_report.app_power_sum;
     let power_use_app_count = pu_report.app_count;
     let power_use_has_data = !pu_report.apps.is_empty();
+    let model_audit = pu_report.model_audit.clone();
 
     let (snapshot_windows, snapshot_total_card, snapshot_identity_mode, snapshot_notes) =
         match input.power_window {
@@ -2784,6 +3047,7 @@ pub fn build_power_insights(
             power_use_app_power_sum_mah,
             power_use_app_count,
             power_use_has_data,
+            model_audit: model_audit.clone(),
             cumulative_apps,
             pwi_components,
             pwi_c1_short_rows,
@@ -3128,10 +3392,10 @@ pub fn build_power_insights(
         input.overflow_time_us,
         domain_end_us,
     );
-    let screen_observed = !screen_on_iv.is_empty()
-        || input.history_records.iter().any(|r| token_of(r) == "S");
-    let aod_observed = !doze_iv.is_empty()
-        || input.history_records.iter().any(|r| token_of(r) == "Sd");
+    let screen_observed =
+        !screen_on_iv.is_empty() || input.history_records.iter().any(|r| token_of(r) == "S");
+    let aod_observed =
+        !doze_iv.is_empty() || input.history_records.iter().any(|r| token_of(r) == "Sd");
 
     let mut ewa_ev: Vec<(i64, i64)> = Vec::new();
     let mut etw_ev: Vec<(i64, i64)> = Vec::new();
@@ -4256,6 +4520,7 @@ pub fn build_power_insights(
         power_use_app_power_sum_mah,
         power_use_app_count,
         power_use_has_data,
+        model_audit,
         cumulative_apps,
         pwi_components,
         pwi_c1_short_rows,
@@ -5342,7 +5607,9 @@ mod tests {
         assert!(causes[0].detail_en.contains("mean brightness level 3.4/4"));
         assert!(causes.iter().any(|c| c.key == "cpu"));
         assert!(causes.iter().any(|c| c.key == "wakelock_on"));
-        assert!(rows.iter().any(|r| r.key == "cpu" && r.value_zh.contains("2m")));
+        assert!(rows
+            .iter()
+            .any(|r| r.key == "cpu" && r.value_zh.contains("2m")));
     }
 
     #[test]

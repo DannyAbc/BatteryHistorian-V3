@@ -320,7 +320,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             return
         }
 
-        server.startJob(mainURL: main, vendor: false, traceURL: nil, traceDevice: nil, progress: { [weak self] message in
+        server.startJob(mainURL: main, vendor: homeVC.vendorEnabled, traceURL: nil, traceDevice: nil, progress: { [weak self] message in
             guard let self = self, self.state == .preparing(token) else { return }
             self.progressVC?.updatePreparingMessage(message)
         }) { [weak self] result in

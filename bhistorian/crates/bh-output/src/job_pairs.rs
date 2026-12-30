@@ -308,6 +308,10 @@ pub fn validate_identity(records: &[StandardRecord], source_id: &str) -> Result<
 /// 稳定优先序选择（invalid_only/dropped>0 → scheduled_only/completion_only → merged → paired；
 /// 同级按 canonical 序）。选择不代表异常判定。返回有界 AI DTO。
 pub fn select_ai(view: &JobPairsView) -> AiContextJobPairs {
+    select_ai_with_limit(view, JOB_PAIRS_AI_LIMIT)
+}
+
+pub fn select_ai_with_limit(view: &JobPairsView, limit: usize) -> AiContextJobPairs {
     fn tier(row: &JobPairRow) -> u8 {
         if row.state == "invalid_only" || row.completion_dropped_count > 0 {
             0
@@ -325,10 +329,21 @@ pub fn select_ai(view: &JobPairsView) -> AiContextJobPairs {
         .enumerate()
         .map(|(i, r)| (tier(r), i, r))
         .collect();
-    indexed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let total_time = |row: &JobPairRow| {
+        row.scheduled
+            .as_ref()
+            .map(|s| s.total_time_msec)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(f64::NEG_INFINITY)
+    };
+    indexed.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| total_time(b.2).total_cmp(&total_time(a.2)))
+            .then_with(|| a.1.cmp(&b.1))
+    });
     let rows: Vec<JobPairRow> = indexed
         .iter()
-        .take(JOB_PAIRS_AI_LIMIT)
+        .take(limit)
         .map(|(_, _, r)| (*r).clone())
         .collect();
     let mut dto = AiContextJobPairs {
@@ -435,6 +450,35 @@ mod tests {
             .iter()
             .any(|r| r.job_path == "app.job_pair[m/XXX@c.d]"));
         assert!(view.rows.iter().all(|r| r.job_path != "app.job_pair"));
+    }
+
+    #[test]
+    fn ai_selection_uses_total_time_within_audit_tier() {
+        let mut first = pair_rec(1);
+        let mut second = pair_rec(2);
+        for (rec, total) in [(&mut first, 10.0), (&mut second, 20.0)] {
+            rec.values
+                .insert("scheduled_present".into(), RecordValue::Bool(true));
+            rec.values
+                .insert("total_time_msec".into(), RecordValue::Float(total));
+            rec.values.insert("count".into(), RecordValue::Float(1.0));
+            rec.values
+                .insert("background_time_msec".into(), RecordValue::Int(0));
+            rec.values
+                .insert("background_count".into(), RecordValue::Int(0));
+        }
+        let mut paths = BTreeMap::new();
+        paths.insert(first.id.to_hex(), "app.job_pair[a]".to_string());
+        paths.insert(second.id.to_hex(), "app.job_pair[b]".to_string());
+        let summary = JobPairsSummary {
+            scheduled_only: 2,
+            dropped_completion_groups: 2,
+            ..JobPairsSummary::default()
+        };
+        let view = build_view(&[first, second], &paths, "abc", Some(35), &summary).unwrap();
+        let ai = select_ai_with_limit(&view, 1);
+        assert_eq!(ai.rows[0].scheduled.as_ref().unwrap().total_time_msec, 20.0);
+        assert_eq!(ai.omitted_count, 1);
     }
 
     #[test]

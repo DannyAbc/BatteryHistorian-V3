@@ -104,6 +104,7 @@ pub mod report_overview;
 pub(crate) mod report_v2;
 pub(crate) mod report_v2_i18n;
 pub(crate) mod report_v2_panels;
+pub mod rule_config;
 pub mod svg_charts;
 pub(crate) mod vendor_r4;
 pub use aggregated_wakelock::{
@@ -112,8 +113,9 @@ pub use aggregated_wakelock::{
     AWL_NOTE, AWL_SOURCE_MODE,
 };
 pub use ai_context::{
-    build_ai_context, build_ai_context_with_job_pairs, build_ai_context_with_views, AiContext,
-    AI_CONTEXT_MAX_BYTES, AI_CONTEXT_SCHEMA_VERSION,
+    build_ai_context, build_ai_context_with_job_pairs, build_ai_context_with_views,
+    build_ai_context_with_views_and_job_limit, AiContext, AI_CONTEXT_MAX_BYTES,
+    AI_CONTEXT_SCHEMA_VERSION,
 };
 pub use attribution::{
     build_attribution, AppAttribution, AttributionReport, BucketInfo, BucketingInfo, Conservation,
@@ -142,8 +144,8 @@ pub use fgs_wmct::{
     WMCT_METRIC, WMCT_NOTE,
 };
 pub use findings::{
-    build_findings, derive_findings, Finding, FindingSummary, FindingsReport,
-    FINDINGS_SCHEMA_VERSION, MAX_FINDINGS,
+    build_findings, build_findings_with_config, derive_findings, derive_findings_with_config,
+    Finding, FindingSummary, FindingsReport, FINDINGS_SCHEMA_VERSION, MAX_FINDINGS,
 };
 pub use history_findings_view::{
     build_view as build_history_findings_view, is_history_findings_identity_error,
@@ -403,28 +405,42 @@ pub fn validate_case(case: &Path) -> Result<ValidationReport, OutputError> {
             if !path.exists() {
                 return Ok("absent (capability-detail not stored)".to_string());
             }
-            let d: bh_store::CapabilityDetail = read_json(&path)?;
-            if d.schema_version != bh_store::CAPABILITY_DETAIL_SCHEMA_VERSION {
-                return Err("capability-detail schema_version mismatch".to_string());
-            }
-            if !d.reason_codes_registered() {
-                return Err("capability-detail reason_code not registered".to_string());
-            }
-            let restricted = d
-                .entries
-                .iter()
-                .any(|e| e.compat_profile == bh_store::CompatProfile::Restricted);
+            let value: serde_json::Value = read_json(&path)?;
+            let version = value
+                .get("schema_version")
+                .and_then(|v| v.as_str())
+                .ok_or("capability-detail schema_version missing")?;
+            let (entries, restricted) = match version {
+                bh_store::CAPABILITY_DETAIL_SCHEMA_VERSION => {
+                    let d: bh_store::CapabilityDetail = serde_json::from_value(value)
+                        .map_err(|e| format!("capability-detail parse: {e}"))?;
+                    if !d.reason_codes_registered() {
+                        return Err("capability-detail reason_code not registered".to_string());
+                    }
+                    let restricted = d
+                        .entries
+                        .iter()
+                        .any(|e| e.compat_profile == bh_store::CompatProfile::Restricted);
+                    (d.entries.len(), restricted)
+                }
+                bh_store::CAPABILITY_DETAIL_SCHEMA_VERSION_V2 => {
+                    let d: bh_store::CapabilityDetailV2 = serde_json::from_value(value)
+                        .map_err(|e| format!("capability-detail v2 parse: {e}"))?;
+                    d.validate()?;
+                    (
+                        d.entries.len(),
+                        d.compat_profile() == bh_store::CompatProfile::Restricted,
+                    )
+                }
+                _ => return Err("capability-detail schema_version mismatch".to_string()),
+            };
             if restricted {
                 warnings.push(
                     "RESTRICTED_DEGRADED_CASE: report version unregistered; field-level gaps declared in capability-detail"
                         .to_string(),
                 );
             }
-            Ok(format!(
-                "entries={} restricted={}",
-                d.entries.len(),
-                restricted
-            ))
+            Ok(format!("entries={entries} restricted={restricted}"))
         })(),
     );
 
@@ -589,6 +605,45 @@ pub struct SummaryWindow {
     /// 时间域（wall_clock/elapsed_realtime/uptime/kernel_monotonic）；
     /// 多域="mixed"；无时间记录=null。
     pub axis: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DischargeWindow {
+    pub kind: String,
+    pub duration_ms: i64,
+    pub source_field: String,
+}
+
+pub fn summary_window_kind(records: &[StandardRecord]) -> &'static str {
+    if records.iter().any(|r| {
+        r.order_key.metric_name.starts_with("app.history.")
+            || r.order_key.metric_name.starts_with("system.history.")
+    }) {
+        "history_event_bounds"
+    } else {
+        "record_time_bounds"
+    }
+}
+
+pub fn discharge_window(records: &[StandardRecord]) -> Option<DischargeWindow> {
+    let record = records
+        .iter()
+        .find(|r| r.order_key.metric_name == "battery.time")?;
+    let duration_ms = match record.values.get("battery_realtime_msec") {
+        Some(bh_record::RecordValue::Int(value)) if *value > 0 => *value,
+        Some(bh_record::RecordValue::Float(value))
+            if value.is_finite() && *value > 0.0 && *value <= i64::MAX as f64 =>
+        {
+            *value as i64
+        }
+        _ => return None,
+    };
+    Some(DischargeWindow {
+        kind: "battery_realtime_since_charged".to_string(),
+        duration_ms,
+        source_field: "battery.time.battery_realtime_msec".to_string(),
+    })
 }
 
 /// 从规范记录派生观测窗口（确定性；不依赖当前时间）。
@@ -794,6 +849,10 @@ pub struct ExportManifest {
     pub records_sha256: String,
     pub output_file: String,
     pub ndjson_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables_sha256: Option<String>,
 }
 
 /// 流式 NDJSON 导出：逐行读 records.jsonl、逐行写，不把整个结果载入内存。
@@ -853,6 +912,8 @@ pub fn export_ndjson(case: &Path, out_dir: &Path) -> Result<ExportManifest, Outp
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect(),
+        tables_file: None,
+        tables_sha256: None,
     };
     let manifest_json = serde_json::to_string(&manifest)
         .map_err(|e| OutputError::Internal(format!("export manifest serialize: {e}")))?;

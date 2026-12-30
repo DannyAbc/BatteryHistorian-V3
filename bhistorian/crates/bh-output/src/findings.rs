@@ -6,7 +6,7 @@
 //! - B 类规则 B1（P40，现有 records/v1 逐次记录；P36 设计 §4）：
 //!   B-CHG-ANOMALY（充电步电平回落）／B-DSG-RAPID（相邻放电步快速掉电）／
 //!   B-KWL-MAX（单次 partial wakelock 持有超长；B-KWL-HELD 折叠入 observed，D7）；
-//! - 阈值＝登记常量（启发式，事实比较，**非因果断言**）；规则元数据随报告输出；
+//! - 阈值默认取登记常量，可由统一 JSON 配置覆盖；实际阈值随规则元数据输出；
 //! - 缺失不填 0、不猜值（ADR-D7）：前置不满足 → skipped 显式登记原因码；
 //! - 确定性：无当前时间/随机 ID；finding_id 由稳定序派生（同输入同 ID）；
 //! - records/v1 域 only（vendor 旁路不参与）；P37 物化：seal 时写 findings.json
@@ -27,6 +27,7 @@ use bh_store::CaseReader;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::rule_config::FindingsRuleConfig;
 use crate::{summary_window, OutputError, SummaryWindow};
 
 /// 契约版本（findings/v1）。
@@ -114,6 +115,9 @@ pub struct Finding {
     pub evidence_record_ids: Vec<String>,
     /// 登记原因码（DERIVED_COMPUTATION）。
     pub reason_code: String,
+    /// 非数值语义维度（来源、归因范围、严重度等）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<BTreeMap<String, String>>,
 }
 
 /// 规则跳过（前置不满足；显式登记，不猜值）。
@@ -143,9 +147,11 @@ pub struct FindingsReport {
     pub case: FindingsCase,
     /// 观测窗口（summary 口径；仅上下文，不参与规则阈值）。
     pub window: SummaryWindow,
-    /// 规则声明（固定 3 项，rule_id 字典序）。
-    // P40：实际 6 项（A3＋B3；A 既有顺序不变＋B 字典序追加）。上行 schema 描述
-    // 按 D5 冻结（零 schema 改动），计数文案不更新；刷新属后续 description-only 批。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discharge_window: Option<crate::DischargeWindow>,
+    /// 规则声明（6 项；A 类原序，B 类字典序追加）。
     pub rules: Vec<RuleDecl>,
     /// 异常信号（稳定序：rule_id/entity_key/metric_name/首证据 record_id；≤MAX_FINDINGS）。
     pub findings: Vec<Finding>,
@@ -207,45 +213,48 @@ pub(crate) fn skip(rule_id: &str, reason_code: &str, detail: String) -> SkippedR
 }
 
 /// 规则声明（固定口径；阈值常量登记）。
-fn rule_decls() -> Vec<RuleDecl> {
+fn rule_decls(config: &FindingsRuleConfig) -> Vec<RuleDecl> {
     let mut fg = BTreeMap::new();
     fg.insert(
         "min_foreground_msec".to_string(),
-        AggNumber::Int(FG_MIN_FOREGROUND_MSEC),
+        AggNumber::Int(config.fg_min_foreground),
     );
     let mut kwl = BTreeMap::new();
     kwl.insert(
         "min_wakelock_msec".to_string(),
-        AggNumber::Int(KWL_MIN_WAKELOCK_MSEC),
+        AggNumber::Int(config.kwl_min_wakelock),
     );
     let mut doze = BTreeMap::new();
-    doze.insert("min_doze_pct".to_string(), AggNumber::Float(DOZE_MIN_PCT));
+    doze.insert(
+        "min_doze_pct".to_string(),
+        AggNumber::Float(config.doze_min_pct),
+    );
     doze.insert(
         "min_doze_mah_share".to_string(),
-        AggNumber::Float(DOZE_MIN_MAH_SHARE),
+        AggNumber::Float(config.doze_min_mah_share),
     );
     let mut chg = BTreeMap::new();
     chg.insert(
         "min_drop_pct".to_string(),
-        AggNumber::Float(CHG_MIN_DROP_PCT),
+        AggNumber::Float(config.chg_min_drop),
     );
     let mut dsg = BTreeMap::new();
     dsg.insert(
         "min_drop_pct".to_string(),
-        AggNumber::Float(DSG_MIN_DROP_PCT),
+        AggNumber::Float(config.dsg_min_drop),
     );
     dsg.insert(
         "min_interval_msec".to_string(),
-        AggNumber::Int(DSG_MIN_INTERVAL_MSEC),
+        AggNumber::Int(config.dsg_min_interval),
     );
     dsg.insert(
         "min_rate_pct_per_hour".to_string(),
-        AggNumber::Float(DSG_MIN_RATE_PCT_PER_HOUR),
+        AggNumber::Float(config.dsg_min_rate),
     );
     let mut bkwl = BTreeMap::new();
     bkwl.insert(
         "min_single_hold_msec".to_string(),
-        AggNumber::Int(KWL_MAX_MIN_SINGLE_HOLD_MSEC),
+        AggNumber::Int(config.kwl_min_single_hold),
     );
     vec![
         RuleDecl {
@@ -399,12 +408,21 @@ fn derive_step_rule(
             threshold,
             evidence_record_ids: evidence,
             reason_code: "DERIVED_COMPUTATION".to_string(),
+            dimensions: None,
         });
     }
 }
 
 /// 从规范记录派生 findings（确定性；不依赖当前时间/随机数）。
 pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> FindingsReport {
+    derive_findings_with_config(records, records_sha256, &FindingsRuleConfig::default())
+}
+
+pub fn derive_findings_with_config(
+    records: &[StandardRecord],
+    records_sha256: &str,
+    config: &FindingsRuleConfig,
+) -> FindingsReport {
     let window = summary_window(records);
     let mut findings: Vec<Finding> = Vec::new();
     let mut skipped: Vec<SkippedRule> = Vec::new();
@@ -443,7 +461,7 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
                 let mut invalid = 0usize;
                 for rec in &fg {
                     match num_value(rec, "total_time_msec").filter(|v| *v >= 0.0) {
-                        Some(fgt) if fgt > screen_on && fgt >= FG_MIN_FOREGROUND_MSEC as f64 => {
+                        Some(fgt) if fgt > screen_on && fgt >= config.fg_min_foreground as f64 => {
                             let mut observed = BTreeMap::new();
                             observed.insert(
                                 "total_time_msec".to_string(),
@@ -456,7 +474,7 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
                             let mut threshold = BTreeMap::new();
                             threshold.insert(
                                 "min_foreground_msec".to_string(),
-                                AggNumber::Int(FG_MIN_FOREGROUND_MSEC),
+                                AggNumber::Int(config.fg_min_foreground),
                             );
                             let mut evidence_refs: Vec<&StandardRecord> = vec![rec];
                             if let Some(b) = bt_rec {
@@ -478,6 +496,7 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
                                 threshold,
                                 evidence_record_ids: evidence,
                                 reason_code: "DERIVED_COMPUTATION".to_string(),
+                                dimensions: None,
                             });
                         }
                         Some(_) => {}
@@ -511,8 +530,8 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
     } else {
         let duration = total_realtime.filter(|v| *v > 0.0);
         let threshold_ms = match duration {
-            Some(d) => (KWL_MIN_WAKELOCK_MSEC as f64).max(d / 2.0),
-            None => KWL_MIN_WAKELOCK_MSEC as f64,
+            Some(d) => (config.kwl_min_wakelock as f64).max(d / 2.0),
+            None => config.kwl_min_wakelock as f64,
         };
         let mut invalid = 0usize;
         for rec in &kwl {
@@ -532,7 +551,7 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
                     let mut threshold = BTreeMap::new();
                     threshold.insert(
                         "min_wakelock_msec".to_string(),
-                        AggNumber::Int(KWL_MIN_WAKELOCK_MSEC),
+                        AggNumber::Int(config.kwl_min_wakelock),
                     );
                     threshold.insert(
                         "applied_threshold_msec".to_string(),
@@ -548,6 +567,7 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
                         threshold,
                         evidence_record_ids: vec![rec.id.to_hex()],
                         reason_code: "DERIVED_COMPUTATION".to_string(),
+                        dimensions: None,
                     });
                 }
                 Some(_) => {}
@@ -582,7 +602,7 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
                     },
                     "battery.discharge screen_doze_pct absent or invalid".to_string(),
                 )),
-                Some(pct) if pct >= DOZE_MIN_PCT => {
+                Some(pct) if pct >= config.doze_min_pct => {
                     let total_mah = num_value(rec, "total_mah").filter(|v| *v > 0.0);
                     let light = num_value(rec, "total_mah_light_doze").filter(|v| *v >= 0.0);
                     let deep = num_value(rec, "total_mah_deep_doze").filter(|v| *v >= 0.0);
@@ -592,7 +612,7 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
                     };
                     // light/deep/total 全在 → mAh 占比判定；否则（v27 语义）pct 单独判定。
                     let fires = match (total_mah, doze_mah) {
-                        (Some(tm), Some(dz)) => dz >= DOZE_MIN_MAH_SHARE * tm,
+                        (Some(tm), Some(dz)) => dz >= config.doze_min_mah_share * tm,
                         _ => true,
                     };
                     if fires {
@@ -608,11 +628,13 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
                             observed.insert("doze_mah".to_string(), derived_num(dz));
                         }
                         let mut threshold = BTreeMap::new();
-                        threshold
-                            .insert("min_doze_pct".to_string(), AggNumber::Float(DOZE_MIN_PCT));
+                        threshold.insert(
+                            "min_doze_pct".to_string(),
+                            AggNumber::Float(config.doze_min_pct),
+                        );
                         threshold.insert(
                             "min_doze_mah_share".to_string(),
-                            AggNumber::Float(DOZE_MIN_MAH_SHARE),
+                            AggNumber::Float(config.doze_min_mah_share),
                         );
                         findings.push(Finding {
                             finding_id: String::new(),
@@ -624,6 +646,7 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
                             threshold,
                             evidence_record_ids: vec![rec.id.to_hex()],
                             reason_code: "DERIVED_COMPUTATION".to_string(),
+                            dimensions: None,
                         });
                     }
                 }
@@ -643,9 +666,9 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
         "system.discharge_step",
         RULE_B_DSG,
         StepThresholds {
-            min_drop_pct: DSG_MIN_DROP_PCT,
-            min_interval_msec: Some(DSG_MIN_INTERVAL_MSEC),
-            min_rate_pct_per_hour: Some(DSG_MIN_RATE_PCT_PER_HOUR),
+            min_drop_pct: config.dsg_min_drop,
+            min_interval_msec: Some(config.dsg_min_interval),
+            min_rate_pct_per_hour: Some(config.dsg_min_rate),
         },
         &mut findings,
         &mut skipped,
@@ -655,7 +678,7 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
         "system.charge_step",
         RULE_B_CHG,
         StepThresholds {
-            min_drop_pct: CHG_MIN_DROP_PCT,
+            min_drop_pct: config.chg_min_drop,
             min_interval_msec: None,
             min_rate_pct_per_hour: None,
         },
@@ -683,7 +706,7 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
         let mut invalid = 0usize;
         for rec in &wl {
             match num_value(rec, "partial_max_duration_msec") {
-                Some(v) if v >= 0.0 && v > KWL_MAX_MIN_SINGLE_HOLD_MSEC as f64 => {
+                Some(v) if v >= 0.0 && v > config.kwl_min_single_hold as f64 => {
                     let mut observed = BTreeMap::new();
                     observed.insert(
                         "partial_max_duration_msec".to_string(),
@@ -698,11 +721,11 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
                     let mut threshold = BTreeMap::new();
                     threshold.insert(
                         "min_single_hold_msec".to_string(),
-                        AggNumber::Int(KWL_MAX_MIN_SINGLE_HOLD_MSEC),
+                        AggNumber::Int(config.kwl_min_single_hold),
                     );
                     threshold.insert(
                         "applied_threshold_msec".to_string(),
-                        AggNumber::Int(KWL_MAX_MIN_SINGLE_HOLD_MSEC),
+                        AggNumber::Int(config.kwl_min_single_hold),
                     );
                     let mut evidence_refs: Vec<&StandardRecord> = vec![rec];
                     if total_realtime.is_some() {
@@ -726,6 +749,7 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
                         threshold,
                         evidence_record_ids: evidence,
                         reason_code: "DERIVED_COMPUTATION".to_string(),
+                        dimensions: None,
                     });
                 }
                 Some(v) if v >= 0.0 => {} // 评估后无信号（含＝阈值，严格 >）
@@ -773,7 +797,9 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
             record_count: records.len() as u64,
         },
         window,
-        rules: rule_decls(),
+        window_kind: Some(crate::summary_window_kind(records).to_string()),
+        discharge_window: crate::discharge_window(records),
+        rules: rule_decls(config),
         findings,
         skipped,
         truncated,
@@ -785,6 +811,18 @@ pub fn derive_findings(records: &[StandardRecord], records_sha256: &str) -> Find
 pub fn build_findings(case: &Path) -> Result<FindingsReport, OutputError> {
     let reader = CaseReader::open(case).map_err(crate::map_store_error)?;
     reader_findings(&reader)
+}
+
+pub fn build_findings_with_config(
+    case: &Path,
+    config: &FindingsRuleConfig,
+) -> Result<FindingsReport, OutputError> {
+    let reader = CaseReader::open(case).map_err(crate::map_store_error)?;
+    Ok(derive_findings_with_config(
+        reader.records(),
+        reader.records_sha256(),
+        config,
+    ))
 }
 
 /// P37 共享读径：物化 findings.json 优先（严格解析＋身份校验），
@@ -832,6 +870,8 @@ pub struct FindingSummary {
     pub observed: BTreeMap<String, AggNumber>,
     /// 证据 record ID（≤3；完整证据见 findings 报告/evidence 命令）。
     pub evidence_record_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<BTreeMap<String, String>>,
 }
 
 impl FindingSummary {
@@ -844,6 +884,7 @@ impl FindingSummary {
             metric_name: f.metric_name.clone(),
             observed: f.observed.clone(),
             evidence_record_ids: f.evidence_record_ids.iter().take(3).cloned().collect(),
+            dimensions: f.dimensions.clone(),
         }
     }
 }
@@ -972,6 +1013,30 @@ mod tests {
                 .count(),
             1,
             "fg＝min 且 screen_on=0 触发"
+        );
+    }
+
+    #[test]
+    fn configured_thresholds_are_applied_and_declared() {
+        let records = vec![bt(60_000, 60_000), fg_rec(2, "package|a|1", 60_000.0)];
+        let config = FindingsRuleConfig {
+            fg_min_foreground: 60_001,
+            ..FindingsRuleConfig::default()
+        };
+        let report = derive_findings_with_config(&records, "x", &config);
+        assert!(!report.findings.iter().any(|f| f.rule_id == RULE_A_FG));
+        let decl = report
+            .rules
+            .iter()
+            .find(|r| r.rule_id == RULE_A_FG)
+            .unwrap();
+        assert_eq!(
+            decl.thresholds["min_foreground_msec"],
+            AggNumber::Int(60_001)
+        );
+        assert_eq!(
+            derive_findings(&records, "x"),
+            derive_findings_with_config(&records, "x", &FindingsRuleConfig::default())
         );
     }
 

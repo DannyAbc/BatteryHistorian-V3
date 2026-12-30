@@ -8,6 +8,7 @@
     "app_power_sum",
     "apps",
     "model",
+    "model_audit",
     "nature",
     "schema_version",
     "source_id",
@@ -36,6 +37,14 @@
     "model": {
       "description": "估算模型标识。",
       "type": "string"
+    },
+    "model_audit": {
+      "description": "功耗模型一致性、覆盖率和异常组件审计。",
+      "allOf": [
+        {
+          "$ref": "#/definitions/PowerModelAudit"
+        }
+      ]
     },
     "nature": {
       "description": "数据性质（estimated＝AOSP 功耗模型估算，非实测）。",
@@ -80,6 +89,113 @@
   },
   "additionalProperties": false,
   "definitions": {
+    "PowerModelAudit": {
+      "type": "object",
+      "required": [
+        "app_power_sum",
+        "component_issues",
+        "coverage_min",
+        "nature",
+        "warnings"
+      ],
+      "properties": {
+        "app_power_sum": {
+          "type": "number",
+          "format": "double"
+        },
+        "app_to_discharge_ratio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "battery_capacity_mah": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "component_issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PowerValueIssue"
+          }
+        },
+        "coverage_min": {
+          "type": "number",
+          "format": "double"
+        },
+        "coverage_ratio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "discharge_total_mah": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "model_total_mah": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "nature": {
+          "type": "string"
+        },
+        "quality_evidence": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PowerModelWarning"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PowerModelWarning": {
+      "type": "object",
+      "required": [
+        "code",
+        "detail"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "observed": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "reference": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "additionalProperties": false
+    },
     "PowerUseApp": {
       "description": "单应用耗电行（全 uid 忠实，含系统消费者）。",
       "type": "object",
@@ -100,6 +216,12 @@
           "description": "raw 实体键（`uid|<app_id>|<user_id>`；uid 0 为空串）。",
           "type": "string"
         },
+        "is_system": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "packages": {
           "description": "包名（checkin.uid 按 (app_id,user_id) join，字典序；无匹配为空）。",
           "type": "array",
@@ -107,17 +229,46 @@
             "type": "string"
           }
         },
+        "proportional_smear_mah": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "quality_evidence": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "rank": {
           "description": "名次（1 起；consumed 降序＋entity_key 升序）。",
           "type": "integer",
           "format": "uint32",
           "minimum": 0.0
         },
+        "screen_power_mah": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "uid": {
           "description": "归一 uid（app_id＋user_id×100000；uid 0＝0；shared GID 归一口径）。",
           "type": "integer",
           "format": "uint32",
           "minimum": 0.0
+        },
+        "warnings": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -180,6 +331,42 @@
             "null"
           ],
           "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PowerValueIssue": {
+      "type": "object",
+      "required": [
+        "code",
+        "occurrence",
+        "raw_name",
+        "reference_kind",
+        "reference_mah",
+        "value_mah"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "occurrence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "raw_name": {
+          "type": "string"
+        },
+        "reference_kind": {
+          "type": "string"
+        },
+        "reference_mah": {
+          "type": "number",
+          "format": "double"
+        },
+        "value_mah": {
+          "type": "number",
+          "format": "double"
         }
       },
       "additionalProperties": false

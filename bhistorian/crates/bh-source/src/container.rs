@@ -1077,6 +1077,256 @@ fn validate_version_layout(
     Ok(())
 }
 
+#[derive(Debug)]
+pub struct CheckinEntryBytes {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub sha256: [u8; 32],
+    pub meta: crate::metadata::BugReportMeta,
+    pub is_bare: bool,
+}
+
+/// Read only the checkin body while hashing/scanning the complete main report.
+pub fn read_checkin_entry_bytes(
+    path: &Path,
+    budget: &SourceBudget,
+) -> Result<CheckinEntryBytes, SourceError> {
+    if let Some(entry) = read_declared_zip_checkin(path, budget)? {
+        return Ok(entry);
+    }
+    let main = read_main_entry_bytes(path, budget)?;
+    let scan = scan_reader(main.bytes.as_slice(), budget)?;
+    if scan.features.is_bug_report() {
+        let (start, end) =
+            crate::checkin_byte_range(&scan).ok_or_else(|| SourceError::UnsupportedFormat {
+                detail: "bug report has no CHECKIN BATTERYSTATS section".into(),
+            })?;
+        return Ok(CheckinEntryBytes {
+            name: main.name,
+            bytes: main.bytes[start as usize..end as usize].to_vec(),
+            sha256: main.sha256,
+            meta: scan.meta,
+            is_bare: false,
+        });
+    }
+    Ok(CheckinEntryBytes {
+        name: main.name,
+        bytes: main.bytes,
+        sha256: main.sha256,
+        meta: scan.meta,
+        is_bare: true,
+    })
+}
+
+fn read_declared_zip_checkin(
+    path: &Path,
+    budget: &SourceBudget,
+) -> Result<Option<CheckinEntryBytes>, SourceError> {
+    let mut file = std::fs::File::open(path)?;
+    let mut head = [0u8; 4];
+    let n = file.read(&mut head)?;
+    if n == 0 || sniff_kind(&head[..n])? != ContainerKind::Zip {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut archive = zip::ZipArchive::new(&mut file).map_err(|e| SourceError::InputCorrupt {
+        detail: e.to_string(),
+    })?;
+    if archive.len() as u64 > budget.max_entries as u64 {
+        return Err(SourceError::InputLimit {
+            detail: format!(
+                "zip entry count {} exceeds budget {}",
+                archive.len(),
+                budget.max_entries
+            ),
+        });
+    }
+    let mut metadata = ContainerMetadata::default();
+    let mut entries: Vec<EntryIndex> = Vec::new();
+    let mut zip_indices = Vec::new();
+    let mut seen_names = HashMap::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| SourceError::InputCorrupt {
+            detail: e.to_string(),
+        })?;
+        if entry.is_dir() {
+            continue;
+        }
+        if entry
+            .unix_mode()
+            .is_some_and(|mode| mode & 0o170000 == 0o120000)
+            || entry.encrypted()
+        {
+            return Err(SourceError::InputCorrupt {
+                detail: format!("zip symlink/encrypted entry rejected: {}", entry.name()),
+            });
+        }
+        let raw_name = entry.name().to_string();
+        let name = normalize_zip_entry_name_v1(&raw_name)?;
+        if seen_names.insert(name.clone(), raw_name.clone()).is_some() {
+            return Err(SourceError::InputCorrupt {
+                detail: format!("zip entry name collision after normalization: {name}"),
+            });
+        }
+        let declared = entry.size();
+        let compressed = entry.compressed_size();
+        if compressed > 0
+            && declared as u128 > compressed as u128 * budget.max_compression_ratio as u128
+        {
+            return Err(SourceError::InputLimit {
+                detail: format!("zip entry {name} compression ratio exceeds budget"),
+            });
+        }
+        let is_meta = matches!(
+            name.as_str(),
+            "main-entry.txt" | "main_entry.txt" | "version.txt"
+        );
+        if is_meta {
+            if declared > 64 * 1024 {
+                return Err(SourceError::InputLimit {
+                    detail: format!("zip metadata {name} exceeds 64 KiB"),
+                });
+            }
+            let mut text = String::new();
+            entry.read_to_string(&mut text)?;
+            if name == "version.txt" {
+                metadata.version_meta_files.push(name.clone());
+            } else {
+                metadata.main_meta_files.push(name.clone());
+            }
+            for (line_idx, line) in text.lines().enumerate() {
+                let value = line.trim();
+                if value.is_empty() {
+                    continue;
+                }
+                let declaration = MetaDeclaration {
+                    raw: if name == "version.txt" {
+                        value.to_string()
+                    } else {
+                        normalize_zip_entry_name_v1(value)?
+                    },
+                    locator: MetaLocator {
+                        entry_name: name.clone(),
+                        line_no: line_idx as u64 + 1,
+                    },
+                };
+                if name == "version.txt" {
+                    metadata.versions.push(declaration);
+                } else {
+                    metadata.declared_main.push(declaration);
+                }
+            }
+        }
+        entries.push(EntryIndex {
+            name,
+            uncompressed_size: declared,
+            compressed_size: compressed,
+            sha256: [0; 32],
+            role: EntryRole::IndexedOnly,
+        });
+        zip_indices.push(i);
+    }
+    if metadata.main_meta_files.is_empty() && metadata.version_meta_files.is_empty() {
+        return Ok(None);
+    }
+    let mut notices = Vec::new();
+    let version = validate_version_declarations(&metadata, &mut notices)?;
+    validate_version_layout(version, &entries)?;
+    let sources = metadata.main_declaration_sources();
+    if metadata.main_meta_files.is_empty() && version.is_some() {
+        return Err(SourceError::InputCorrupt {
+            detail: "missing main-entry declaration for versioned ZIP".into(),
+        });
+    }
+    if sources.is_empty() {
+        return Err(SourceError::InputCorrupt {
+            detail: "empty main-entry declaration".into(),
+        });
+    }
+    if sources.len() != 1 {
+        return Err(SourceError::AmbiguousMainEntry {
+            candidates: sources.keys().map(|name| (*name).to_string()).collect(),
+        });
+    }
+    let name = (*sources.keys().next().unwrap()).to_string();
+    let main_index = entries
+        .iter()
+        .position(|entry| entry.name == name)
+        .ok_or_else(|| SourceError::InputCorrupt {
+            detail: format!("declared main entry {name} not found in archive"),
+        })?;
+    let declared_size = entries[main_index].uncompressed_size;
+    let mut scan_budget = budget.clone();
+    scan_budget.max_total_bytes = budget.max_total_uncompressed;
+    let mut main =
+        archive
+            .by_index(zip_indices[main_index])
+            .map_err(|e| SourceError::InputCorrupt {
+                detail: e.to_string(),
+            })?;
+    let scan = scan_reader(&mut main, &scan_budget)?;
+    if scan.total_bytes != declared_size {
+        return Err(SourceError::InputCorrupt {
+            detail: format!("zip main entry {name} byte count mismatch"),
+        });
+    }
+    if !scan.features.is_bug_report() {
+        return Err(SourceError::InputCorrupt {
+            detail: format!("declared main entry {name} is not a valid bug report"),
+        });
+    }
+    let (start, end) =
+        crate::checkin_byte_range(&scan).ok_or_else(|| SourceError::UnsupportedFormat {
+            detail: "bug report has no CHECKIN BATTERYSTATS section".into(),
+        })?;
+    let length = end
+        .checked_sub(start)
+        .ok_or_else(|| SourceError::InputCorrupt {
+            detail: "invalid checkin byte range".into(),
+        })?;
+    if length > budget.max_entry_uncompressed {
+        return Err(SourceError::InputLimit {
+            detail: format!(
+                "checkin section size {length} exceeds materialization budget {}",
+                budget.max_entry_uncompressed
+            ),
+        });
+    }
+    drop(main);
+    let mut main =
+        archive
+            .by_index(zip_indices[main_index])
+            .map_err(|e| SourceError::InputCorrupt {
+                detail: e.to_string(),
+            })?;
+    let mut remaining = start;
+    let mut chunk = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len() as u64) as usize;
+        let read = main.read(&mut chunk[..want])?;
+        if read == 0 {
+            return Err(SourceError::InputCorrupt {
+                detail: "unexpected EOF before checkin section".into(),
+            });
+        }
+        remaining -= read as u64;
+    }
+    let mut bytes = Vec::with_capacity(length.min(16 * 1024 * 1024) as usize);
+    main.take(length).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != length {
+        return Err(SourceError::InputCorrupt {
+            detail: "unexpected EOF inside checkin section".into(),
+        });
+    }
+    Ok(Some(CheckinEntryBytes {
+        name,
+        bytes,
+        sha256: scan.sha256,
+        meta: scan.meta,
+        is_bare: false,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

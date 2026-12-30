@@ -57,8 +57,12 @@ pub struct CapabilityDetailSummary {
     pub partial_entries: u64,
     /// complete 条目数。
     pub complete_entries: u64,
-    /// 类别级状态（field 不含 '.' 的条目；category→status）。
+    /// 类别级状态。v2 中表示实际投影状态；v1 中仅为历史布局状态。
     pub category_status: Vec<(String, String)>,
+    /// v2 单独保留布局状态，避免与记录是否实际发射混淆。
+    pub layout_category_status: Vec<(String, String)>,
+    /// v2 的实际投影状态是否可用；v1 旧 case 为 false。
+    pub projection_status_known: bool,
     /// 逐字段缺口是否被省略（预算截断时 true；完整表见 case capability-detail.json）。
     pub field_detail_omitted: bool,
 }
@@ -69,6 +73,7 @@ pub struct CapabilityDetailSummary {
 pub struct AiContextSummary {
     /// 观测窗口（from/to/axis）。
     pub window: SummaryWindow,
+    pub window_kind: String,
     /// 记录数。
     pub record_count: u64,
     /// top metrics（计数降序＋字典序 tie-break，前 N）。
@@ -97,6 +102,140 @@ pub struct OmittedInfo {
     pub finding_ids_continue: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiPowerFacts {
+    pub model_total_mah: Option<f64>,
+    pub battery_capacity_mah: Option<f64>,
+    pub discharge_total_mah: Option<f64>,
+    pub app_power_sum_mah: Option<f64>,
+    pub coverage_ratio: Option<f64>,
+    pub discharge_window: Option<crate::DischargeWindow>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiMetricRow {
+    pub metric_name: String,
+    pub value_field: String,
+    pub value: f64,
+    pub entity_key: String,
+    pub record_id: String,
+}
+
+fn numeric(rec: &bh_record::StandardRecord, key: &str) -> Option<f64> {
+    match rec.values.get(key) {
+        Some(bh_record::RecordValue::Int(v)) => Some(*v as f64),
+        Some(bh_record::RecordValue::Float(v)) if v.is_finite() => Some(*v),
+        _ => None,
+    }
+}
+
+fn first_numeric(records: &[bh_record::StandardRecord], metric: &str, key: &str) -> Option<f64> {
+    records
+        .iter()
+        .find(|r| r.order_key.metric_name == metric)
+        .and_then(|r| numeric(r, key))
+}
+
+fn top_metric_rows(
+    records: &[bh_record::StandardRecord],
+    metric: &str,
+    fields: &[&str],
+) -> Vec<AiMetricRow> {
+    let mut rows: Vec<_> = records
+        .iter()
+        .filter(|r| r.order_key.metric_name == metric)
+        .filter_map(|r| {
+            let field = fields.iter().find(|key| numeric(r, key).is_some())?;
+            let value = numeric(r, field)?;
+            (value.is_finite() && value >= 0.0).then_some(AiMetricRow {
+                metric_name: metric.to_string(),
+                value_field: (*field).to_string(),
+                value,
+                entity_key: r.order_key.entity_key.0.clone(),
+                record_id: r.id.to_hex(),
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.value
+            .total_cmp(&a.value)
+            .then_with(|| a.record_id.cmp(&b.record_id))
+    });
+    rows.truncate(5);
+    rows
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiVendorSeries {
+    pub metric_name: String,
+    pub unit: String,
+    pub sample_count: u64,
+    pub first_t_us: i64,
+    pub first_value: i64,
+    pub last_t_us: i64,
+    pub last_value: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiVendorSummary {
+    pub nature: String,
+    pub calibrated: bool,
+    pub vendor_id: String,
+    pub series: Vec<AiVendorSeries>,
+}
+
+fn vendor_summary(ingest: &bh_vendor::VendorIngest) -> AiVendorSummary {
+    fn priority(name: &str) -> usize {
+        let name = name.to_ascii_lowercase();
+        [
+            "battery_soh",
+            "bms_chg_full",
+            ".fcc",
+            "cycle_count",
+            "current",
+            "voltage",
+            "capacity",
+            ".rm",
+        ]
+        .iter()
+        .position(|part| name.ends_with(part) || name.contains(part))
+        .unwrap_or(100)
+    }
+    let mut series: Vec<_> = ingest.document.series.iter().collect();
+    series.sort_by(|a, b| {
+        priority(&a.metric_name)
+            .cmp(&priority(&b.metric_name))
+            .then_with(|| a.metric_name.cmp(&b.metric_name))
+    });
+    AiVendorSummary {
+        nature: "vendor_reported".to_string(),
+        calibrated: ingest.document.calibrated,
+        vendor_id: ingest.document.vendor_id.clone(),
+        series: series
+            .into_iter()
+            .take(12)
+            .filter_map(|s| {
+                let first = s.samples.first()?;
+                let last = s.samples.last()?;
+                Some(AiVendorSeries {
+                    metric_name: s.metric_name.clone(),
+                    unit: s.unit.clone(),
+                    sample_count: s.samples.len() as u64,
+                    first_t_us: first.t,
+                    first_value: first.value,
+                    last_t_us: last.t,
+                    last_value: last.value,
+                })
+            })
+            .collect(),
+    }
+}
+
 /// ai-context/v1 报告。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -116,6 +255,8 @@ pub struct AiContext {
     pub capability_detail: Option<CapabilityDetailSummary>,
     /// summary 有界摘要（含观测窗口）。
     pub summary: AiContextSummary,
+    pub power_facts: AiPowerFacts,
+    pub core_metric_rows: Vec<AiMetricRow>,
     /// series nature 摘要（预算内前 N）。
     pub series_natures: Vec<SeriesNatureSummary>,
     /// findings 有界摘要（P32：A 类异常信号＋证据引用，稳定序前 N；无信号为空数组）。
@@ -158,6 +299,8 @@ pub struct AiContext {
     /// 旧反序列化兼容——缺失该字段按 None 处理）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wmct: Option<crate::fgs_wmct::AiContextFgsWmct>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_reported: Option<AiVendorSummary>,
 }
 
 fn ai_context_version_schema(_: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
@@ -182,6 +325,8 @@ const SELECTION_RULES: &str =
      series_natures by series_id asc (limit 50); record_ids_continue canonical order (limit 50); \
      findings by (rule_id, entity_key, metric_name, first evidence id) asc (limit 10, evidence ids 3 each); \
      finding_ids_continue findings order (limit 50); \
+     power_facts use projected power.summary/power.use.app; core_metric_rows value desc then record_id asc (5 per metric); \
+     vendor_reported keeps bounded endpoint values with units and calibrated=false; \
      budget trim order: findings -> series_natures -> field detail -> continue ids; \
      no raw logcat/checkin/history/vendor rows";
 
@@ -189,7 +334,7 @@ const SELECTION_RULES: &str =
 const JOB_PAIRS_SELECTION_RULES: &str =
     "job_pairs read-time (job-pairs/v1): rows selected by priority \
      (invalid_only or dropped>0) -> (scheduled_only or completion_only) -> merged -> paired, \
-     tie-break canonical order_key (limit 8); selection is not an anomaly verdict; \
+     then total_time_msec desc within the same tier, tie-break canonical order_key (default limit 8, CLI 0..64); selection is not an anomaly verdict; \
      omitted_count = record_count - selected_count; \
      budget trim order: job_pairs.rows 8 -> 4 -> 0 before findings -> series_natures -> field detail -> continue ids";
 
@@ -290,7 +435,52 @@ fn detail_summary(
         unsupported_fields,
         partial_entries,
         complete_entries,
+        layout_category_status: category_status.clone(),
         category_status,
+        projection_status_known: false,
+        field_detail_omitted: omit_fields,
+    }
+}
+
+fn detail_summary_v2(
+    detail: &bh_store::CapabilityDetailV2,
+    omit_fields: bool,
+) -> CapabilityDetailSummary {
+    let mut unsupported_fields = 0u64;
+    let mut partial_entries = 0u64;
+    let mut complete_entries = 0u64;
+    let mut layout_category_status = Vec::new();
+    let mut category_status = Vec::new();
+    for entry in &detail.entries {
+        match entry.layout_status {
+            bh_store::CapabilityStatus::Unsupported => unsupported_fields += 1,
+            bh_store::CapabilityStatus::Partial => partial_entries += 1,
+            bh_store::CapabilityStatus::Complete => complete_entries += 1,
+        }
+        if let Some(field) = &entry.field {
+            if !field.contains('.') {
+                layout_category_status.push((
+                    field.clone(),
+                    format!("{:?}", entry.layout_status).to_lowercase(),
+                ));
+                if let Some(projection) = &entry.projection {
+                    category_status.push((
+                        field.clone(),
+                        format!("{:?}", projection.status).to_lowercase(),
+                    ));
+                }
+            }
+        }
+    }
+    CapabilityDetailSummary {
+        compat_profile: format!("{:?}", detail.compat_profile()).to_lowercase(),
+        report_version: detail.report_version(),
+        unsupported_fields,
+        partial_entries,
+        complete_entries,
+        category_status,
+        layout_category_status,
+        projection_status_known: true,
         field_detail_omitted: omit_fields,
     }
 }
@@ -327,6 +517,35 @@ pub fn build_ai_context_with_views(
     awl: Option<&crate::aggregated_wakelock::AggregatedWakelockView>,
     fgs: Option<&crate::fgs_wmct::FgsWmctView>,
     wmct: Option<&crate::fgs_wmct::FgsWmctView>,
+) -> Result<AiContext, OutputError> {
+    build_ai_context_with_views_and_job_limit(
+        case,
+        max_bytes,
+        job_pairs,
+        history_findings,
+        jbc_diagnostics,
+        ctf,
+        gcf,
+        awl,
+        fgs,
+        wmct,
+        crate::job_pairs::JOB_PAIRS_AI_LIMIT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_ai_context_with_views_and_job_limit(
+    case: &Path,
+    max_bytes: usize,
+    job_pairs: Option<&crate::job_pairs::JobPairsView>,
+    history_findings: Option<&crate::history_findings_view::HistoryFindingsView>,
+    jbc_diagnostics: Option<&crate::jbc_diagnostics::JbcDiagnostics>,
+    ctf: Option<&crate::cpu_frequency::CtfCpuFrequencyView>,
+    gcf: Option<&crate::cpu_frequency::GcfCpuFrequencyView>,
+    awl: Option<&crate::aggregated_wakelock::AggregatedWakelockView>,
+    fgs: Option<&crate::fgs_wmct::FgsWmctView>,
+    wmct: Option<&crate::fgs_wmct::FgsWmctView>,
+    job_row_limit: usize,
 ) -> Result<AiContext, OutputError> {
     if max_bytes == 0 || max_bytes > AI_CONTEXT_MAX_BYTES {
         return Err(OutputError::Usage(format!(
@@ -376,6 +595,7 @@ pub fn build_ai_context_with_views(
 
     let all_ids: Vec<String> = records.iter().map(|r| r.id.to_hex()).collect();
     let detail = reader.capability_detail();
+    let detail_v2 = reader.capability_detail_v2();
     // P32：findings 有界摘要（确定性；与 findings 命令同一引擎）；P37：优先物化。
     let findings_report = crate::findings::reader_findings(&reader)?;
     let finding_summaries: Vec<crate::findings::FindingSummary> = findings_report
@@ -391,7 +611,7 @@ pub fn build_ai_context_with_views(
         .map(|f| f.finding_id.clone())
         .collect();
 
-    let jp = job_pairs.map(crate::job_pairs::select_ai);
+    let jp = job_pairs.map(|view| crate::job_pairs::select_ai_with_limit(view, job_row_limit));
     let hf = history_findings.map(crate::history_findings_view::select_ai);
     let jbc = jbc_diagnostics.map(crate::jbc_diagnostics_view::select_ai);
     let ct = ctf.map(crate::cpu_frequency::select_ctf_ai);
@@ -399,6 +619,82 @@ pub fn build_ai_context_with_views(
     let av = awl.map(crate::aggregated_wakelock::select_awl_ai);
     let fg = fgs.map(crate::fgs_wmct::select_fgs_ai);
     let wm = wmct.map(crate::fgs_wmct::select_wmct_ai);
+    let model_total_mah = first_numeric(records, "power.summary", "computed_power_mah");
+    let discharge_total_mah = first_numeric(records, "battery.discharge", "total_mah");
+    let app_power_sum_mah = first_numeric(records, "power.use.app", "computed_power_mah");
+    let battery_capacity_mah = first_numeric(records, "power.summary", "battery_capacity_mah")
+        .or_else(|| first_numeric(records, "battery.time", "estimated_battery_capacity_mah"));
+    let coverage_ratio = match (app_power_sum_mah, model_total_mah.filter(|v| *v > 0.0)) {
+        (Some(app), Some(total)) => Some(app / total),
+        _ => None,
+    };
+    let mut power_warnings = Vec::new();
+    if coverage_ratio.is_some_and(|ratio| ratio < 0.3) {
+        power_warnings.push("POWER_MODEL_LOW_COVERAGE".to_string());
+    }
+    for rec in records
+        .iter()
+        .filter(|r| r.order_key.metric_name.starts_with("power.use."))
+    {
+        for warning in &rec.warnings {
+            let item = format!("{}: {warning}", rec.order_key.metric_name);
+            if !power_warnings.contains(&item) {
+                power_warnings.push(item);
+            }
+        }
+    }
+    let vendor_reported = reader.vendor_extension().map(vendor_summary);
+    if let Some(vendor) = &vendor_reported {
+        for series in &vendor.series {
+            let lower = series.metric_name.to_ascii_lowercase();
+            let value = series.last_value as f64;
+            if lower.ends_with("battery_soh") {
+                let soh = match series.unit.as_str() {
+                    "percent" => Some(value),
+                    "deci_percent" => Some(value / 10.0),
+                    "centi_percent" => Some(value / 100.0),
+                    _ => None,
+                };
+                if soh.is_some_and(|soh| (0.0..80.0).contains(&soh)) {
+                    power_warnings.push("VENDOR_SOH_BELOW_80_PERCENT".to_string());
+                }
+            }
+            if (lower.ends_with("bms_chg_full") || lower.ends_with(".fcc"))
+                && matches!(series.unit.as_str(), "mAh" | "uAh")
+            {
+                let fcc = if series.unit == "uAh" {
+                    value / 1000.0
+                } else {
+                    value
+                };
+                if let Some(capacity) = battery_capacity_mah.filter(|v| *v > 0.0) {
+                    if fcc > 0.0 && fcc < capacity * 0.8 {
+                        power_warnings.push(
+                            "VENDOR_FULL_CHARGE_CAPACITY_BELOW_80_PERCENT_OF_MODEL_CAPACITY"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    power_warnings.truncate(20);
+    let mut core_metric_rows = top_metric_rows(
+        records,
+        "app.wakelock",
+        &["partial_total_duration_msec", "partial_time_msec"],
+    );
+    core_metric_rows.extend(top_metric_rows(
+        records,
+        "app.cpu",
+        &["user_time_ms", "system_time_ms"],
+    ));
+    core_metric_rows.extend(top_metric_rows(
+        records,
+        "system.kernel_wakelock",
+        &["time_msec"],
+    ));
+    core_metric_rows.extend(top_metric_rows(records, "system.wakeup_reason", &["count"]));
     let mut selection_rules = if jbc.is_some() {
         let mut rules = format!("{SELECTION_RULES}; {JBC_DIAGNOSTICS_SELECTION_RULES}");
         if hf.is_some() {
@@ -440,12 +736,27 @@ pub fn build_ai_context_with_views(
             record_count: records.len() as u64,
         },
         capabilities: reader.capabilities().clone(),
-        capability_detail: detail.map(|d| detail_summary(d, false)),
+        capability_detail: match (detail_v2, detail) {
+            (Some(d), _) => Some(detail_summary_v2(d, false)),
+            (None, Some(d)) => Some(detail_summary(d, false)),
+            (None, None) => None,
+        },
         summary: AiContextSummary {
-            window,
+            window: window.clone(),
+            window_kind: crate::summary_window_kind(records).to_string(),
             record_count: records.len() as u64,
             top_metrics,
         },
+        power_facts: AiPowerFacts {
+            model_total_mah,
+            battery_capacity_mah,
+            discharge_total_mah,
+            app_power_sum_mah,
+            coverage_ratio,
+            discharge_window: crate::discharge_window(records),
+            warnings: power_warnings,
+        },
+        core_metric_rows,
         series_natures: series_meta
             .series
             .iter()
@@ -474,6 +785,7 @@ pub fn build_ai_context_with_views(
         awl: av,
         fgs: fg,
         wmct: wm,
+        vendor_reported,
     };
 
     let size = |c: &AiContext| -> Result<usize, OutputError> {
@@ -639,6 +951,7 @@ pub fn build_ai_context_with_views(
         if let Some(d) = &mut ctx.capability_detail {
             d.field_detail_omitted = true;
             d.category_status.clear();
+            d.layout_category_status.clear();
         }
     }
     if size(&ctx)? > max_bytes {
@@ -675,6 +988,50 @@ mod tests {
             checked.trim_end(),
             "ai-context-v1.schema.json 与 schemars 生成结果漂移，请重新生成签入"
         );
+    }
+
+    #[test]
+    fn vendor_summary_preserves_units_and_endpoint_values() {
+        let series = bh_vendor::VendorSeries {
+            metric_name: "mca.csv.battery_soh".into(),
+            entity_ref: "hardware:battery".into(),
+            unit: "percent".into(),
+            clock: bh_vendor::VendorClock::WallClock,
+            epoch: bh_vendor::VendorEpoch::UnixUs,
+            valid_from: 10,
+            valid_to: 20,
+            samples: vec![
+                bh_vendor::VendorSample { t: 10, value: 85 },
+                bh_vendor::VendorSample { t: 20, value: 79 },
+            ],
+            gaps: Vec::new(),
+            reason_code: "VENDOR_EXTENSION".into(),
+        };
+        let ingest = bh_vendor::VendorIngest {
+            document: bh_vendor::VendorExtension {
+                format: bh_vendor::VENDOR_EXTENSION_SCHEMA_VERSION.into(),
+                schema_fingerprint: "test".into(),
+                vendor_id: "xiaomi".into(),
+                adapter_version: "1".into(),
+                provenance: bh_vendor::VendorProvenance {
+                    source_form: bh_vendor::SourceForm::SidecarFile,
+                    sample_origin: "synthetic".into(),
+                    collected_at: "2026-01-01T00:00:00Z".into(),
+                    section_name: None,
+                },
+                nature: bh_vendor::VendorNature::VendorReported,
+                calibrated: false,
+                series: vec![series],
+            },
+            source_id: "test".into(),
+        };
+        let summary = vendor_summary(&ingest);
+        assert_eq!(summary.nature, "vendor_reported");
+        assert!(!summary.calibrated);
+        assert_eq!(summary.series[0].sample_count, 2);
+        assert_eq!(summary.series[0].first_value, 85);
+        assert_eq!(summary.series[0].last_value, 79);
+        assert_eq!(summary.series[0].unit, "percent");
     }
 
     #[test]

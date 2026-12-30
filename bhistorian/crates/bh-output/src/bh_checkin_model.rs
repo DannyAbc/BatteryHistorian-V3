@@ -403,6 +403,9 @@ pub struct PowerUseSummary {
 pub struct SystemPowerUseItem {
     pub name: i32,
     pub computed_power_mah: f32,
+    /// 现代组件的内部展示名；旧 proto 数值项保持 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modern_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -554,6 +557,7 @@ pub struct AppCpu {
     pub user_time_ms: f32,
     pub system_time_ms: f32,
     pub power_ma_ms: f32,
+    pub power_ma_ms_present: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -2098,30 +2102,46 @@ fn parse_app_system_power_use_item(
             .power_use_item
             .get_or_insert_with(AppPowerUseItem::default);
         pb.computed_power_mah += computed;
-    } else if let Some(name_enum) = system_power_use_item_name(raw_name) {
+    } else if let Some((name, modern_name)) = system_power_use_item_name(raw_name) {
         system.power_use_item.push(SystemPowerUseItem {
-            name: name_enum,
+            name,
             computed_power_mah: computed,
+            modern_name,
         });
     }
 }
 
-fn system_power_use_item_name(raw: &str) -> Option<i32> {
-    Some(match raw {
-        "idle" => 0,
-        "cell" => 1,
-        "phone" => 2,
-        "wifi" => 3,
-        "blue" => 4,
-        "scrn" => 5,
-        "uid" => 6,
-        "user" => 7,
-        "unacc" => 8,
-        "over" => 9,
-        "???" => 10,
-        "flashlight" => 11,
-        _ => return None,
-    })
+fn system_power_use_item_name(raw: &str) -> Option<(i32, Option<String>)> {
+    let legacy = match raw {
+        "idle" => Some(0),
+        "cell" => Some(1),
+        "phone" => Some(2),
+        "wifi" => Some(3),
+        "blue" => Some(4),
+        "scrn" => Some(5),
+        "uid" => Some(6),
+        "user" => Some(7),
+        "unacc" => Some(8),
+        "over" => Some(9),
+        "???" => Some(10),
+        "flashlight" => Some(11),
+        _ => None,
+    };
+    if let Some(name) = legacy {
+        return Some((name, None));
+    }
+    let modern = match raw {
+        "cpu" => "CPU",
+        "camera" => "CAMERA",
+        "audio" => "AUDIO",
+        "video" => "VIDEO",
+        "sensors" => "SENSORS",
+        "gnss" => "GNSS",
+        "memory" => "MEMORY",
+        "ambi" => "AMBIENT",
+        _ => "UNKNOWN",
+    };
+    Some((-1, Some(modern.to_string())))
 }
 
 // ---------------------------------------------------------------------------
@@ -2215,11 +2235,13 @@ fn parse_section(
         }
         "cpu" => {
             if let Ok(lv) = parse_line(F_APP_CPU, tokens) {
-                let n = fill!(lv, AppCpu, { f user_time_ms, f system_time_ms, f power_ma_ms });
+                let mut n = fill!(lv, AppCpu, { f user_time_ms, f system_time_ms, f power_ma_ms });
+                n.power_ma_ms_present = tokens.len() >= 3;
                 if let Some(x) = app.cpu.as_mut() {
                     x.user_time_ms += n.user_time_ms;
                     x.system_time_ms += n.system_time_ms;
                     x.power_ma_ms += n.power_ma_ms;
+                    x.power_ma_ms_present |= n.power_ma_ms_present;
                 } else {
                     app.cpu = Some(n);
                 }
@@ -2697,6 +2719,7 @@ fn parse_model_internal(input: &BhCheckinModelInput<'_>) -> BhCheckinModel {
     system.power_use_item.push(SystemPowerUseItem {
         name: 6, // APP
         computed_power_mah: all_app_power,
+        modern_name: None,
     });
     if let Some(m) = system.misc.as_mut() {
         let br = system
@@ -3083,8 +3106,13 @@ mod tests {
         );
         assert!((app.device_power_prediction - (100.0 * 14.0 / 4572.0)).abs() < 1e-5);
         assert!(app.cpu_power_prediction > 0.0);
-        // system pwi includes scrn + APP + unknown ignored
-        assert_eq!(m.system.power_use_item.len(), 2);
+        // system pwi includes scrn + APP + explicitly unknown item
+        assert_eq!(m.system.power_use_item.len(), 3);
+        assert!(m
+            .system
+            .power_use_item
+            .iter()
+            .any(|p| p.modern_name.as_deref() == Some("UNKNOWN")));
         assert!(m.system.power_use_item.iter().any(|p| p.name == 5));
         assert!(m
             .system

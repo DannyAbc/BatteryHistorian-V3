@@ -1320,8 +1320,9 @@ fn build_ua(
 }
 
 /// `pwi` 行（power use item，parseAppSystemPowerUseItem）：
-/// `<rawName>,<computedPowerMah>`——rawName=="uid" 为按应用功耗（累加进 APP 汇总），
-/// 其余按 powerUseItemNameMap 登记名映射系统项。
+/// `<rawName>,<computedPowerMah>[,<flag>,<screenPowerMah>,<proportionalSmearMah>]`。
+/// rawName=="uid" 时 flag=isSystem；具名系统项 flag=shouldHide，screen/smear 不消费。
+/// 数值保真，未知 rawName 留待投影层显式标记。
 fn build_pwi(
     ctx: &CheckinParseContext<'_>,
     line_no: u64,
@@ -1345,6 +1346,39 @@ fn build_pwi(
     values.insert("name".to_string(), RecordValue::Str(payload[0].to_string()));
     let power = parse_field(collector, line_no, "pwi", "computed_power_mah", payload[1]);
     values.insert("computed_power_mah".to_string(), power);
+    // AOSP C1：具名行为 computed/shouldHide/screen=0/smear=0；UID 行为
+    // computed/isSystem/screenPower/proportionalSmear。只在对应行语义下消费。
+    if let Some(flag) = payload.get(2) {
+        let field = if payload[0] == "uid" {
+            "is_system"
+        } else {
+            "should_hide"
+        };
+        values.insert(
+            field.to_string(),
+            parse_field(collector, line_no, "pwi", field, flag),
+        );
+    }
+    if payload[0] == "uid" {
+        for (index, field) in [(3, "screen_power_mah"), (4, "proportional_smear_mah")] {
+            if let Some(token) = payload.get(index) {
+                values.insert(
+                    field.to_string(),
+                    parse_field(collector, line_no, "pwi", field, token),
+                );
+            }
+        }
+    }
+    if payload.len() > 5 {
+        collector.push(CheckinNotice {
+            line_no,
+            kind: CheckinNoticeKind::ExtraColumnsIgnored {
+                record: "pwi".to_string(),
+                expected: 5,
+                actual: payload.len(),
+            },
+        });
+    }
     Some(build_record(
         ctx,
         RecordKind::Aggregate,
@@ -7505,5 +7539,44 @@ mod layout_dual_run {
                 "wl 投影登记字段集 vers={v}"
             );
         }
+    }
+
+    #[test]
+    fn pwi_c1_uid_and_named_fields_keep_their_distinct_semantics() {
+        use bh_record::RecordValue;
+        let source = bh_domain::ids::Id32([99; 32]);
+        let context = crate::CheckinParseContext {
+            source_id: &source,
+            entry_name: "pwi-c1.txt",
+        };
+        let out = crate::parse_checkin_text(
+            "9,0,i,vers,36,216,X,Y\n\
+             9,10001,l,pwi,uid,40.3,1,4.0,2.0\n\
+             9,0,l,pwi,cpu,62.6,1,0,0\n",
+            &context,
+        );
+        let uid = out
+            .records
+            .iter()
+            .find(|r| r.values.get("name") == Some(&RecordValue::Str("uid".to_string())))
+            .unwrap();
+        assert_eq!(uid.values.get("is_system"), Some(&RecordValue::Int(1)));
+        assert_eq!(
+            uid.values.get("screen_power_mah"),
+            Some(&RecordValue::Float(4.0))
+        );
+        assert_eq!(
+            uid.values.get("proportional_smear_mah"),
+            Some(&RecordValue::Float(2.0))
+        );
+        assert!(!uid.values.contains_key("should_hide"));
+        let cpu = out
+            .records
+            .iter()
+            .find(|r| r.values.get("name") == Some(&RecordValue::Str("cpu".to_string())))
+            .unwrap();
+        assert_eq!(cpu.values.get("should_hide"), Some(&RecordValue::Int(1)));
+        assert!(!cpu.values.contains_key("is_system"));
+        assert!(!cpu.values.contains_key("screen_power_mah"));
     }
 }

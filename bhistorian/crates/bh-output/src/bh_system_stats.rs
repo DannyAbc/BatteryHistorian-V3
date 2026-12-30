@@ -6,7 +6,7 @@
 //! template order. All formulas are direct translations of
 //! `aggregated/aggregated_stats.go` using the proto-typed model fields.
 
-use crate::bh_checkin_model::{BhCheckinModel, ControllerActivity};
+use crate::bh_checkin_model::{BhCheckinModel, ControllerActivity, SystemPowerUseItem};
 use crate::bh_report_model::{
     f32_fixed0, f32_fixed2, go_duration_string_ms, go_f32_default_str, BhRow, BhSection,
     BhSectionKind, BhSidebarItem, BhSystemData, BhTable,
@@ -61,7 +61,7 @@ struct CpuEntry {
     uid: i32,
     user_ms: i64,
     system_ms: i64,
-    power_pct: f32,
+    power_pct: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -466,8 +466,11 @@ fn wl_less_time(a: &Wl, b: &Wl) -> bool {
     a.name < b.name
 }
 
-fn power_use_item_name(name: i32) -> String {
-    match name {
+fn power_use_item_name(item: &SystemPowerUseItem) -> String {
+    if let Some(modern) = &item.modern_name {
+        return modern.clone();
+    }
+    match item.name {
         0 => "IDLE".to_string(),
         1 => "CELL".to_string(),
         2 => "PHONE".to_string(),
@@ -551,64 +554,96 @@ fn inline_section(id: &str, title: &str, table: BhTable) -> BhSection {
     }
 }
 
-fn wl_activity_rows(items: &[Wl]) -> Vec<BhRow> {
+#[derive(Clone, Copy)]
+struct RateContext {
+    hours: Option<f64>,
+    corrected: bool,
+}
+
+impl RateContext {
+    fn duration(self, ms: i64) -> String {
+        if !self.corrected {
+            return dur(ms);
+        }
+        self.hours
+            .map(|hours| dur((ms as f64 / hours) as i64))
+            .unwrap_or_else(|| "N/A".to_string())
+    }
+
+    fn count(self, count: f32) -> String {
+        if !self.corrected {
+            return go_f32_default_str(count);
+        }
+        self.hours
+            .map(|hours| go_f32_default_str((count as f64 / hours) as f32))
+            .unwrap_or_else(|| "N/A".to_string())
+    }
+
+    fn fixed2(self, value: f32) -> String {
+        if !self.corrected {
+            return f32_fixed2(value);
+        }
+        self.hours
+            .map(|hours| format!("{:.2}", value as f64 / hours))
+            .unwrap_or_else(|| "N/A".to_string())
+    }
+}
+
+fn wl_activity_rows(items: &[Wl], rates: RateContext) -> Vec<BhRow> {
     items
         .iter()
         .enumerate()
         .map(|(i, w)| {
-            let d = dur(w.duration_ms);
-            let c = go_f32_default_str(w.count);
+            let d = rates.duration(w.duration_ms);
+            let c = rates.count(w.count);
             BhRow::new(vec![
                 i.to_string(),
                 w.name.clone(),
                 w.uid.to_string(),
-                d.clone(),
-                c.clone(),
                 d,
                 c,
+                dur(w.duration_ms),
+                go_f32_default_str(w.count),
             ])
         })
         .collect()
 }
 
-fn wl_no_uid_rows(items: &[Wl]) -> Vec<BhRow> {
+fn wl_no_uid_rows(items: &[Wl], rates: RateContext) -> Vec<BhRow> {
     items
         .iter()
         .enumerate()
         .map(|(i, w)| {
-            let d = dur(w.duration_ms);
-            let c = go_f32_default_str(w.count);
             BhRow::new(vec![
                 i.to_string(),
                 w.name.clone(),
-                d.clone(),
-                c.clone(),
-                d,
-                c,
+                rates.duration(w.duration_ms),
+                rates.count(w.count),
+                dur(w.duration_ms),
+                go_f32_default_str(w.count),
             ])
         })
         .collect()
 }
 
-fn traffic_rows(items: &[NetTraffic], mobile: bool) -> Vec<BhRow> {
+fn traffic_rows(items: &[NetTraffic], mobile: bool, rates: RateContext) -> Vec<BhRow> {
     items
         .iter()
         .enumerate()
         .map(|(i, t)| {
             let mb = if mobile { t.mobile_mb } else { t.wifi_mb };
-            let s = f32_fixed2(mb);
             BhRow::new(vec![
                 i.to_string(),
                 t.name.clone(),
                 t.uid.to_string(),
-                s.clone(),
-                s,
+                rates.fixed2(mb),
+                f32_fixed2(mb),
             ])
         })
         .collect()
 }
 
-fn rate_rows(items: &[RateEntry]) -> Vec<BhRow> {
+fn rate_rows(items: &[RateEntry], rates: RateContext) -> Vec<BhRow> {
     items
         .iter()
         .enumerate()
@@ -617,7 +652,14 @@ fn rate_rows(items: &[RateEntry]) -> Vec<BhRow> {
                 i.to_string(),
                 r.name.clone(),
                 r.uid.to_string(),
-                f32_fixed2(r.count_per_hr),
+                if rates.corrected {
+                    rates
+                        .hours
+                        .map(|hours| format!("{:.2}", r.count as f64 / hours))
+                        .unwrap_or_else(|| "N/A".to_string())
+                } else {
+                    f32_fixed2(r.count_per_hr)
+                },
                 go_f32_default_str(r.count),
             ])
         })
@@ -628,6 +670,21 @@ const TABLE_CLASSES: &[&str] = &["to-datatable"];
 
 /// Build the full System Stats view for the parsed checkin model.
 pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool) -> BhSystemData {
+    build_system_data_impl(model, has_battery_stats_history, false)
+}
+
+pub fn build_system_data_corrected(
+    model: &BhCheckinModel,
+    has_battery_stats_history: bool,
+) -> BhSystemData {
+    build_system_data_impl(model, has_battery_stats_history, true)
+}
+
+fn build_system_data_impl(
+    model: &BhCheckinModel,
+    has_battery_stats_history: bool,
+    corrected_rates: bool,
+) -> BhSystemData {
     let rv = model.report_version;
     let sys = &model.system;
 
@@ -642,6 +699,10 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
     let realtime_ms = f32_ms(battery.battery_realtime_msec);
     let realtime_pos = realtime_ms > 0;
     let hours_f32 = (realtime_ms as f64 / 3_600_000.0) as f32;
+    let rates = RateContext {
+        hours: realtime_pos.then_some(realtime_ms as f64 / 3_600_000.0),
+        corrected: corrected_rates,
+    };
     let realtime_text = dur(realtime_ms);
     let b_cap = model.power_use_summary.battery_capacity_mah;
 
@@ -843,11 +904,9 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             if ut > 0.0 || st > 0.0 {
                 let user_ms = f32_ms(ut);
                 let system_ms = f32_ms(st);
-                let power_pct = if b_cap > 0.0 {
-                    100.0f32 * (c.power_ma_ms / 3_600_000.0f32) / b_cap
-                } else {
-                    0.0
-                };
+                let power_present = c.power_ma_ms_present || c.power_ma_ms != 0.0;
+                let power_pct = (b_cap > 0.0 && power_present)
+                    .then_some(100.0f32 * (c.power_ma_ms / 3_600_000.0f32) / b_cap);
                 cpu_usage.push(CpuEntry {
                     name: name.clone(),
                     uid,
@@ -983,14 +1042,32 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
         }
     }
 
+    let mut power_anomalies = Vec::new();
+    let mut power_occurrences = std::collections::BTreeMap::<String, u64>::new();
     for pwi in &sys.power_use_item {
         if pwi.name == POWER_USE_ITEM_APP {
+            continue;
+        }
+        let name = power_use_item_name(pwi);
+        let occurrence = power_occurrences.entry(name.clone()).or_default();
+        let current_occurrence = *occurrence;
+        *occurrence += 1;
+        let issues = bh_checkin::power::audit_component_value(
+            &name,
+            current_occurrence,
+            pwi.computed_power_mah as f64,
+            (model.power_use_summary.computed_power_mah > 0.0)
+                .then_some(model.power_use_summary.computed_power_mah as f64),
+            (b_cap > 0.0).then_some(b_cap as f64),
+        );
+        if !issues.is_empty() {
+            power_anomalies.extend(issues);
             continue;
         }
         let pct = 100.0f32 * pwi.computed_power_mah / b_cap;
         if pct >= 0.01 {
             power_entries.push(PowerEntry {
-                name: power_use_item_name(pwi.name),
+                name,
                 uid: 0,
                 percent: pct,
             });
@@ -1049,10 +1126,12 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             + (a.system_ms as f64 * 1_000_000.0) / 1_000_000_000.0;
         let b_secs = (b.user_ms as f64 * 1_000_000.0) / 1_000_000_000.0
             + (b.system_ms as f64 * 1_000_000.0) / 1_000_000_000.0;
-        if (b.power_pct - a.power_pct).abs() < 0.01f32 {
+        let a_power = a.power_pct.unwrap_or(0.0);
+        let b_power = b.power_pct.unwrap_or(0.0);
+        if (b_power - a_power).abs() < 0.01f32 {
             b_secs < a_secs
         } else {
-            b.power_pct < a.power_pct
+            b_power < a_power
         }
     });
 
@@ -1422,6 +1501,39 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
         ));
     }
 
+    if !power_anomalies.is_empty() {
+        let mut t = make_table(
+            TABLE_CLASSES,
+            &[
+                "Name",
+                "Source Value (mAh)",
+                "Reference",
+                "Reference (mAh)",
+                "Reason",
+            ],
+            &["20%", "20%", "20%", "20%", "20%"],
+            &[0, 0, 0, 0, 0],
+        );
+        set_header_meta(&mut t, &["", "", "", "", ""], &empty_titles(5));
+        t.rows = power_anomalies
+            .iter()
+            .map(|issue| {
+                BhRow::new(vec![
+                    issue.raw_name.clone(),
+                    f32_fixed2(issue.value_mah as f32),
+                    issue.reference_kind.clone(),
+                    f32_fixed2(issue.reference_mah as f32),
+                    format!("{}：源数据单位/数值异常，未进入正常占比排名", issue.code),
+                ])
+            })
+            .collect();
+        sections.push(inline_section(
+            "device-power-estimate-anomalies",
+            "Device Power Source Anomalies (excluded from normal percentage ranking):",
+            t,
+        ));
+    }
+
     // Userspace Wakelocks.
     if !userspace_wakelocks.is_empty() {
         let total_header = if rv >= 21 {
@@ -1455,23 +1567,25 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             .iter()
             .enumerate()
             .map(|(i, w)| {
-                let d = dur(w.duration_ms);
-                let total = if rv >= 21 {
-                    dur(w.total_ms)
+                let total_duration = if rv >= 21 {
+                    w.total_ms
                 } else if rv >= 20 && w.max_ms > w.duration_ms {
-                    dur(w.max_ms)
+                    w.max_ms
                 } else {
-                    d.clone()
+                    w.duration_ms
                 };
-                let c = go_f32_default_str(w.count);
                 let mut row = BhRow::new(vec![
                     i.to_string(),
                     w.name.clone(),
                     w.uid.to_string(),
-                    d,
-                    c.clone(),
-                    total,
-                    c,
+                    rates.duration(if rates.corrected {
+                        total_duration
+                    } else {
+                        w.duration_ms
+                    }),
+                    rates.count(w.count),
+                    dur(total_duration),
+                    go_f32_default_str(w.count),
                 ]);
                 if rv >= 20 {
                     let mut titles = empty_titles(7);
@@ -1509,7 +1623,7 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             &["", "", "", "duration", "", "duration", ""],
             &empty_titles(7),
         );
-        t.rows = wl_activity_rows(&sync_tasks);
+        t.rows = wl_activity_rows(&sync_tasks, rates);
         sections.push(inline_section("syncmanager-syncs", "SyncManager Syncs:", t));
     }
 
@@ -1534,7 +1648,7 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             &["", "", "", "duration", "", "duration", ""],
             &empty_titles(7),
         );
-        t.rows = wl_activity_rows(&scheduled_jobs);
+        t.rows = wl_activity_rows(&scheduled_jobs, rates);
         sections.push(inline_section("jobscheduler-jobs", "JobScheduler Jobs:", t));
     }
 
@@ -1569,19 +1683,30 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let u = dur(c.user_ms);
-                let s = dur(c.system_ms);
-                let p = format!("{}%", f32_fixed2(c.power_pct));
+                let p = match c.power_pct {
+                    Some(power) if rates.corrected => rates
+                        .hours
+                        .map(|hours| format!("{:.2}%", power as f64 / hours))
+                        .unwrap_or_else(|| "N/A".to_string()),
+                    Some(power) => format!("{}%", f32_fixed2(power)),
+                    None if rates.corrected => "N/A".to_string(),
+                    None => "0.00%".to_string(),
+                };
+                let total_power = match c.power_pct {
+                    Some(power) => format!("{}%", f32_fixed2(power)),
+                    None if rates.corrected => "N/A".to_string(),
+                    None => "0.00%".to_string(),
+                };
                 BhRow::new(vec![
                     i.to_string(),
                     c.name.clone(),
                     c.uid.to_string(),
-                    u.clone(),
-                    s.clone(),
-                    p.clone(),
-                    u,
-                    s,
+                    rates.duration(c.user_ms),
+                    rates.duration(c.system_ms),
                     p,
+                    dur(c.user_ms),
+                    dur(c.system_ms),
+                    total_power,
                 ])
             })
             .collect();
@@ -1609,7 +1734,7 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             &["", "", "", "duration", "", "duration", ""],
             &empty_titles(7),
         );
-        t.rows = wl_activity_rows(&mobile_active);
+        t.rows = wl_activity_rows(&mobile_active, rates);
         sections.push(inline_section(
             "mobile-active",
             "Mobile Radio Activity Per App:",
@@ -1626,7 +1751,7 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             &[0, 0, 0, 2, 0],
         );
         set_header_meta(&mut t, &["", "", "", "", ""], &empty_titles(5));
-        t.rows = traffic_rows(&top_mobile, true);
+        t.rows = traffic_rows(&top_mobile, true, rates);
         sections.push(inline_section(
             "mobile-traffic",
             "Mobile Traffic Per App:",
@@ -1656,7 +1781,7 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
                 &["", "", "", "duration", "", "duration", ""],
                 &empty_titles(7),
             );
-            t.rows = wl_activity_rows(&wifi_scan);
+            t.rows = wl_activity_rows(&wifi_scan, rates);
             sections.push(inline_section(
                 "wifi-scan-activity",
                 "WiFi Scan Activity Per App:",
@@ -1678,13 +1803,12 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
                 .iter()
                 .enumerate()
                 .map(|(i, w)| {
-                    let d = dur(w.duration_ms);
                     BhRow::new(vec![
                         i.to_string(),
                         w.name.clone(),
                         w.uid.to_string(),
-                        d.clone(),
-                        d,
+                        rates.duration(w.duration_ms),
+                        dur(w.duration_ms),
                     ])
                 })
                 .collect();
@@ -1713,13 +1837,12 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             .iter()
             .enumerate()
             .map(|(i, w)| {
-                let d = dur(w.duration_ms);
                 BhRow::new(vec![
                     i.to_string(),
                     w.name.clone(),
                     w.uid.to_string(),
-                    d.clone(),
-                    d,
+                    rates.duration(w.duration_ms),
+                    dur(w.duration_ms),
                 ])
             })
             .collect();
@@ -1739,7 +1862,7 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             &[0, 0, 0, 2, 0],
         );
         set_header_meta(&mut t, &["", "", "", "", ""], &empty_titles(5));
-        t.rows = traffic_rows(&top_wifi, false);
+        t.rows = traffic_rows(&top_wifi, false, rates);
         sections.push(inline_section("wifi-traffic", "WiFi Traffic Per App:", t));
     }
 
@@ -1763,7 +1886,7 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             &["", "", "duration", "", "duration", ""],
             &empty_titles(6),
         );
-        t.rows = wl_no_uid_rows(&kwl);
+        t.rows = wl_no_uid_rows(&kwl, rates);
         sections.push(inline_section(
             "kernel-wakesources",
             "Kernel Wakesources:",
@@ -1805,15 +1928,13 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                let d = dur(e.wl.duration_ms);
-                let c = go_f32_default_str(e.wl.count);
                 let mut cells = vec![
                     i.to_string(),
                     e.display_name.clone(),
-                    d.clone(),
-                    c.clone(),
-                    d,
-                    c,
+                    rates.duration(e.wl.duration_ms),
+                    rates.count(e.wl.count),
+                    dur(e.wl.duration_ms),
+                    go_f32_default_str(e.wl.count),
                 ];
                 let mut titles = empty_titles(n);
                 titles[1] = e.title.clone();
@@ -1849,7 +1970,7 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             );
             set_header_meta(&mut t, &["", "", "", "", ""], &empty_titles(5));
             t.header_tags[2] = "td".to_string();
-            t.rows = rate_rows(&app_wakeups_by_name);
+            t.rows = rate_rows(&app_wakeups_by_name, rates);
             t.container_id = "wakeup-breakdown".to_string();
             t.initially_hidden = true;
             wakeup_tables.push(t);
@@ -1863,7 +1984,7 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             );
             set_header_meta(&mut t, &["", "", "", "", ""], &empty_titles(5));
             t.header_tags[2] = "td".to_string();
-            t.rows = rate_rows(&app_wakeups);
+            t.rows = rate_rows(&app_wakeups, rates);
             t.container_id = "wakeup-no-breakdown".to_string();
             wakeup_tables.push(t);
         }
@@ -1928,7 +2049,7 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             &["", "", "", "duration", "", "duration", ""],
             &empty_titles(7),
         );
-        t.rows = wl_activity_rows(&gps_use);
+        t.rows = wl_activity_rows(&gps_use, rates);
         sections.push(inline_section("gps-use", "GPS Use By App:", t));
     }
 
@@ -1953,7 +2074,7 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             &["", "", "", "duration", "", "duration", ""],
             &empty_titles(7),
         );
-        t.rows = wl_activity_rows(&camera);
+        t.rows = wl_activity_rows(&camera, rates);
         sections.push(inline_section("camera-use", "Camera Use By App:", t));
     }
 
@@ -1978,7 +2099,7 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
             &["", "", "", "duration", "", "duration", ""],
             &empty_titles(7),
         );
-        t.rows = wl_activity_rows(&flashlight);
+        t.rows = wl_activity_rows(&flashlight, rates);
         sections.push(inline_section(
             "flashlight-use",
             "Flashlight Use By App:",
@@ -2023,9 +2144,9 @@ pub fn build_system_data(model: &BhCheckinModel, has_battery_stats_history: bool
                     s.bg_ms,
                     s.cached_ms,
                 ] {
-                    let d = dur(ms);
-                    cells.push(d.clone());
-                    titles.push(format!("{} total", d));
+                    let total = dur(ms);
+                    cells.push(rates.duration(ms));
+                    titles.push(format!("{} total", total));
                 }
                 let mut row = BhRow::new(cells);
                 row.titles = titles;
@@ -2151,6 +2272,7 @@ mod tests {
             user_time_ms: 1500.0,
             system_time_ms: 2500.0,
             power_ma_ms: 360_000.0,
+            ..AppCpu::default()
         });
         a.network = Some(AppNetwork {
             mobile_bytes_rx: 2.0 * 1_048_576.0,
@@ -2303,7 +2425,7 @@ mod tests {
         m.device = "cheetah".into();
         m.power_use_summary = PowerUseSummary {
             battery_capacity_mah: 1000.0,
-            computed_power_mah: 100.0,
+            computed_power_mah: 1000.0,
             min_drained_power_mah: 90.0,
             max_drained_power_mah: 110.0,
         };
@@ -2431,18 +2553,22 @@ mod tests {
             SystemPowerUseItem {
                 name: 5,
                 computed_power_mah: 400.0,
+                modern_name: None,
             },
             SystemPowerUseItem {
                 name: 6,
                 computed_power_mah: 260.0,
+                modern_name: None,
             },
             SystemPowerUseItem {
                 name: 9,
                 computed_power_mah: 0.2,
+                modern_name: None,
             },
             SystemPowerUseItem {
                 name: 8,
                 computed_power_mah: 0.2,
+                modern_name: None,
             },
         ];
         m.system = sys;
@@ -3039,5 +3165,79 @@ mod tests {
             serde_json::to_string(&a).unwrap(),
             serde_json::to_string(&b).unwrap()
         );
+    }
+
+    #[test]
+    fn corrected_rate_columns_use_the_common_realtime_denominator() {
+        let mut m = base_model();
+        m.system.battery.as_mut().unwrap().battery_realtime_msec = 7_200_000.0;
+        let legacy = build_system_data(&m, true);
+        let corrected = build_system_data_corrected(&m, true);
+        assert_eq!(
+            table(&legacy, "userspace-wakelocks", 0).rows[0].cells[3],
+            "1m0s"
+        );
+        let uw = &table(&corrected, "userspace-wakelocks", 0).rows[0].cells;
+        assert_eq!(&uw[3..], ["35s", "1.5", "1m10s", "3"]);
+        assert_eq!(
+            table(&corrected, "jobscheduler-jobs", 0).rows[0].cells[3],
+            "1m0s"
+        );
+        assert_eq!(
+            table(&corrected, "kernel-wakesources", 0).rows[0].cells[2],
+            "6s"
+        );
+        assert_eq!(
+            table(&corrected, "kernel-reasons", 0).rows[0].cells[2],
+            "2s"
+        );
+        assert_eq!(
+            table(&corrected, "mobile-traffic", 0).rows[0].cells[3],
+            "1.50"
+        );
+        assert_eq!(
+            table(&corrected, "mobile-traffic", 0).rows[0].cells[4],
+            "3.00"
+        );
+        assert_eq!(
+            table(&corrected, "app-states", 0).rows[0].titles[2],
+            "1m40s total"
+        );
+    }
+
+    #[test]
+    fn corrected_rate_columns_mark_missing_denominator_and_cpu_power_unavailable() {
+        let mut m = base_model();
+        m.system.battery.as_mut().unwrap().battery_realtime_msec = 0.0;
+        m.apps[0].cpu.as_mut().unwrap().power_ma_ms = 0.0;
+        m.apps[0].cpu.as_mut().unwrap().power_ma_ms_present = false;
+        let corrected = build_system_data_corrected(&m, true);
+        let uw = &table(&corrected, "userspace-wakelocks", 0).rows[0].cells;
+        assert_eq!(&uw[3..], ["N/A", "N/A", "1m10s", "3"]);
+        let cpu = &table(&corrected, "cpu-use", 0).rows[0].cells;
+        assert_eq!(&cpu[3..], ["N/A", "N/A", "N/A", "1.5s", "2.5s", "N/A"]);
+    }
+
+    #[test]
+    fn modern_components_enter_and_outliers_leave_normal_percentage_ranking() {
+        let mut m = base_model();
+        m.system.power_use_item.push(SystemPowerUseItem {
+            name: -1,
+            computed_power_mah: 10.0,
+            modern_name: Some("CPU".to_string()),
+        });
+        m.system.power_use_item.push(SystemPowerUseItem {
+            name: 1,
+            computed_power_mah: 369_517_575.0,
+            modern_name: None,
+        });
+        let d = build_system_data(&m, true);
+        let normal = table(&d, "device-power-estimates", 0);
+        assert!(normal.rows.iter().any(|r| r.cells[1] == "CPU"));
+        assert!(!normal.rows.iter().any(|r| r.cells[3].contains("4363178")));
+        let anomalies = table(&d, "device-power-estimate-anomalies", 0);
+        assert!(anomalies.rows.iter().any(|r| {
+            r.cells[0] == "CELL" && r.cells[4].contains("源数据单位/数值异常")
+        }));
     }
 }

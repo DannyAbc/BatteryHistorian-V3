@@ -19,10 +19,10 @@
 //!   不输出、不累加不覆盖；
 //! - ua 计数按位映射枚举 OTHER/BUTTON/TOUCH/ACCESSIBILITY（parseAppUserActivity），
 //!   count 经 projector `_as_int`（int() 截断）输出 int；
-//! - st/wl → records/v1 新投影（app.state_time / app.wakelock）仅 report_version
-//!   11..21 输出（v22+ 含 v36 不输出）：st 同 uid 多行累加，float 字段
-//!   （foreground/active/cached）输出 Float、int 字段（top/foreground_service/
-//!   top_sleeping/background）输出 Int；wl 聚合键 uid+name，time/count 累加
+//! - st/wl → records/v1 新投影（app.state_time / app.wakelock）在已登记
+//!   report_version 11..36 输出：st 同 uid 多行累加，float 字段
+//!   （foreground/active/cached）输出 Float，int 字段含 heavy_weight；wl 聚合键
+//!   uid+name，v23+ 包含 background_partial 字段，time/count 累加
 //!   输出 Float、current/max 取最大输出 Int、total 首行初值（含 -1）后仅非 -1
 //!   新值累加输出 Int，wl 版本未登记字段显式 Int(0)（proto 指针兼容默认，
 //!   checkin_parse.go:1869-1881），已登记但 Missing/非数值跳过不补 0；
@@ -61,14 +61,14 @@
 //!   六对 12 标签，旧 BH parseSystemTimeCountPair 同一分支）→ records/v1 新
 //!   投影（system.signal_strength/system.wifi_signal_strength/
 //!   system.bluetooth_state/system.data_connection/system.wifi_state/
-//!   system.wifi_supplicant_state）仅 report_version 11..21 输出：每族取首条
+//!   system.wifi_supplicant_state）在已登记 report_version 11..36 输出：每族取首条
 //!   time 侧 raw 与首条 count 侧 raw 按等级名配对（不累加；BH 对同侧重复行
 //!   整链报错，Rust 保守取首条），values=<等级名>_time_msec/<等级名>_count 均
 //!   Float，单侧缺失只出另一侧键、缺失/非数值跳过不补 0、无有效值不输出；
 //!   entity 恒空串（system 级，行 uid 不参与实体归属）、semantic 只放
 //!   path=system.<族名>；raw 层无版本门，本 gate 是唯一版本边界。
 //! - csd/dsd（充放电步，旧 BH parseStepData 同一分支）→ records/v1 新投影
-//!   （system.charge_step/system.discharge_step）仅 report_version 11..21
+//!   （system.charge_step/system.discharge_step）在已登记 report_version 11..36
 //!   输出：各自 tag raw 按 wire 序收集后**整体反序**（对齐 postProcessSystem
 //!   整表反转 checkin_parse.go:1019-1030），每条 step 一条 record，反序后
 //!   位置 i 进 semantic path（system.charge_step[i]，与 power_use_item[i]
@@ -82,8 +82,8 @@
 //! - kwl/wr/wua/sy/jb（name 键控五类，旧 BH parseSystemKernelWakelock/
 //!   parseSystemWakeupReason/parseAppWakeupAlarm/parseAppSync/
 //!   parseAppScheduledJob）→ records/v1 新投影（system.kernel_wakelock/
-//!   system.wakeup_reason/app.sync/app.scheduled_job/app.wakeup_alarm）仅
-//!   report_version 11..21 输出：kwl 同名合并（time/count Float 累加、
+//!   system.wakeup_reason/app.sync/app.scheduled_job/app.wakeup_alarm）在已登记
+//!   report_version 11..36 输出：kwl 同名合并（time/count Float 累加、
 //!   current/max Int 取最大，-1 哨兵原样），每 name 一条、entity 空串、
 //!   path=system.kernel_wakelock[<name>]；wr **不合并**，每行一条、按 wire
 //!   append 序下标进 path（system.wakeup_reason[i]），values=name Str +
@@ -96,7 +96,7 @@
 //!   窗 35..=36（P70，独立块；同一累加口径，仅版本门不同）。
 //! - nt/gn（网络流量两类，旧 BH parseAppNetwork checkin_parse.go:1914-1942、
 //!   parseGlobalNetwork 2162-2175）→ records/v1 新投影（app.network/
-//!   system.global_network）仅 report_version 11..21 输出：nt 同 uid 多行仅
+//!   system.global_network）在已登记 report_version 11..36 输出：nt 同 uid 多行仅
 //!   数值字段累加（BH accumulate；usec→msec 换算已在 raw 层完成，先换算后
 //!   累加），每 uid 一条、输出序=uid 首次出现序、entity=package|
 //!   <display_name>|<uid>、path=app.network；gn 单例一条（raw 层已忽略
@@ -141,8 +141,8 @@ pub struct ProjectionContext<'a> {
 }
 
 /// projector 的 powerUseItemNameMap（checkin_parse.go:121-132）。
-fn power_item_enum_name(raw: &str) -> Option<&'static str> {
-    Some(match raw {
+fn power_item_enum_name(raw: &str, report_version: i64) -> &'static str {
+    match raw {
         "idle" => "IDLE",
         "cell" => "CELL",
         "phone" => "PHONE",
@@ -152,10 +152,20 @@ fn power_item_enum_name(raw: &str) -> Option<&'static str> {
         "user" => "USER",
         "unacc" => "UNACCOUNTED",
         "over" => "OVERCOUNTED",
-        "???" => "DEFAULT",
+        "???" if report_version <= 21 => "DEFAULT",
+        "???" => "UNKNOWN",
         "flashlight" => "FLASHLIGHT",
-        _ => return None, // 未知名：旧 BH 记 warning 并丢弃（不产生 pb 项）
-    })
+        "cpu" => "CPU",
+        "camera" => "CAMERA",
+        "audio" => "AUDIO",
+        "video" => "VIDEO",
+        "sensors" => "SENSORS",
+        "gnss" => "GNSS",
+        "memory" => "MEMORY",
+        "ambi" => "AMBIENT",
+        // 新名称不能静默消失；raw_name 与原行序另行保留。
+        _ => "UNKNOWN",
+    }
 }
 
 /// app 展示名（frozen processAppInfo 名称派生，checkin_parse.go:1284-1350）。
@@ -496,10 +506,11 @@ const ST_FLOAT_FIELDS: [&str; 3] = [
 /// st 投影 int 输出字段（records/v1）。语义锚点：parseAppStateTime >=17
 /// top/foreServ/topSleep/back int64（checkin_parse.go:1727-1747）；
 /// 累加后输出 Int。
-const ST_INT_FIELDS: [&str; 4] = [
+const ST_INT_FIELDS: [&str; 5] = [
     "top_time_msec",
     "foreground_service_time_msec",
     "top_sleeping_time_msec",
+    "heavy_weight_time_msec",
     "background_time_msec",
 ];
 
@@ -515,7 +526,7 @@ enum WlAgg {
 }
 
 /// wl 投影 15 个数值字段（raw/proto snake_case 同名）→ 聚合口径。
-const WL_FIELDS: [(&str, WlAgg); 15] = [
+const WL_FIELDS: [(&str, WlAgg); 20] = [
     ("full_time_msec", WlAgg::Sum),
     ("full_count", WlAgg::Sum),
     ("full_current_duration_msec", WlAgg::Max),
@@ -526,6 +537,11 @@ const WL_FIELDS: [(&str, WlAgg); 15] = [
     ("partial_current_duration_msec", WlAgg::Max),
     ("partial_max_duration_msec", WlAgg::Max),
     ("partial_total_duration_msec", WlAgg::Total),
+    ("background_partial_time_msec", WlAgg::Sum),
+    ("background_partial_count", WlAgg::Sum),
+    ("background_partial_current_duration_msec", WlAgg::Max),
+    ("background_partial_max_duration_msec", WlAgg::Max),
+    ("background_partial_total_duration_msec", WlAgg::Total),
     ("window_time_msec", WlAgg::Sum),
     ("window_count", WlAgg::Sum),
     ("window_current_duration_msec", WlAgg::Max),
@@ -555,7 +571,7 @@ pub fn project_records(
     let mut discharge: Option<&BTreeMap<String, RecordValue>> = None;
     // pws 单例 raw（raw 已保证首个成功行保留；防御性取首条，不累加、不覆盖）
     let mut pws: Option<&BTreeMap<String, RecordValue>> = None;
-    let mut named_pwi: Vec<(&'static str, f64)> = Vec::new();
+    let mut named_pwi: Vec<(String, f64)> = Vec::new();
     let mut app_power_sum: f64 = 0.0;
     let mut uid_children: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
     // uid → 按位累加的 user activity 计数（parseAppUserActivity 累加语义）
@@ -605,12 +621,12 @@ pub fn project_records(
     // 反序在报告版本确定后应用）
     let mut step_rows: Vec<(&'static str, &BTreeMap<String, RecordValue>)> = Vec::new();
     // name 键控五类 raw 行（按 wire 行序暂存；kwl/wr 为 system 级，wua/sy/jb
-    // 带行 uid 归属；合并/取最大在 11..21 投影门内按族应用）
+    // 带行 uid 归属；合并/取最大在 11..36 投影门内按族应用）
     let mut kwl_rows: Vec<&BTreeMap<String, RecordValue>> = Vec::new();
     let mut wr_rows: Vec<&BTreeMap<String, RecordValue>> = Vec::new();
     let mut app_keyed_rows: Vec<(&'static str, i64, &BTreeMap<String, RecordValue>)> = Vec::new();
     // 网络流量两类 raw 行：nt 按 wire 行序暂存 (uid,values)（同 uid 累加在
-    // 11..21 投影门内）；gn 单例（raw 层已忽略第二条，取首条）
+    // 11..36 投影门内）；gn 单例（raw 层已忽略第二条，取首条）
     let mut nt_rows: Vec<(i64, &BTreeMap<String, RecordValue>)> = Vec::new();
     let mut gn: Option<&BTreeMap<String, RecordValue>> = None;
 
@@ -654,10 +670,9 @@ pub fn project_records(
                 if raw_name == "uid" {
                     // 旧 BH：uid 行功耗累加进 APP 汇总（checkin_parse.go:1664-1669）
                     app_power_sum += power;
-                } else if let Some(enum_name) = power_item_enum_name(raw_name) {
-                    named_pwi.push((enum_name, power));
+                } else {
+                    named_pwi.push((raw_name.to_string(), power));
                 }
-                // 未知名：旧 BH warning 并丢弃，不产生投影记录
             }
             "checkin.ua" => {
                 // M1-3：按 appID 聚合（raw_uid 取实体键 appID；多 user 不再
@@ -979,15 +994,57 @@ pub fn project_records(
         }
     }
 
-    // ── power.use.*（具名项按行序，APP 汇总恒定 append 于最后；computed_power_mah 恒 float）──
+    // ── power.use.*（具名项按行序，APP 汇总恒定 append 于最后；异常原值保留并降级）──
     {
-        let mut items: Vec<(&'static str, f64)> = named_pwi.clone();
-        items.push(("APP", app_power_sum));
-        for (i, (enum_name, power)) in items.iter().enumerate() {
+        let audit = crate::power::build_power_model_audit(&parsed.records, app_power_sum);
+        let mut items: Vec<(String, String, f64)> = named_pwi
+            .iter()
+            .map(|(raw, power)| {
+                (
+                    raw.clone(),
+                    power_item_enum_name(raw, report_version).to_string(),
+                    *power,
+                )
+            })
+            .collect();
+        items.push(("uid".to_string(), "APP".to_string(), app_power_sum));
+        let mut occurrences: BTreeMap<&str, u64> = BTreeMap::new();
+        for (i, (raw_name, enum_name, power)) in items.iter().enumerate() {
+            let occurrence = occurrences.entry(raw_name.as_str()).or_default();
+            let current_occurrence = *occurrence;
+            *occurrence += 1;
             let mut values = BTreeMap::new();
             values.insert("computed_power_mah".to_string(), RecordValue::Float(*power));
+            if enum_name != "APP" {
+                values.insert("raw_name".to_string(), RecordValue::Str(raw_name.clone()));
+                values.insert(
+                    "raw_occurrence".to_string(),
+                    RecordValue::Int(current_occurrence as i64),
+                );
+            }
             let metric = format!("power.use.{}", enum_name.to_lowercase());
-            records.push(build_projected(
+            let mut warnings = Vec::new();
+            if enum_name == "UNKNOWN" {
+                warnings.push(crate::power::POWER_COMPONENT_UNKNOWN.to_string());
+            }
+            warnings.extend(
+                audit
+                    .component_issues
+                    .iter()
+                    .filter(|issue| {
+                        issue.raw_name == *raw_name && issue.occurrence == current_occurrence
+                    })
+                    .map(|issue| issue.code.clone()),
+            );
+            if enum_name == "APP"
+                && audit
+                    .warnings
+                    .iter()
+                    .any(|w| w.code == crate::power::POWER_MODEL_APP_SUM_EXCEEDS_REFERENCE)
+            {
+                warnings.push(crate::power::POWER_MODEL_APP_SUM_EXCEEDS_REFERENCE.to_string());
+            }
+            let mut record = build_projected(
                 ctx,
                 RecordKind::Aggregate,
                 "",
@@ -995,12 +1052,16 @@ pub fn project_records(
                 values,
                 &[
                     ("path", &format!("system.power_use_item[{i}]")),
-                    ("name", enum_name),
+                    ("name", enum_name.as_str()),
                 ],
                 time,
                 &scope_key,
-                Vec::new(),
-            ));
+                warnings.clone(),
+            );
+            if !warnings.is_empty() {
+                record.quality = Quality::low(bh_domain::quality::RegisteredReason::PartialData);
+            }
+            records.push(record);
         }
     }
 
@@ -1072,15 +1133,14 @@ pub fn project_records(
     // ── system.signal_strength/system.data_connection/system.wifi_state/
     //    system.wifi_supplicant_state/system.wifi_signal_strength/
     //    system.bluetooth_state（sgt/sgc 等 12 标签 raw → records/v1 新投影，
-    //    仅 report_version 11..21；v22+（含 v35）即使有 raw 也不输出——raw 层
-    //    无版本门，本 gate 是唯一版本边界）。每族取首条 time 侧 raw（*t）与
+    //    已登记 report_version 11..36 输出；raw 层无版本门，本 gate 是投影边界）。每族取首条 time 侧 raw（*t）与
     //    首条 count 侧 raw（*c）按等级名配对（不累加；BH 对同侧重复行整链
     //    报错，Rust 保守取首条）；values=<等级名>_time_msec/<等级名>_count
     //    均 Float（proto time_msec/count 均 float），单侧缺失只出另一侧键、
     //    缺失/非数值跳过不补 0；两侧均无有效值不输出；entity 恒空串
     //    （system 级，行 uid 不参与实体归属）、kind=Aggregate、semantic 仅
     //    path=system.<族名>。──
-    if (11..=21).contains(&report_version) {
+    if (11..=36).contains(&report_version) {
         for (time_tag, count_tag, suffix) in TIME_COUNT_FAMILIES {
             let levels = time_count_levels(time_tag).unwrap_or_default();
             let mut values = BTreeMap::new();
@@ -1116,8 +1176,8 @@ pub fn project_records(
     }
 
     // ── system.charge_step / system.discharge_step（csd/dsd 充放电步 raw →
-    //    records/v1 新投影，仅 report_version 11..21；v22+（含 v35）即使有
-    //    raw 也不输出——raw 层无版本门，本 gate 是唯一版本边界）。每条 step
+    //    records/v1 新投影，已登记 report_version 11..36 输出；
+    //    raw 层无版本门，本 gate 是投影边界）。每条 step
     //    一条 record：各自 tag raw 按 wire 序收集后整体反序（对齐
     //    postProcessSystem 整表反转 checkin_parse.go:1019-1030；wire 打印序
     //    与语义序相反），反序后位置 i 即 pb repeated 数组下标，semantic
@@ -1130,7 +1190,7 @@ pub fn project_records(
     //    未知/缺失 → 默认名 display_state=MIXED、power_save_mode=MIXED、
     //    idle_mode=NO_DATA）；entity 恒空串（system 级）、kind=Aggregate、
     //    semantic 仅 path。──
-    if (11..=21).contains(&report_version) {
+    if (11..=36).contains(&report_version) {
         for (tag, metric) in STEP_FAMILIES {
             let rows: Vec<&BTreeMap<String, RecordValue>> = step_rows
                 .iter()
@@ -1177,7 +1237,7 @@ pub fn project_records(
 
     // ── system.kernel_wakelock / system.wakeup_reason / app.sync /
     //    app.scheduled_job / app.wakeup_alarm（kwl/wr/wua/sy/jb name 键控
-    //    五类 raw → records/v1 新投影，仅 report_version 11..21；raw 层无
+    //    五类 raw → records/v1 新投影，report_version 11..36；raw 层无
     //    版本门，本 gate 是唯一版本边界）。口径：
     //    · kwl：同名合并（time/count Float 累加、current/max Int 取最大，
     //      -1 哨兵原样保留），每 name 一条、entity 空串、
@@ -1191,7 +1251,7 @@ pub fn project_records(
     //      path=app.<家族>[<name>]，每 (uid,name) 一条；
     //    · 五类只消费数值字段（缺失/非数值跳过不补 0）；无有效数值不输出
     //      （wr 例外：每行恒出 name）。──
-    if (11..=21).contains(&report_version) {
+    if (11..=36).contains(&report_version) {
         #[derive(Default)]
         struct KwlAcc {
             sums: BTreeMap<&'static str, f64>,
@@ -1289,7 +1349,9 @@ pub fn project_records(
             let mut acc: BTreeMap<(i64, String), KeyedAcc> = BTreeMap::new();
             let mut order: Vec<(i64, String)> = Vec::new();
             for (kind, uid, values) in &app_keyed_rows {
-                if *kind != suffix {
+                if *kind != suffix
+                    || (*kind == "scheduled_job" && (35..=36).contains(&report_version))
+                {
                     continue;
                 }
                 let name = match values.get("name") {
@@ -1451,9 +1513,9 @@ pub fn project_records(
         }
     }
 
-    // ── app.state_time / app.wakelock（records/v1 新投影，仅 report_version 11..21；
-    //    v22+（含 v36）即使 raw 带 st/wl 也不输出——raw 层解析与投影版本门分离）──
-    if (11..=21).contains(&report_version) {
+    // ── app.state_time / app.wakelock（records/v1 投影，report_version 11..36；
+    //    现代字段按已登记布局投影，pre-v23 默认字段保持不变）──
+    if (11..=36).contains(&report_version) {
         // app.state_time：同 uid 多行累加；float 字段输出 Float、int 字段输出 Int。
         // 只消费实际数值字段（Missing/非数值跳过，不补 0）。
         struct StAcc {
@@ -1575,6 +1637,9 @@ pub fn project_records(
             // 版本未登记字段 → 投影默认 Int(0)（proto 指针兼容默认，非 raw 补值）；
             // 版本已登记但未见有效值的字段保持缺失（上方循环只收有效值，不补 0）
             for (fname, _) in WL_FIELDS {
+                if fname.starts_with("background_partial_") && report_version < 23 {
+                    continue;
+                }
                 if !wl_registered.contains(fname) {
                     values.insert(fname.to_string(), RecordValue::Int(0));
                 }
@@ -1600,14 +1665,14 @@ pub fn project_records(
     }
 
     // ── app.foreground/app.vibrator/app.flashlight/app.camera/app.video/app.audio
-    //    （fg/vib/fla/cam/vid/aud raw → records/v1 新投影，仅 report_version
-    //    11..21；v22+（含 v35）即使有 raw 也不输出。按 (uid,类别) 分组跨行
+    //    （fg/vib/fla/cam/vid/aud raw → records/v1 投影，report_version
+    //    11..36。按 (uid,类别) 分组跨行
     //    累加（wire 行序无关）：total_time_msec/count 逐字段求和，proto 两字段
     //    均 float → 两值均输出 Float（count 不输出 Int）；只消费数值字段，
     //    缺失/非数值跳过不补 0，无有效值不输出；每 uid 每类最多一条。
     //    entity=package|<display_name>|<uid>、semantic 仅 path；display_name
     //    沿用 app.state_time 的 uid_children 派生。──
-    if (11..=21).contains(&report_version) {
+    if (11..=36).contains(&report_version) {
         let mut simple_acc: BTreeMap<(i64, &'static str), BTreeMap<String, f64>> = BTreeMap::new();
         for (uid, suffix, values) in &simple_rows {
             let acc = simple_acc.entry((*uid, *suffix)).or_default();
@@ -1640,15 +1705,15 @@ pub fn project_records(
         }
     }
 
-    // ── app.cpu（cpu raw → records/v1 新投影，P34，仅 report_version 11..21；
-    //    v22+（含 v35/36）即使有 raw 也不输出。按 uid 分组跨行累加（wire 行序
+    // ── app.cpu（cpu raw → records/v1 投影，report_version 11..36；
+    //    按 uid 分组跨行累加（wire 行序
     //    无关）：user_time_ms/system_time_ms/power_ma_ms 逐字段求和，proto 三
     //    字段均 float → 三值均输出 Float；只消费数值字段，缺失/非数值跳过
     //    不补 0（0 值保留），无有效值不输出；每 uid 最多一条。
     //    entity=package|<display_name>|<uid>、semantic 仅 path；display_name
     //    沿用 app.state_time 的 uid_children 派生。power_ma_ms 原样投影
     //    （毫安·毫秒），不做 mAh 派生（per-app 耗电派生属后续批）。──
-    if (11..=21).contains(&report_version) {
+    if (11..=36).contains(&report_version) {
         let mut cpu_acc: BTreeMap<i64, BTreeMap<String, f64>> = BTreeMap::new();
         for (uid, values) in &cpu_rows {
             let acc = cpu_acc.entry(*uid).or_default();
@@ -2076,7 +2141,7 @@ pub fn project_records(
     }
 
     // ── app.network / system.global_network（nt／gn 网络流量两类 raw →
-    //    records/v1 新投影，仅 report_version 11..21；raw 层无版本门，本 gate
+    //    records/v1 新投影，report_version 11..36；raw 层无版本门，本 gate
     //    是唯一版本边界）。口径：
     //    · nt：同 uid 多行仅数值字段累加（BH parseAppNetwork accumulate：
     //      float32 槽位相加、int64/int32 槽位相加），每 uid 一条、输出序为
@@ -2086,7 +2151,7 @@ pub fn project_records(
     //    · gn：单例一条（raw 层已忽略第二条 gn 行），entity 空串、
     //      path=system.global_network；f32 槽位恒 Float、i64 槽位恒 Int。
     //    nt 的 usec→msec 换算已在 raw 层完成（先换算后累加，对齐 Go）。──
-    if (11..=21).contains(&report_version) {
+    if (11..=36).contains(&report_version) {
         struct NetworkAcc {
             floats: BTreeMap<&'static str, f64>,
             ints: BTreeMap<&'static str, i64>,
@@ -2167,6 +2232,84 @@ pub fn project_records(
     }
 
     records
+}
+
+/// 类别级 raw/投影观测计数。聚合适配多行到一条记录，因此发射数不是逐行保留数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProjectionCoverage {
+    pub raw_count: u64,
+    pub emitted_count: u64,
+}
+
+fn projected_metric_matches(category: &str, metric: &str) -> bool {
+    match category {
+        "bt" => metric == "battery.time",
+        "dc" => metric == "battery.discharge",
+        "pws" => metric == "power.summary",
+        "pwi" => metric.starts_with("power.use."),
+        "ua" => metric.starts_with("app.user_activity."),
+        "st" => metric == "app.state_time",
+        "wl" => metric == "app.wakelock",
+        "gble" => metric == "system.bluetooth_controller",
+        "gmcd" => metric == "system.modem_controller",
+        "gwfcd" => metric == "system.wifi_controller",
+        "ble" => metric == "app.bluetooth_controller",
+        "mcd" => metric == "app.modem_controller",
+        "wfcd" => metric == "app.wifi_controller",
+        "fg" => metric == "app.foreground",
+        "vib" => metric == "app.vibrator",
+        "fla" => metric == "app.flashlight",
+        "cam" => metric == "app.camera",
+        "vid" => metric == "app.video",
+        "aud" => metric == "app.audio",
+        "cpu" => metric == "app.cpu",
+        "awl" => metric == "app.aggregated_wakelock",
+        "ctf" => metric == "app.cpu_freq_time",
+        "gcf" => metric == "system.cpu_freq_table",
+        "jbc" => metric == "app.job_completion",
+        "fgs" => metric == "app.foreground_service",
+        "wmct" => metric == "system.wifi_multicast",
+        "csd" => metric == "system.charge_step",
+        "dsd" => metric == "system.discharge_step",
+        "kwl" => metric == "system.kernel_wakelock",
+        "wr" => metric == "system.wakeup_reason",
+        "wua" => metric == "app.wakeup_alarm",
+        "sy" => metric == "app.sync",
+        "jb" => metric == "app.scheduled_job",
+        "nt" => metric == "app.network",
+        "gn" => metric == "system.global_network",
+        "sgt" | "sgc" => metric == "system.signal_strength",
+        "wsgt" | "wsgc" => metric == "system.wifi_signal_strength",
+        "bst" | "bsc" => metric == "system.bluetooth_state",
+        "dct" | "dcc" => metric == "system.data_connection",
+        "wst" | "wsc" => metric == "system.wifi_state",
+        "wsst" | "wssc" => metric == "system.wifi_supplicant_state",
+        _ => false,
+    }
+}
+
+/// 按 raw 类别统计实际投影发射；未知/未登记 raw 类别不会凭空出现在报告中。
+pub fn projection_coverage(
+    parsed: &CheckinParseOutput,
+    projected: &[StandardRecord],
+) -> BTreeMap<String, ProjectionCoverage> {
+    let mut out: BTreeMap<String, ProjectionCoverage> = BTreeMap::new();
+    for rec in &parsed.records {
+        let Some(category) = rec.order_key.metric_name.strip_prefix("checkin.") else {
+            continue;
+        };
+        if matches!(category, "vers" | "uid") {
+            continue;
+        }
+        out.entry(category.to_string()).or_default().raw_count += 1;
+    }
+    for (category, coverage) in out.iter_mut() {
+        coverage.emitted_count = projected
+            .iter()
+            .filter(|rec| projected_metric_matches(category, &rec.order_key.metric_name))
+            .count() as u64;
+    }
+    out
 }
 
 /// P71 job-pairs 独立投影摘要（stderr 结构化摘要消费；records 仅 app.job_pair）。
@@ -3371,7 +3514,7 @@ mod audit_regressions {
 #[cfg(test)]
 mod st_wl_projection {
     //! st/wl → records/v1 投影聚焦测试（2026-11-05）：累加/合并语义、
-    //! float/int 显式分型、wl 版本未登记字段投影默认 0、v22+ 不输出、
+    //! float/int 显式分型、pre-v23 字段集兼容、v22..36 现代输出、
     //! 新记录 Envelope/ID 确定。
 
     use super::*;
@@ -3664,25 +3807,22 @@ mod st_wl_projection {
         assert_eq!(wls[0].id, expect_id);
     }
 
-    /// v22+（v36）即使有 st/wl 行也不输出新指标；既有指标不受影响。
+    /// v36 的已登记 st/wl 行必须进入同一投影；既有指标不受影响。
     #[test]
-    fn v36_no_state_time_or_wakelock_projection() {
+    fn v36_projects_state_time_and_wakelock() {
         let recs = project(
             "9,0,i,vers,36,216,x,y\n\
 9,0,i,uid,10001,com.example.app\n\
 9,10001,l,st,1,2,3\n\
-9,10001,l,wl,A,1,f,1,2,p,1,3,w,1\n\
+9,10001,l,wl,A,1,f,2,3,4,5,6,p,7,8,9,10,11,bp,12,13,14,15,16,w,17,18,19,20\n\
 9,0,l,dc,1,2,3,4\n",
         );
-        assert!(
-            recs.iter()
-                .all(|r| r.order_key.metric_name != "app.state_time"),
-            "v36 不得输出 app.state_time"
-        );
-        assert!(
-            recs.iter()
-                .all(|r| r.order_key.metric_name != "app.wakelock"),
-            "v36 不得输出 app.wakelock"
+        assert!(metric(&recs, "app.state_time")
+            .values
+            .contains_key("foreground_time_msec"));
+        assert_eq!(
+            metric(&recs, "app.wakelock").values["background_partial_time_msec"],
+            RecordValue::Float(11.0)
         );
         assert_eq!(
             metric(&recs, "battery.discharge")
@@ -4693,7 +4833,7 @@ mod gwfcd_projection {
 mod app_simple_counters {
     //! 六类简单 App 累计项（fg/vib/fla/cam/vid/aud）records/v1 投影测试
     //! （P5-M）：同 uid 同类多行累加、uid 隔离、两值均 Float、entity/path/
-    //! record_id 契约、缺失/非数值不补 0、版本门 11..21（22/35 不输出）。
+    //! record_id 契约、缺失/非数值不补 0、版本门 11..36。
     use super::*;
     use crate::parse::{parse_checkin_text, CheckinParseContext};
 
@@ -4831,7 +4971,7 @@ mod app_simple_counters {
         assert!(find(&recs, "app.flashlight").is_none());
     }
 
-    /// 版本门：11/21 输出；22/35 即使 raw 存在也不输出六类投影。
+    /// 版本门：11/21/22/35 输出；无版本与 99 不输出六类投影。
     #[test]
     fn app_simple_counters_v11_v21_output_v22_v35_not() {
         for vers in [11, 21] {
@@ -4848,8 +4988,8 @@ mod app_simple_counters {
                 "9,0,i,vers,{vers},{vers},{vers}\n9,10001,l,fg,1000,2\n"
             ));
             assert!(
-                find(&recs, "app.foreground").is_none(),
-                "v{vers} 不得输出 app.foreground（raw 存在但投影门排除）"
+                find(&recs, "app.foreground").is_some(),
+                "v{vers} 已登记 fg 必须输出 app.foreground"
             );
         }
     }
@@ -4859,7 +4999,7 @@ mod app_simple_counters {
 mod app_cpu_projection {
     //! cpu 类别 records/v1 投影测试（P34）：同 uid 多行累加、uid 隔离、
     //! 三值均 Float（0 值保留）、entity/path/record_id 契约、缺失/非数值
-    //! 不补 0、版本门 11..21（22/35/99 不输出）。
+    //! 不补 0、版本门 11..36（99/无版本不输出）。
     use super::*;
     use crate::parse::{parse_checkin_text, CheckinParseContext};
 
@@ -4995,24 +5135,23 @@ mod app_cpu_projection {
         assert!(find(&recs, "app.cpu").is_none());
     }
 
-    /// 版本门：11/21 输出；22/35/99 即使 raw 存在也不输出 app.cpu。
+    /// 已登记 11..36 输出；99 与无 vers 不输出。
     #[test]
-    fn app_cpu_v11_v21_output_v22_v35_v99_not() {
+    fn app_cpu_registered_versions_output() {
         for vers in [11, 21] {
             let recs = project(&format!(
                 "9,0,i,vers,{vers},{vers},{vers}\n9,10001,l,cpu,1000,500,0\n"
             ));
             assert!(find(&recs, "app.cpu").is_some(), "v{vers} 必须输出 app.cpu");
         }
-        for vers in [22, 35, 99] {
+        for vers in [22, 35] {
             let recs = project(&format!(
                 "9,0,i,vers,{vers},{vers},{vers}\n9,10001,l,cpu,1000,500,0\n"
             ));
-            assert!(
-                find(&recs, "app.cpu").is_none(),
-                "v{vers} 不得输出 app.cpu（raw 存在但投影门排除）"
-            );
+            assert!(find(&recs, "app.cpu").is_some(), "v{vers} 必须输出 app.cpu");
         }
+        let recs = project("9,0,i,vers,99,99,99\n9,10001,l,cpu,1000,500,0\n");
+        assert!(find(&recs, "app.cpu").is_none(), "未登记 v99 不输出");
         // 无 vers 行 → 无有效版本不输出
         let recs = project("9,10001,l,cpu,1000,500,0\n");
         assert!(find(&recs, "app.cpu").is_none(), "无 vers 不输出 app.cpu");
@@ -5799,7 +5938,7 @@ mod system_time_count_projection {
     //! system time/count 六对 12 标签（sgt/sgc…）records/v1 配对投影测试
     //! （P6-M）：time/count 配对（行序无关）、六族 metric/等级名键/全 Float、
     //! 单侧只出另一侧键、取首条不累加、非数值跳过不补 0、entity 空串与
-    //! path record_id 契约、版本门 11..21（22/35 不输出）、无有效值不输出。
+    //! path record_id 契约、版本门 11..36、无有效值不输出。
     use super::*;
     use crate::parse::{parse_checkin_text, CheckinParseContext};
 
@@ -6007,7 +6146,7 @@ mod system_time_count_projection {
         );
     }
 
-    /// 版本门：11..21 输出，22/35 与无 vers 不输出（raw 层仍产）。
+    /// 版本门：11..36 输出，99 与无 vers 不输出（raw 层仍产）。
     #[test]
     fn time_count_version_gate_11_21() {
         let sgt_sgc = "9,0,l,sgt,10,20,30,40,50\n9,0,l,sgc,1,2,3,4,5\n";
@@ -6016,8 +6155,8 @@ mod system_time_count_projection {
             (16, true),
             (17, true),
             (21, true),
-            (22, false),
-            (35, false),
+            (22, true),
+            (35, true),
         ] {
             let recs = project(&format!("9,0,i,vers,{vers},{vers},{vers}\n{sgt_sgc}"));
             assert_eq!(
@@ -6048,7 +6187,7 @@ mod system_time_count_projection {
 #[cfg(test)]
 mod steps_projection {
     //! csd/dsd 充放电步 → records/v1 投影聚焦测试（P7a-M）：整体反序 +
-    //! 反序索引 path、11/21 与 22/35 版本门、time/level 恒 Float、枚举
+    //! 反序索引 path、11/21/22/35 版本门、time/level 恒 Float、枚举
     //! 映射与默认名、非数值 step 跳过（索引保持）、缺失 time/level 补
     //! 0.0 例外、身份/Envelope 契约。
     use super::*;
@@ -6160,11 +6299,11 @@ mod steps_projection {
         }
     }
 
-    /// 版本门：11..21 输出，22/35 与无 vers 不输出（raw 层仍产）。
+    /// 版本门：11..36 输出，99 与无 vers 不输出（raw 层仍产）。
     #[test]
-    fn steps_projection_version_gate_11_21() {
+    fn steps_projection_registered_versions() {
         let lines = "9,0,l,csd,65975,40,sd,p-,i+\n9,0,l,dsd,3000,80,s-,p+,i-\n";
-        for (vers, want) in [(11, true), (21, true), (22, false), (35, false)] {
+        for (vers, want) in [(11, true), (21, true), (22, true), (35, true)] {
             let recs = project(&format!("9,0,i,vers,{vers},{vers},{vers}\n{lines}"));
             assert_eq!(
                 find(&recs, "system.charge_step").is_some(),
@@ -6576,7 +6715,7 @@ mod keyed_projection {
         assert_eq!(count, 1, "scrub 后同名归并");
     }
 
-    /// 版本门：11..21 输出五族，22/35 与无 vers 均不输出（raw 层仍产）。
+    /// 版本门：11..36 输出五族，99 与无 vers 不输出（raw 层仍产）。
     #[test]
     fn keyed_projection_version_gate_11_21() {
         let body = "9,0,l,kwl,foo,1,1,1,1\n\
@@ -6591,17 +6730,10 @@ mod keyed_projection {
             "app.sync",
             "app.scheduled_job",
         ];
-        for (vers, want) in [
-            (11, true),
-            (21, true),
-            (22, false),
-            (34, false),
-            (35, false),
-        ] {
+        for (vers, want) in [(11, true), (21, true), (22, true), (34, true), (35, true)] {
             let recs = project(&format!("9,0,i,vers,{vers},{vers},{vers}\n{body}"));
             for metric in metrics {
-                // P70：jb 35..=36 由独立现代块输出，本门只约束 11..21 五类车道
-                let want = want || (vers >= 35 && metric == "app.scheduled_job");
+                // 35..36 的 jb 由现代块输出；其余已登记版本由共享 keyed 块输出。
                 assert_eq!(
                     recs.iter().any(|r| r.order_key.metric_name == metric),
                     want,
@@ -6831,14 +6963,14 @@ mod jb_modern_projection {
         assert_eq!(a.values.get("count"), Some(&f(1.0)));
     }
 
-    /// 门恰 35..=36：22/34/缺失版本零输出（raw 仍产行）；11/21 走冻结车道。
+    /// 35..36 走现代块；22/34 也经共享 keyed 块输出，缺失版本不输出。
     #[test]
     fn jb_modern_version_gate_35_36() {
         let body = "9,0,i,uid,10001,com.example.app\n\
 9,10001,l,jb,job,1,1,1,1\n";
         for vers in [22, 34] {
             let recs = project(&format!("9,0,i,vers,{vers},{vers},{vers}\n{body}"));
-            assert!(jb_recs(&recs).is_empty(), "v{vers} 无现代 scheduled_job");
+            assert_eq!(jb_recs(&recs).len(), 1, "v{vers} 共享 scheduled_job 一条");
         }
         let recs = project(body);
         assert!(jb_recs(&recs).is_empty(), "无 vers 无现代 scheduled_job");
@@ -6895,7 +7027,7 @@ mod network_projection {
     //! nt/gn 网络流量两类 → records/v1 投影聚焦测试（P7c-M）：nt 同 uid 多行
     //! 数值字段累加与 uid 隔离、usec→msec 换算后累加（先换算后累加）、f32
     //! 槽位恒 Float / i64/i32 恒 Int、gn 单例（raw 已忽略第二条）、11/21 与
-    //! 22/35 版本门、缺失/非数值跳过不补 0、实体/path record_id 契约。
+    //! 22/35 正向版本覆盖、缺失/非数值跳过不补 0、实体/path record_id 契约。
     use super::*;
     use crate::parse::{parse_checkin_text, CheckinParseContext};
 
@@ -7095,11 +7227,11 @@ mod network_projection {
         assert!(gn.validate().is_ok());
     }
 
-    /// 版本门：11..21 输出，22/35 与无 vers 不输出（raw 层仍产）。
+    /// 版本门：11..36 输出，99 与无 vers 不输出（raw 层仍产）。
     #[test]
-    fn network_projection_version_gate_11_21() {
+    fn network_projection_registered_versions() {
         let lines = format!("{APP_NETWORK_ROWS}9,0,l,gn,1,2,3,4,5,6,7,8,9,10\n");
-        for (vers, want) in [(11, true), (21, true), (22, false), (35, false)] {
+        for (vers, want) in [(11, true), (21, true), (22, true), (35, true)] {
             let recs = project(&format!("9,0,i,vers,{vers},{vers},{vers}\n{lines}"));
             assert_eq!(
                 find(&recs, "app.network").is_some(),
@@ -7835,5 +7967,191 @@ mod controller_c0_c1_projection {
         assert!(!legacy.iter().any(|r| r.id == bad_id));
         let p = pair(&proj, E1, "com.example.app/.BadIn");
         assert_eq!(p.values["completion_present"], RecordValue::Bool(false));
+    }
+}
+
+#[cfg(test)]
+mod modern_projection_coverage {
+    use super::*;
+    use crate::parse::{parse_checkin_text, CheckinParseContext};
+
+    fn project(text: &str) -> Vec<StandardRecord> {
+        let source = bh_domain::ids::Id32([93; 32]);
+        let parsed = parse_checkin_text(
+            text,
+            &CheckinParseContext {
+                source_id: &source,
+                entry_name: "modern-v36.txt",
+            },
+        );
+        project_records(
+            &parsed,
+            &ProjectionContext {
+                source_id: &source,
+                entry_name: "modern-v36.txt",
+                build_fingerprint: None,
+                session_sdk_version: None,
+                shared_uid_labels: None,
+            },
+        )
+    }
+
+    fn one<'a>(records: &'a [StandardRecord], metric: &str) -> &'a StandardRecord {
+        records
+            .iter()
+            .find(|r| r.order_key.metric_name == metric)
+            .unwrap_or_else(|| panic!("missing {metric}"))
+    }
+
+    #[test]
+    fn v36_emits_legacy_rule_inputs_and_modern_columns() {
+        let records = project(
+            "9,0,i,vers,36,216,X,Y\n\
+             9,10001,l,st,1,2,3,4,5,6,7\n\
+             9,10001,l,wl,nm,1,f,2,3,4,5,6,p,7,8,9,10,11,bp,12,13,14,15,16,w,17,18,19,20\n\
+             9,0,l,kwl,core,100,2,3,4\n\
+             9,10001,l,fg,20,2\n\
+             9,10001,l,cpu,30,40,50\n\
+             9,0,l,csd,1000,90,s+,p+,i+\n\
+             9,0,l,dsd,2000,80,s-,p-,i-\n",
+        );
+        let st = one(&records, "app.state_time");
+        assert_eq!(st.values["heavy_weight_time_msec"], RecordValue::Int(6));
+        assert_eq!(st.values["foreground_time_msec"], RecordValue::Float(3.0));
+        let wl = one(&records, "app.wakelock");
+        assert_eq!(wl.values["partial_time_msec"], RecordValue::Float(6.0));
+        assert_eq!(wl.values["partial_max_duration_msec"], RecordValue::Int(9));
+        assert_eq!(
+            wl.values["background_partial_time_msec"],
+            RecordValue::Float(11.0)
+        );
+        assert_eq!(
+            wl.values["background_partial_max_duration_msec"],
+            RecordValue::Int(14)
+        );
+        assert_eq!(
+            one(&records, "system.kernel_wakelock").values["time_msec"],
+            RecordValue::Float(100.0)
+        );
+        assert_eq!(
+            one(&records, "app.foreground").values["total_time_msec"],
+            RecordValue::Float(20.0)
+        );
+        assert_eq!(
+            one(&records, "app.cpu").values["power_ma_ms"],
+            RecordValue::Float(50.0)
+        );
+        assert_eq!(
+            one(&records, "system.charge_step").values["level"],
+            RecordValue::Float(90.0)
+        );
+        assert_eq!(
+            one(&records, "system.discharge_step").values["level"],
+            RecordValue::Float(80.0)
+        );
+    }
+
+    #[test]
+    fn background_defaults_do_not_leak_into_pre_v23_records() {
+        let records = project(
+            "9,0,i,vers,21,21,X,Y\n\
+             9,10001,l,wl,nm,41,f,42,43,44,45,46,p,47,48,49,50,51,w,52,53,54,55\n",
+        );
+        let wl = one(&records, "app.wakelock");
+        assert!(!wl
+            .values
+            .keys()
+            .any(|k| k.starts_with("background_partial_")));
+        assert_eq!(wl.values["partial_max_duration_msec"], RecordValue::Int(49));
+    }
+
+    #[test]
+    fn modern_power_components_unknown_rows_and_outliers_are_preserved() {
+        let names = [
+            "scrn",
+            "cpu",
+            "blue",
+            "camera",
+            "audio",
+            "video",
+            "flashlight",
+            "cell",
+            "sensors",
+            "gnss",
+            "wifi",
+            "memory",
+            "phone",
+            "ambi",
+            "idle",
+        ];
+        let mut text = "9,0,i,vers,36,216,X,Y\n9,0,l,pws,8469,499,400,509\n".to_string();
+        for name in names {
+            text.push_str(&format!("9,0,l,pwi,{name},1,0,0,0\n"));
+        }
+        text.push_str("9,0,l,pwi,???,2,0,0,0\n9,0,l,pwi,???,3,0,0,0\n");
+        text.push_str("9,0,l,pwi,cell,369517575,0,0,0\n");
+        let records = project(&text);
+        for metric in [
+            "power.use.screen",
+            "power.use.cpu",
+            "power.use.bluetooth",
+            "power.use.camera",
+            "power.use.audio",
+            "power.use.video",
+            "power.use.flashlight",
+            "power.use.cell",
+            "power.use.sensors",
+            "power.use.gnss",
+            "power.use.wifi",
+            "power.use.memory",
+            "power.use.phone",
+            "power.use.ambient",
+            "power.use.idle",
+        ] {
+            assert!(
+                records.iter().any(|r| r.order_key.metric_name == metric),
+                "missing {metric}"
+            );
+        }
+        let unknown: Vec<_> = records
+            .iter()
+            .filter(|r| r.order_key.metric_name == "power.use.unknown")
+            .collect();
+        assert_eq!(unknown.len(), 2);
+        assert_eq!(
+            unknown[0].values["raw_name"],
+            RecordValue::Str("???".to_string())
+        );
+        assert!(unknown.iter().all(|r| r
+            .warnings
+            .contains(&crate::power::POWER_COMPONENT_UNKNOWN.to_string())));
+        let outlier = records
+            .iter()
+            .find(|r| {
+                r.values.get("computed_power_mah") == Some(&RecordValue::Float(369_517_575.0))
+            })
+            .unwrap();
+        assert!(outlier
+            .warnings
+            .contains(&crate::power::POWER_COMPONENT_EXCEEDS_REFERENCE.to_string()));
+        assert_eq!(
+            outlier.quality,
+            Quality::low(bh_domain::quality::RegisteredReason::PartialData)
+        );
+    }
+
+    #[test]
+    fn modern_jobs_are_not_duplicated_between_legacy_and_modern_blocks() {
+        let records = project(
+            "9,0,i,vers,36,216,X,Y\n\
+             9,10001,l,jb,job,10,2,3,4\n",
+        );
+        let jobs: Vec<_> = records
+            .iter()
+            .filter(|r| r.order_key.metric_name == "app.scheduled_job")
+            .collect();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].values["total_time_msec"], RecordValue::Float(10.0));
+        assert_eq!(jobs[0].values["background_count"], RecordValue::Int(4));
     }
 }

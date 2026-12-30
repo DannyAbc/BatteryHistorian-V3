@@ -1066,7 +1066,10 @@ fn copy_into_dir(src: &Path, dst_dir: &Path, file_name: &str) -> io::Result<Path
 }
 
 fn job_slug_from_source_name(source_name: &str) -> String {
-    let base = source_name.rsplit(['/', '\\']).next().unwrap_or(source_name);
+    let base = source_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(source_name);
     let stem = Path::new(base)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1287,6 +1290,7 @@ fn handle_start_job(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<AppSt
         out_dir: Some(job_dir.clone()),
         open: false,
         timezone: body.timezone.filter(|s| !s.trim().is_empty()),
+        display_timezone: None,
         sample_origin: body.sample_origin.filter(|s| !s.trim().is_empty()),
         extra_snapshots: snap_dsts,
         power_monitor: pm_dst,
@@ -2463,7 +2467,9 @@ mod tests {
         assert!(!is_valid_job_id("job-1766851200000-000042-"));
         assert!(!is_valid_job_id("job-1766851200000-000042-bad-slug"));
         assert!(!is_valid_job_id("job-1766851200000-000042-../../etc"));
-        assert!(!is_valid_job_id("job-1766851200000-000042-THIS_SLUG_IS_WAY_TOO_LONG"));
+        assert!(!is_valid_job_id(
+            "job-1766851200000-000042-THIS_SLUG_IS_WAY_TOO_LONG"
+        ));
         assert!(!is_valid_job_id("job-1"));
         assert!(!is_valid_job_id("../job-1-2"));
         assert!(!is_valid_job_id("job-1-2/report.html"));
@@ -2488,11 +2494,25 @@ mod tests {
         assert_eq!(safe_main_fs_name("../../evil:ads.zip"), "evil_ads.zip");
         assert_eq!(safe_main_fs_name("CON.zip"), "f_CON.zip");
         assert_eq!(safe_main_fs_name("bugreport-NOH.zip"), "bugreport-NOH.zip");
-        assert_eq!(job_slug_from_source_name("bugreport-NOH-AN00.zip"), "NOH_AN00");
-        assert_eq!(job_slug_from_source_name("../../evil name!.zip"), "evil_name");
+        assert_eq!(
+            job_slug_from_source_name("bugreport-NOH-AN00.zip"),
+            "NOH_AN00"
+        );
+        assert_eq!(
+            job_slug_from_source_name("../../evil name!.zip"),
+            "evil_name"
+        );
         assert_eq!(job_slug_from_source_name("报告.txt"), "report");
-        assert_eq!(job_slug_from_source_name("bugreport-very-long-device-name-2026.zip").chars().count(), 20);
-        let generated = new_job_id(Path::new("/nonexistent-bh-job-id-test"), "bugreport-NOH-AN00-HUAWEINOH-2026.zip");
+        assert_eq!(
+            job_slug_from_source_name("bugreport-very-long-device-name-2026.zip")
+                .chars()
+                .count(),
+            20
+        );
+        let generated = new_job_id(
+            Path::new("/nonexistent-bh-job-id-test"),
+            "bugreport-NOH-AN00-HUAWEINOH-2026.zip",
+        );
         assert!(is_valid_job_id(&generated), "{generated}");
         assert!(generated.contains("NOH_AN00"), "{generated}");
         assert!(generated.len() <= 48, "{generated}");

@@ -29,9 +29,14 @@ use schemars::JsonSchema;
 
 /// capability-detail/v1 旁路契约（P26／ADR-D7 决定二；capabilities/v1 冻结不动）。
 pub mod capability_detail;
+pub mod capability_detail_v2;
 pub use capability_detail::{
     CapabilityDetail, CapabilityDetailEntry, CapabilityEvidence, CompatProfile,
     CAPABILITY_DETAIL_FILE, CAPABILITY_DETAIL_SCHEMA_VERSION,
+};
+pub use capability_detail_v2::{
+    CapabilityDetailEntryV2, CapabilityDetailV2, ProjectionObservation, ProjectionStatus,
+    CAPABILITY_DETAIL_SCHEMA_VERSION_V2,
 };
 
 /// vendor-extension/v1 旁路契约（P29／M4，ADR-D6；records/v1 投影不动）。
@@ -452,6 +457,8 @@ pub struct CaseBuilder {
     store: MemoryStore,
     /// checkin 投影 parse（ExtractOutcome.parse）：参与 capabilities 派生（封存参数）。
     checkin_projection: Option<ParseQuality>,
+    /// 类别级实际投影观测；engine 提供时写 capability-detail/v2。
+    capability_observations: Option<BTreeMap<String, ProjectionObservation>>,
     /// vendor 扩展旁路（P29／M4，ADR-D6；None＝无厂商数据，seal 不写旁路文件）。
     vendor: Option<VendorIngest>,
     /// findings 物化派生器（P37；None＝不写 findings.json，与 P37 前行为逐字节一致）。
@@ -474,6 +481,7 @@ impl CaseBuilder {
             tmp_dir,
             store: MemoryStore::new(),
             checkin_projection: None,
+            capability_observations: None,
             vendor: None,
             findings_deriver: None,
         })
@@ -489,6 +497,13 @@ impl CaseBuilder {
     /// 必须 partial。
     pub fn set_checkin_projection_parse(&mut self, parse: Option<ParseQuality>) {
         self.checkin_projection = parse;
+    }
+
+    pub fn set_capability_observations(
+        &mut self,
+        observations: BTreeMap<String, ProjectionObservation>,
+    ) {
+        self.capability_observations = Some(observations);
     }
 
     /// 登记 vendor 扩展旁路（P29／M4，ADR-D6；None＝无厂商数据）。
@@ -536,17 +551,22 @@ impl CaseBuilder {
             .map_err(|e| StoreError::Corrupt(format!("capabilities serialize: {e}")))?;
         std::fs::write(self.tmp_dir.join(CAPABILITIES_FILE), capabilities_json)?;
 
-        // P26／ADR-D7 决定二：capability-detail/v1 旁路（capabilities/v1 冻结不动）。
-        // 版本能力声明按观测 reportVersion（checkin.meta）×布局登记派生，确定性。
+        // 版本布局与实际投影观测分别表达；直接调用旧 builder 且未提供观测时保留 v1。
         let report_version = CapabilityDetail::report_version_from_records(&records);
-        let mut capability_detail = CapabilityDetail::derive(report_version);
-        // P29／M4（ADR-D6）：vendor 数据存在时追加 vendor.extension 能力条目（末位，确定序）；
-        // 无 vendor 时 capability-detail.json 逐字节不变。
-        if let Some(v) = &self.vendor {
-            capability_detail.push_vendor_entry(v.document.has_gaps());
+        let capability_detail_json = if let Some(observations) = &self.capability_observations {
+            let mut detail = CapabilityDetailV2::derive(report_version, observations);
+            if let Some(v) = &self.vendor {
+                detail.push_vendor_entry(v.document.has_gaps());
+            }
+            serde_json::to_string_pretty(&detail)
+        } else {
+            let mut detail = CapabilityDetail::derive(report_version);
+            if let Some(v) = &self.vendor {
+                detail.push_vendor_entry(v.document.has_gaps());
+            }
+            serde_json::to_string_pretty(&detail)
         }
-        let capability_detail_json = serde_json::to_string_pretty(&capability_detail)
-            .map_err(|e| StoreError::Corrupt(format!("capability-detail serialize: {e}")))?;
+        .map_err(|e| StoreError::Corrupt(format!("capability-detail serialize: {e}")))?;
         std::fs::write(
             self.tmp_dir.join(CAPABILITY_DETAIL_FILE),
             capability_detail_json,
@@ -606,6 +626,7 @@ pub struct CaseReader {
     capabilities: CaseCapabilities,
     /// P26 capability-detail/v1（旁路；P26 前封存的旧 case 无此文件 → None）。
     capability_detail: Option<CapabilityDetail>,
+    capability_detail_v2: Option<CapabilityDetailV2>,
     /// P29 vendor-extension/v1（旁路；P29 前封存的旧 case 无此文件 → None）。
     vendor_extension: Option<VendorIngest>,
     /// P37 findings/v1 物化（旁路 raw text；P37 前封存的旧 case 无此文件 → None；
@@ -653,28 +674,50 @@ impl CaseReader {
             )));
         }
 
-        // capability-detail.json（P26 旁路）：存在则严格校验（缺失/未知字段/错误版本拒绝）；
-        // 不存在 → None（P26 前封存的旧 case 保持可读，capabilities/v1 不受影响）。
-        let capability_detail = match std::fs::read_to_string(dir.join(CAPABILITY_DETAIL_FILE)) {
+        // v1/v2 共用文件名；v1 老 case 保持可读，v2 校验实际投影观测。
+        let mut capability_detail = None;
+        let mut capability_detail_v2 = None;
+        match std::fs::read_to_string(dir.join(CAPABILITY_DETAIL_FILE)) {
             Ok(text) => {
-                let detail: CapabilityDetail = serde_json::from_str(&text)
-                    .map_err(|e| StoreError::Corrupt(format!("capability-detail parse: {e}")))?;
-                if detail.schema_version != CAPABILITY_DETAIL_SCHEMA_VERSION {
-                    return Err(StoreError::Corrupt(format!(
-                        "unsupported capability-detail schema_version: {}",
-                        detail.schema_version
-                    )));
+                let version = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("schema_version")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    });
+                match version.as_deref() {
+                    Some(CAPABILITY_DETAIL_SCHEMA_VERSION) => {
+                        let detail: CapabilityDetail =
+                            serde_json::from_str(&text).map_err(|e| {
+                                StoreError::Corrupt(format!("capability-detail parse: {e}"))
+                            })?;
+                        if !detail.reason_codes_registered() {
+                            return Err(StoreError::Corrupt(
+                                "capability-detail reason_code not registered".to_string(),
+                            ));
+                        }
+                        capability_detail = Some(detail);
+                    }
+                    Some(CAPABILITY_DETAIL_SCHEMA_VERSION_V2) => {
+                        let detail: CapabilityDetailV2 =
+                            serde_json::from_str(&text).map_err(|e| {
+                                StoreError::Corrupt(format!("capability-detail v2 parse: {e}"))
+                            })?;
+                        detail.validate().map_err(StoreError::Corrupt)?;
+                        capability_detail = Some(detail.as_legacy());
+                        capability_detail_v2 = Some(detail);
+                    }
+                    other => {
+                        return Err(StoreError::Corrupt(format!(
+                            "unsupported capability-detail schema_version: {other:?}"
+                        )))
+                    }
                 }
-                if !detail.reason_codes_registered() {
-                    return Err(StoreError::Corrupt(
-                        "capability-detail reason_code not registered".to_string(),
-                    ));
-                }
-                Some(detail)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(StoreError::Io(format!("capability-detail read: {e}"))),
-        };
+        }
 
         // vendor-extension.ndjson（P29 旁路）：存在则严格校验（format/指纹/canonical/登记码）；
         // 不存在 → None（P29 前封存的旧 case 保持可读，records/v1 不受影响）。
@@ -729,6 +772,7 @@ impl CaseReader {
             by_id,
             capabilities,
             capability_detail,
+            capability_detail_v2,
             vendor_extension,
             findings_document,
             records_sha256: manifest.records_sha256,
@@ -757,6 +801,10 @@ impl CaseReader {
     /// 封存 capability-detail/v1（P26 旁路只读视图；旧 case 无此文件 → None）。
     pub fn capability_detail(&self) -> Option<&CapabilityDetail> {
         self.capability_detail.as_ref()
+    }
+
+    pub fn capability_detail_v2(&self) -> Option<&CapabilityDetailV2> {
+        self.capability_detail_v2.as_ref()
     }
 
     /// 封存 vendor-extension/v1（P29 旁路只读视图；旧 case 无此文件 → None）。

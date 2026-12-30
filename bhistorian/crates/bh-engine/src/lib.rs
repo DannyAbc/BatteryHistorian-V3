@@ -26,7 +26,10 @@ pub use bh_source::SourceError;
 pub mod entity;
 pub use entity::{build_entity_mapping, RawUidDecl};
 pub mod extract;
-pub use extract::{extract_records, extract_vendor_extension, ExtractOutcome};
+pub use extract::{
+    extract_checkin_records, extract_checkin_records_with_package_metadata, extract_records,
+    extract_vendor_extension, ExtractOutcome,
+};
 pub mod compare;
 pub use bh_delta::ComparisonWarning;
 pub use compare::{compare_checkin, CompareError, ComparisonReport, ComparisonResultItem};
@@ -157,6 +160,7 @@ fn analyze_inner(
 
     // checkin 语义投影（records/v1 同口径）：与 annotation 同批原子写入
     let mut checkin_projection: Option<ParseQuality> = None;
+    let mut capability_observations = None;
     match extract_records(input, budget) {
         Ok(outcome) => {
             // 来源 ID 一致性：checkin 投影必须与 annotation 同源
@@ -172,6 +176,20 @@ fn analyze_inner(
                 )));
             }
             checkin_projection = Some(outcome.parse);
+            capability_observations = Some(
+                bh_checkin::projection_coverage(&outcome.raw, &outcome.envelope.records)
+                    .into_iter()
+                    .map(|(category, c)| {
+                        (
+                            category,
+                            bh_store::ProjectionObservation::from_counts(
+                                c.raw_count,
+                                c.emitted_count,
+                            ),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>(),
+            );
             records.extend(outcome.envelope.records);
         }
         // 无 checkin 语义可投影（无 CHECKIN BATTERYSTATS 段）：
@@ -184,6 +202,9 @@ fn analyze_inner(
     // 投影 parse 传入封存：checkin 投影 partial → capabilities 的 checkin.records
     // 项与整体 parse 降级 partial（summary 删除原输入后仍读到同一状态）
     builder.set_checkin_projection_parse(checkin_projection);
+    if let Some(observations) = capability_observations {
+        builder.set_capability_observations(observations);
+    }
     // P37（Design §3.1）：findings 物化——seal 写 findings.json（analyze/analyze_with_vendor 共用）。
     builder.set_findings_deriver(Some(findings_document));
     // P29／M4：vendor 旁路摄入（fail-fast：失败取消构建，不发布 case）。
@@ -863,6 +884,49 @@ x\n";
             std::fs::read(case_b.join(bh_store::FINDINGS_FILE)).unwrap(),
             "findings.json 必须逐字节确定性"
         );
+        std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn v36_case_seals_projection_observations_and_usable_findings_inputs() {
+        let work = temp_dir("v36-capability-observation");
+        std::fs::create_dir_all(&work).unwrap();
+        let input = work.join("bugreport.txt");
+        std::fs::write(
+            &input,
+            "== dumpstate: 2026-01-02 01:00:00\n\
+             Build fingerprint: 'google/test/test:16/ABC/1:user/release-keys'\n\
+             ------ CHECKIN BATTERYSTATS (dumpsys batterystats --checkin) ------\n\
+             9,0,i,vers,36,216,X,Y\n\
+             9,0,l,bt,0,7200000,1000,7200000,1000,1767315600000,3600000,500\n\
+             9,10001,l,wl,nm,1,f,2,3,4,5,6,p,7,8,9,10,11,bp,12,13,14,15,16,w,17,18,19,20\n\
+             9,0,l,kwl,core,100,2,3,4\n\
+             9,0,l,dsd,1000,90,s-,p-,i-\n\
+             9,0,l,dsd,2000,80,s-,p-,i-\n\
+             ------ SECTION DUMPSYS ------\n",
+        )
+        .unwrap();
+        let case = work.join("case");
+        analyze(&input, &case, &SourceBudget::default()).unwrap();
+        let reader = bh_store::CaseReader::open(&case).unwrap();
+        let detail = reader.capability_detail_v2().expect("v2 capability detail");
+        let wl = detail
+            .entries
+            .iter()
+            .find(|e| e.field.as_deref() == Some("wl"))
+            .unwrap();
+        let projection = wl.projection.as_ref().unwrap();
+        assert_eq!(projection.raw_count, Some(1));
+        assert_eq!(projection.emitted_count, Some(1));
+        assert_eq!(projection.status, bh_store::ProjectionStatus::Complete);
+        let findings = bh_output::derive_findings(reader.records(), reader.records_sha256());
+        assert!(!findings.skipped.iter().any(|s| {
+            s.rule_id == bh_output::history_findings::RULE_B2_KWL
+                && s.detail == "metric app.wakelock absent"
+        }));
+        assert!(!findings.skipped.iter().any(|s| {
+            s.rule_id == "A-KWL-LONG" && s.detail == "metric system.kernel_wakelock absent"
+        }));
         std::fs::remove_dir_all(&work).unwrap();
     }
 }

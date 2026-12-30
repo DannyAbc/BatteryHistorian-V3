@@ -23,7 +23,7 @@ use bh_delta::{
 };
 use bh_record::Envelope;
 
-use crate::extract::{extract_records, ExtractOutcome};
+use crate::extract::ExtractOutcome;
 use crate::{EngineError, SourceBudget};
 
 /// 比较结果项（role + 既有 Envelope；results 固定 delta 或 later,early）。
@@ -171,8 +171,8 @@ pub fn compare_checkin(
     second: &Path,
     budget: &SourceBudget,
 ) -> Result<ComparisonReport, CompareError> {
-    let a = extract_records(first, budget)?;
-    let b = extract_records(second, budget)?;
+    let a = crate::extract_checkin_records_with_package_metadata(first, budget)?;
+    let b = crate::extract_checkin_records_with_package_metadata(second, budget)?;
 
     // 版本门：两报告均须 report version 11..21（本批仅 11..21 关闭）。
     for (name, out) in [("first", &a), ("second", &b)] {
@@ -181,7 +181,7 @@ pub fn compare_checkin(
             other => {
                 return Err(CompareError::UnsupportedVersion {
                     detail: format!(
-                        "{name}: report version {other:?} outside registered 11..21 (checkin-comparison/v1)"
+                        "{name}: report version {other:?} outside registered 11..21 (checkin-comparison/v1); for modern v35/v36 use power-window"
                     ),
                 })
             }

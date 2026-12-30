@@ -7,6 +7,8 @@ pub enum FamilyStatus {
     Matched,
     /// 命中了文件名签名，但全部命中文件的表头与已知版本不符（不支持的格式版本）。
     HeaderMismatch,
+    /// 发现资产，但当前没有登记的解码器。
+    Unsupported,
     /// 未命中。
     Absent,
 }
@@ -16,6 +18,7 @@ impl FamilyStatus {
         match self {
             FamilyStatus::Matched => "matched",
             FamilyStatus::HeaderMismatch => "header_mismatch",
+            FamilyStatus::Unsupported => "unsupported",
             FamilyStatus::Absent => "absent",
         }
     }

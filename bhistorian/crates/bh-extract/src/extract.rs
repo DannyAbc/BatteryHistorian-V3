@@ -172,6 +172,52 @@ fn extract_from_text(
             dumpstate_utc_us,
         ),
     };
+    extract_from_parts(
+        body,
+        bytes,
+        display_name,
+        sha256,
+        fingerprint,
+        device_id.as_deref(),
+        *dumpstate_utc_us,
+    )
+}
+
+/// Fast checkin-only path for power/delta commands. The source hash still covers
+/// the complete main entry; only the checkin body is materialized.
+pub fn extract_checkin_records(
+    input: &Path,
+    budget: &SourceBudget,
+) -> Result<ExtractOutcome, ExtractError> {
+    let entry = bh_source::read_checkin_entry_bytes(input, budget)?;
+    let meta = entry.meta.clone();
+    let package_bytes = if entry.is_bare {
+        entry.bytes.as_slice()
+    } else {
+        &[]
+    };
+    extract_from_parts(
+        &entry.bytes,
+        package_bytes,
+        &entry.name,
+        entry.sha256,
+        meta.build_fingerprint.as_deref(),
+        meta.device_id.as_deref(),
+        meta.dumpstate_utc_us,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_from_parts(
+    body: &[u8],
+    package_bytes: &[u8],
+    display_name: &str,
+    sha256: [u8; 32],
+    fingerprint: Option<&str>,
+    device_id: Option<&str>,
+    dumpstate_utc_us: Option<i64>,
+) -> Result<ExtractOutcome, ExtractError> {
+    let is_bare = body.len() == package_bytes.len();
     let source_id: SourceId = source_id_from_content(&sha256);
     let text = String::from_utf8_lossy(body);
     let ctx = CheckinParseContext {
@@ -180,7 +226,7 @@ fn extract_from_text(
     };
     let parsed: CheckinParseOutput = parse_checkin_text(&text, &ctx);
 
-    if matches!(kind, Body::Bare { .. }) && parsed.stats.lines_total == 0 {
+    if is_bare && parsed.stats.lines_total == 0 {
         return Err(SourceError::UnsupportedFormat {
             detail: format!(
                 "{display_name} is neither a bug report nor a checkin dump (no checkin lines)"
@@ -191,7 +237,7 @@ fn extract_from_text(
 
     // M1-3：package dump/appops 提取 + raw checkin.uid → 确定性包/UID 映射
     //（冲突/提取 error 可观察，不静默丢弃、不 fatal）
-    let full_text = String::from_utf8_lossy(bytes);
+    let full_text = String::from_utf8_lossy(package_bytes);
     let (packages, package_errors) = bh_history::extract_apps_from_bug_report(&full_text);
     let raw_uids = RawUidDecl::from_checkin_records(&parsed.records);
     let entity_mapping = build_entity_mapping(&packages, &raw_uids);
@@ -232,8 +278,8 @@ fn extract_from_text(
         stats: parsed.stats.clone(),
         notices: parsed.notices.clone(),
         raw: parsed,
-        device_id: device_id.clone(),
-        dumpstate_utc_us: *dumpstate_utc_us,
+        device_id: device_id.map(str::to_string),
+        dumpstate_utc_us,
         build_fingerprint: fingerprint.map(str::to_string),
         parse,
         entity_mapping,
@@ -348,6 +394,32 @@ some dump content\n";
             vec!["power.use.app", "checkin.meta", "app.bluetooth_controller"]
         );
         std::fs::remove_dir_all(input.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn fast_checkin_zip_preserves_main_source_id_without_materializing_large_entry() {
+        let dir = std::env::temp_dir().join(format!("bh-fast-checkin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let full = format!("{MINI_REPORT}{}", "x".repeat(8192));
+        let zip_path = make_zip(
+            &dir,
+            "large.zip",
+            &[
+                ("version.txt", b"1.0\n"),
+                ("main_entry.txt", b"nested/main.txt\n"),
+                ("nested/main.txt", full.as_bytes()),
+            ],
+        );
+        let expected = extract_records(&zip_path, &SourceBudget::default()).unwrap();
+        let mut budget = SourceBudget::default();
+        budget.max_entry_uncompressed = 1024;
+        budget.max_total_uncompressed = 16 * 1024;
+        let actual = extract_checkin_records(&zip_path, &budget).unwrap();
+        assert_eq!(actual.source_id, expected.source_id);
+        assert_eq!(actual.raw.records, expected.raw.records);
+        assert_eq!(actual.envelope.records, expected.envelope.records);
+        assert_eq!(actual.build_fingerprint, expected.build_fingerprint);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

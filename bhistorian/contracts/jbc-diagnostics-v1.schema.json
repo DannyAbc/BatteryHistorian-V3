@@ -129,6 +129,9 @@
     "JbcMetric": {
       "description": "单个指标（num/den/ppm + 零分母原因；整数口径）。",
       "type": "object",
+      "required": [
+        "metric_kind"
+      ],
       "properties": {
         "den": {
           "description": "分母（零分母亦照实写 0）。",
@@ -138,6 +141,17 @@
           ],
           "format": "uint64",
           "minimum": 0.0
+        },
+        "metric_kind": {
+          "description": "指标类别：ratio/distribution_total/count。",
+          "type": "string"
+        },
+        "not_applicable_reason": {
+          "description": "非比例或当前不可计算的原因。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "num": {
           "description": "分子（无分母语义时为 null，如逐索引份额总指标）。",
@@ -158,7 +172,7 @@
           "minimum": 0.0
         },
         "zero_denominator_reason": {
-          "description": "零分母／不适用原因（no_pair_keys/no_completion_groups/no_stop_events/table_unresolved）。",
+          "description": "零分母原因；den>0 时不得用此字段表示非比例语义。",
           "type": [
             "string",
             "null"

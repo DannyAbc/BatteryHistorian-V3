@@ -192,7 +192,7 @@ pub struct BhSystemData {
     pub sidebar: Vec<BhSidebarItem>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BhHistoryOverview {
     pub index: usize,
     pub level_drop: i64,

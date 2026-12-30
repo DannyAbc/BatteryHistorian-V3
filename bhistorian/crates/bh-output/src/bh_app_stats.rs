@@ -1460,6 +1460,7 @@ mod tests {
             user_time_ms: 0.0,
             system_time_ms: 0.0,
             power_ma_ms: 0.0,
+            ..AppCpu::default()
         });
         app.device_power_prediction = 0.0;
         app.cpu_power_prediction = 0.0;

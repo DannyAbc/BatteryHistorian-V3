@@ -92,7 +92,7 @@ pub struct PowerWindowInput<'a> {
 }
 
 /// 快照元信息（时间序）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PowerWindowSnapshot {
     /// 时间序索引（0 起）。
@@ -113,6 +113,9 @@ pub struct PowerWindowSnapshot {
     pub device_id: Option<String>,
     /// 头部 Build fingerprint（缺失为 null；身份回退证据自描述，P49/D8）。
     pub build_fingerprint: Option<String>,
+    /// 该快照的模型覆盖率与异常审计。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_audit: Option<bh_checkin::power::PowerModelAudit>,
 }
 
 /// 单应用时窗 delta 行（全 uid 忠实，含系统消费者；负值＝重分摊）。
@@ -336,6 +339,7 @@ struct SnapshotData {
     sums: BTreeMap<String, f64>,
     total_realtime_msec: Option<i64>,
     skipped_power_rows: u64,
+    model_audit: bh_checkin::power::PowerModelAudit,
 }
 
 fn snapshot_data(raw: &[StandardRecord]) -> SnapshotData {
@@ -348,10 +352,12 @@ fn snapshot_data(raw: &[StandardRecord]) -> SnapshotData {
                 && power_of(r).is_none()
         })
         .count() as u64;
+    let app_power_sum = sums.values().copied().sum();
     SnapshotData {
         sums,
         total_realtime_msec: bt_total_realtime(raw),
         skipped_power_rows,
+        model_audit: bh_checkin::power::build_power_model_audit(raw, app_power_sum),
     }
 }
 
@@ -669,6 +675,7 @@ pub fn build_power_window(
             skipped_power_rows: data[i].skipped_power_rows,
             device_id: s.device_id.map(|d| d.to_string()),
             build_fingerprint: s.build_fingerprint.map(|f| f.to_string()),
+            model_audit: Some(data[i].model_audit.clone()),
         })
         .collect();
     let n = inputs.len();

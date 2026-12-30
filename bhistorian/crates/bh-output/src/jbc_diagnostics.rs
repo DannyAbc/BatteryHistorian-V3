@@ -186,8 +186,13 @@ pub struct JbcMetric {
     pub den: Option<u64>,
     /// 百万分率（den=0 或非比例指标为 null）。
     pub ppm: Option<u64>,
-    /// 零分母／不适用原因（no_pair_keys/no_completion_groups/no_stop_events/table_unresolved）。
+    /// 零分母原因；den>0 时不得用此字段表示非比例语义。
     pub zero_denominator_reason: Option<String>,
+    /// 指标类别：ratio/distribution_total/count。
+    pub metric_kind: String,
+    /// 非比例或当前不可计算的原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_applicable_reason: Option<String>,
 }
 
 /// 逐索引停止原因观测（零计数桶照列；未 resolved 不输出猜测码名）。
@@ -373,11 +378,19 @@ fn metric(num: Option<u64>, den: Option<u64>, reason: Option<&str>) -> JbcMetric
         (Some(n), Some(d)) => ppm(n, d),
         _ => None,
     };
+    let zero_denominator_reason = reason.filter(|_| den == Some(0)).map(str::to_string);
+    let not_applicable_reason = if den.is_some_and(|d| d > 0) && num.is_none() {
+        Some(reason.unwrap_or("numerator_not_applicable").to_string())
+    } else {
+        None
+    };
     JbcMetric {
         num,
         den,
         ppm,
-        zero_denominator_reason: reason.map(str::to_string),
+        zero_denominator_reason,
+        metric_kind: "ratio".to_string(),
+        not_applicable_reason,
     }
 }
 
@@ -520,18 +533,20 @@ fn build_with_tables(
             },
         ),
     );
-    metrics.insert(
-        "stop_reason_share".to_string(),
-        metric(
-            None,
-            Some(stop_total),
-            if stop_total == 0 {
-                Some(REASON_NO_STOP_EVENTS)
-            } else {
-                None
-            },
-        ),
+    let mut stop_reason_total = metric(
+        None,
+        Some(stop_total),
+        if stop_total == 0 {
+            Some(REASON_NO_STOP_EVENTS)
+        } else {
+            None
+        },
     );
+    stop_reason_total.metric_kind = "distribution_total".to_string();
+    if stop_total > 0 {
+        stop_reason_total.not_applicable_reason = Some("distribution_total_not_ratio".to_string());
+    }
+    metrics.insert("stop_reason_share".to_string(), stop_reason_total);
     metrics.insert(
         "success_finish_share".to_string(),
         if stop_total == 0 {
@@ -994,8 +1009,12 @@ mod tests {
         assert_eq!(d.metrics["success_finish_share"].num, None);
         assert_eq!(d.metrics["success_finish_share"].den, Some(5));
         assert_eq!(
+            d.metrics["success_finish_share"].zero_denominator_reason,
+            None
+        );
+        assert_eq!(
             d.metrics["success_finish_share"]
-                .zero_denominator_reason
+                .not_applicable_reason
                 .as_deref(),
             Some("table_unresolved")
         );
@@ -1208,6 +1227,23 @@ mod tests {
             ),
             other => panic!("expected pair_summary InputCorrupt, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn distribution_total_is_not_misreported_as_a_ratio_or_zero_denominator() {
+        let rows = [row("paired", 1, 1, 0, false, &[(0, 2), (1, 1)])];
+        let d =
+            build_jbc_diagnostics(&rows, &summary_for(&rows), Some(2), "abc", Some(36)).unwrap();
+        let total = &d.metrics["stop_reason_share"];
+        assert_eq!(total.metric_kind, "distribution_total");
+        assert_eq!(total.den, Some(3));
+        assert_eq!(total.ppm, None);
+        assert_eq!(total.zero_denominator_reason, None);
+        assert_eq!(
+            total.not_applicable_reason.as_deref(),
+            Some("distribution_total_not_ratio")
+        );
+        assert_eq!(d.stop_reason_share[0].ppm, Some(666_667));
     }
 
     #[test]

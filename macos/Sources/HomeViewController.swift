@@ -84,7 +84,12 @@ final class HomeViewController: NSViewController {
     private let selectedNameLabel = NSTextField(labelWithString: "")
     private let selectedSizeLabel = NSTextField(labelWithString: "")
     private let startButton = NSButton(title: L10n.t("startAnalysis"), target: nil, action: nil)
+    private let vendorCheckbox = NSButton(checkboxWithTitle: L10n.t("vendorToggle"), target: nil, action: nil)
     private let errorLabel = NSTextField(labelWithString: "")
+
+    var vendorEnabled: Bool {
+        vendorCheckbox.state == .on
+    }
 
     override func loadView() {
         view = NSView()
@@ -286,7 +291,8 @@ final class HomeViewController: NSViewController {
     }
 
     private func buildOptionsCard() -> NSView {
-        let vendorRow = makeUpcomingRow(title: L10n.t("vendorToggle"), hint: L10n.t("vendorUpcomingHint"))
+        vendorCheckbox.state = .on
+        let vendorRow = makeUpcomingRow(hint: L10n.t("vendorHint"), control: vendorCheckbox)
         let traceRow = makeUpcomingRow(title: L10n.t("traceToggle"), hint: L10n.t("traceUpcomingHint"))
         let sep = NSBox()
         sep.boxType = .separator
@@ -319,14 +325,18 @@ final class HomeViewController: NSViewController {
         return card
     }
 
-    private func makeUpcomingRow(title: String, hint: String) -> NSView {
+    private func makeUpcomingRow(title: String? = nil, hint: String, control: NSButton? = nil) -> NSView {
         let row = NSView()
-        let checkbox = NSButton(checkboxWithTitle: title, target: nil, action: nil)
-        checkbox.isEnabled = false
-        checkbox.state = .off
+        let checkbox = control ?? NSButton(checkboxWithTitle: title ?? "", target: nil, action: nil)
+        if control == nil {
+            checkbox.isEnabled = false
+            checkbox.state = .off
+        }
         checkbox.font = NSFont.systemFont(ofSize: 13, weight: .medium)
 
-        let topLine = NSStackView(views: [checkbox, UpcomingBadgeView()])
+        var topViews: [NSView] = [checkbox]
+        if control == nil { topViews.append(UpcomingBadgeView()) }
+        let topLine = NSStackView(views: topViews)
         topLine.orientation = .horizontal
         topLine.alignment = .centerY
         topLine.spacing = 8

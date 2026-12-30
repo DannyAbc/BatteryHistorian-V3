@@ -1,0 +1,215 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CapabilityDetailV2",
+  "type": "object",
+  "required": [
+    "entries",
+    "schema_version"
+  ],
+  "properties": {
+    "entries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/CapabilityDetailEntryV2"
+      }
+    },
+    "schema_version": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "CapabilityDetailEntryV2": {
+      "type": "object",
+      "required": [
+        "compat_profile",
+        "evidence",
+        "layout_status",
+        "name"
+      ],
+      "properties": {
+        "compat_profile": {
+          "$ref": "#/definitions/CompatProfile"
+        },
+        "evidence": {
+          "$ref": "#/definitions/CapabilityEvidence"
+        },
+        "field": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "layout_status": {
+          "$ref": "#/definitions/CapabilityStatus"
+        },
+        "name": {
+          "type": "string"
+        },
+        "projection": {
+          "description": "类别级条目携带观测；逐字段 unsupported 条目不复制类别计数。",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectionObservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "report_version": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CapabilityEvidence": {
+      "description": "证据：AOSP 锚点或显式 unverified（ADR-D6/D7 证据分级）。",
+      "oneOf": [
+        {
+          "description": "已登记 AOSP 写出点锚点。",
+          "type": "object",
+          "required": [
+            "anchor",
+            "commit",
+            "status",
+            "tag"
+          ],
+          "properties": {
+            "anchor": {
+              "description": "写出点描述。",
+              "type": "string"
+            },
+            "commit": {
+              "description": "commit hash。",
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "verified"
+              ]
+            },
+            "tag": {
+              "description": "release tag。",
+              "type": "string"
+            }
+          }
+        },
+        {
+          "description": "显式未取证（不冒充已取证）。",
+          "type": "object",
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "unverified"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "CapabilityStatus": {
+      "description": "能力状态（capabilities/v1）：complete / partial / unsupported。",
+      "type": "string",
+      "enum": [
+        "complete",
+        "partial",
+        "unsupported"
+      ]
+    },
+    "CompatProfile": {
+      "description": "兼容档案（Design §5.4）：bh-compat 11..21 / aosp-current 22..36 / restricted 未登记。",
+      "oneOf": [
+        {
+          "description": "vers 11..21（旧 BH 语义 oracle 域）。",
+          "type": "string",
+          "enum": [
+            "bh-compat"
+          ]
+        },
+        {
+          "description": "vers 22..36（AOSP 源码锚点域）。",
+          "type": "string",
+          "enum": [
+            "aosp-current"
+          ]
+        },
+        {
+          "description": "未登记版本（无有效 vers / <11 / >36）：安全降级。",
+          "type": "string",
+          "enum": [
+            "restricted"
+          ]
+        }
+      ]
+    },
+    "ProjectionObservation": {
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "dropped_count": {
+          "description": "只在投影器实际逐行统计时有值；多行聚合成一条时不做减法伪造。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "emitted_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "raw_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/ProjectionStatus"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectionStatus": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "partial",
+        "empty",
+        "unsupported",
+        "unknown"
+      ]
+    }
+  }
+}

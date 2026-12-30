@@ -26,6 +26,7 @@ pub(crate) struct ReportOptions {
     pub out_dir: Option<PathBuf>,
     pub open: bool,
     pub timezone: Option<String>,
+    pub display_timezone: Option<String>,
     pub sample_origin: Option<String>,
     pub extra_snapshots: Vec<PathBuf>,
     pub power_monitor: Option<PathBuf>,
@@ -536,9 +537,15 @@ fn try_vendor_sidecar(
         }
     };
     if probe_out.0 != 0 {
+        let tail = stderr_tail(&probe_out.2, &probe_out.1, 240);
         notes.push(format!(
-            "厂商 probe 返回退出码 {}，跳过厂商转换",
-            probe_out.0
+            "厂商 probe 返回退出码 {}，跳过厂商转换{}",
+            probe_out.0,
+            if tail.is_empty() {
+                String::new()
+            } else {
+                format!("：{tail}")
+            }
         ));
         return None;
     }
@@ -557,6 +564,20 @@ fn try_vendor_sidecar(
                 .any(|f| f.get("status").and_then(|s| s.as_str()) == Some("matched"))
         });
     if !matched {
+        let unsupported = pj
+            .get("families")
+            .and_then(|f| f.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|f| f.get("status").and_then(|s| s.as_str()) == Some("unsupported"))
+            });
+        notes.push(if unsupported {
+            "厂商 probe 发现尚无解码器的资产（unsupported），未执行 convert，也未生成时段 mAh 归因"
+                .to_string()
+        } else {
+            "厂商 probe 完成但未命中已登记内容签名（families 中无 matched），未执行 convert"
+                .to_string()
+        });
         return None;
     }
 
@@ -728,6 +749,8 @@ pub(crate) fn run_report_pipeline(
     let mut vendor_warnings: Vec<String> = Vec::new();
     notify("vendor", "正在探测/转换厂商私有数据（可选，失败自动降级）");
     let vendor_sidecar = if opts.no_vendor {
+        notes
+            .push("厂商转换已禁用（--no-vendor / vendor=false），未执行 probe/convert".to_string());
         None
     } else {
         try_vendor_sidecar(
@@ -803,6 +826,7 @@ pub(crate) fn run_report_pipeline(
             open: false,
             insights_input: None,
             power_snapshots,
+            display_timezone: opts.display_timezone.clone(),
             rest_args: Vec::new(),
         };
         let d = DedicatedExportInputs {
@@ -840,8 +864,8 @@ pub(crate) fn run_report_pipeline(
                     "多快照 --power-snapshot 或面板预处理校验失败（详见服务端/控制台错误输出）",
                 ));
             }
-            Err(V2ExportFailure::HistoryIdentity) => {
-                return Err(PipelineError::input(bh_output::B2_STATE_ERROR.to_string()));
+            Err(V2ExportFailure::HistoryIdentity(e)) => {
+                return Err(PipelineError::from_output(&e));
             }
         }
     }
@@ -887,6 +911,13 @@ pub(crate) fn cmd_report(args: &[String]) -> Result<ExitCode, String> {
             "--input" => input = Some(PathBuf::from(take_value(&mut i)?)),
             "--out" => opts.out_dir = Some(PathBuf::from(take_value(&mut i)?)),
             "--timezone" => opts.timezone = Some(take_value(&mut i)?),
+            "--display-timezone" => {
+                let value = take_value(&mut i)?;
+                value
+                    .parse::<chrono_tz::Tz>()
+                    .map_err(|_| format!("未知 IANA 展示时区 {value:?}"))?;
+                opts.display_timezone = Some(value);
+            }
             "--sample-origin" => opts.sample_origin = Some(take_value(&mut i)?),
             "--power-monitor-input" => {
                 opts.power_monitor = Some(PathBuf::from(take_value(&mut i)?))
@@ -912,6 +943,9 @@ pub(crate) fn cmd_report(args: &[String]) -> Result<ExitCode, String> {
     }
     let input = input.ok_or_else(|| "report 需要 --input".to_string())?;
     opts.input = input;
+    if opts.legacy_ui && opts.display_timezone.is_some() {
+        return Err("--display-timezone 仅支持 v2 报告，不能搭配 --legacy-ui".to_string());
+    }
 
     match run_report_pipeline(&opts, None) {
         Ok(outcome) => {

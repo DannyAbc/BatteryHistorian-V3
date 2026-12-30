@@ -76,6 +76,16 @@ pub struct PowerUseApp {
     pub packages: Vec<String>,
     /// AOSP 模型估算消耗（mAh；Estimated，非实测；含比例分摊分量）。
     pub consumed_power_mah: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_power_mah: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proportional_smear_mah: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_system: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality_evidence: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<Vec<String>>,
 }
 
 /// 跳过登记（无 pwi uid 行→显式，不猜 0）。
@@ -115,6 +125,8 @@ pub struct PowerUseReport {
     pub apps: Vec<PowerUseApp>,
     /// 截断前全量和（uid 升序确定性求和；与 power.use.app cross-check）。
     pub app_power_sum: f64,
+    /// 功耗模型一致性、覆盖率和异常组件审计。
+    pub model_audit: bh_checkin::power::PowerModelAudit,
     /// 跳过（无 pwi uid 行→显式登记，不猜 0）。
     pub skipped: Option<PowerUseSkipped>,
 }
@@ -178,6 +190,81 @@ pub(crate) fn pwi_uid_sums(raw: &[StandardRecord]) -> BTreeMap<String, f64> {
     sums
 }
 
+#[derive(Default)]
+struct UidAggregate {
+    power: f64,
+    screen: f64,
+    screen_seen: bool,
+    smear: f64,
+    smear_seen: bool,
+    is_system: Option<bool>,
+    warnings: std::collections::BTreeSet<String>,
+}
+
+fn finite_value(rec: &StandardRecord, key: &str) -> Option<f64> {
+    match rec.values.get(key) {
+        Some(RecordValue::Int(v)) => Some(*v as f64),
+        Some(RecordValue::Float(v)) if v.is_finite() => Some(*v),
+        _ => None,
+    }
+}
+
+fn system_flag(rec: &StandardRecord) -> Option<bool> {
+    match rec.values.get("is_system") {
+        Some(RecordValue::Bool(v)) => Some(*v),
+        Some(RecordValue::Int(v)) if *v == 0 || *v == 1 => Some(*v == 1),
+        _ => None,
+    }
+}
+
+fn pwi_uid_aggregates(
+    raw: &[StandardRecord],
+    audit: &bh_checkin::power::PowerModelAudit,
+) -> BTreeMap<String, UidAggregate> {
+    let mut out: BTreeMap<String, UidAggregate> = BTreeMap::new();
+    let mut occurrences: BTreeMap<String, u64> = BTreeMap::new();
+    for rec in raw
+        .iter()
+        .filter(|r| r.order_key.metric_name == "checkin.pwi")
+        .filter(|r| matches!(r.values.get("name"), Some(RecordValue::Str(s)) if s == "uid"))
+    {
+        let entity = rec.order_key.entity_key.0.clone();
+        let occurrence = occurrences.entry(entity.clone()).or_default();
+        let current_occurrence = *occurrence;
+        *occurrence += 1;
+        let entry = out.entry(entity).or_default();
+        if let Some(power) = power_of(rec) {
+            entry.power += power;
+            for issue in bh_checkin::power::audit_component_value(
+                "uid",
+                current_occurrence,
+                power,
+                audit.model_total_mah,
+                audit.battery_capacity_mah,
+            ) {
+                entry.warnings.insert(issue.code);
+            }
+        }
+        if let Some(value) = finite_value(rec, "screen_power_mah") {
+            entry.screen += value;
+            entry.screen_seen = true;
+        }
+        if let Some(value) = finite_value(rec, "proportional_smear_mah") {
+            entry.smear += value;
+            entry.smear_seen = true;
+        }
+        if let Some(flag) = system_flag(rec) {
+            if entry.is_system.is_some_and(|old| old != flag) {
+                entry
+                    .warnings
+                    .insert("POWER_UID_SYSTEM_FLAG_CONFLICT".to_string());
+            }
+            entry.is_system = Some(flag);
+        }
+    }
+    out
+}
+
 /// packages：checkin.uid (app_id,user_id) → 包名集（字典序）。pub(crate)：P43b
 /// power-window 复用（自 build_power_use 步2 提取，语义零改动）。
 pub(crate) fn packages_by_uid(raw: &[StandardRecord]) -> BTreeMap<(i64, i64), BTreeSet<String>> {
@@ -225,6 +312,8 @@ pub fn build_power_use(
 ) -> PowerUseReport {
     // 1. pwi uid 行按 entity 累加（具名系统项不入 per-app 面）。
     let sums = pwi_uid_sums(raw);
+    let model_audit = bh_checkin::power::build_power_model_audit(raw, sums.values().copied().sum());
+    let aggregates = pwi_uid_aggregates(raw, &model_audit);
 
     // 2. packages：checkin.uid (app_id,user_id) → 包名集（字典序）。
     let pkgs = packages_by_uid(raw);
@@ -257,6 +346,8 @@ pub fn build_power_use(
         .enumerate()
         .map(|(i, (uid, e, s))| {
             let (_, a, u) = entity_uid(e);
+            let details = aggregates.get(e);
+            let warnings = details.map(|d| d.warnings.iter().cloned().collect::<Vec<_>>());
             PowerUseApp {
                 rank: (i + 1) as u32,
                 entity_key: e.clone(),
@@ -266,6 +357,14 @@ pub fn build_power_use(
                     .map(|set| set.iter().cloned().collect())
                     .unwrap_or_default(),
                 consumed_power_mah: *s,
+                screen_power_mah: details.and_then(|d| d.screen_seen.then_some(d.screen)),
+                proportional_smear_mah: details.and_then(|d| d.smear_seen.then_some(d.smear)),
+                is_system: details.and_then(|d| d.is_system),
+                quality_evidence: warnings
+                    .as_ref()
+                    .filter(|w| !w.is_empty())
+                    .map(|_| "low".to_string()),
+                warnings: warnings.filter(|w| !w.is_empty()),
             }
         })
         .collect();
@@ -295,6 +394,7 @@ pub fn build_power_use(
         app_count,
         apps,
         app_power_sum,
+        model_audit,
         skipped,
     }
 }
@@ -526,5 +626,80 @@ mod tests {
         let j1 = serde_json::to_string(&r1).unwrap();
         let j2 = serde_json::to_string(&r2).unwrap();
         assert_eq!(j1, j2);
+    }
+
+    #[test]
+    fn model_audit_and_c1_details_are_structured() {
+        let mut uid = pwi("uid|10001|0", "uid", f(40.3));
+        uid.values.insert("screen_power_mah".to_string(), f(4.0));
+        uid.values
+            .insert("proportional_smear_mah".to_string(), f(2.0));
+        uid.values.insert("is_system".to_string(), i(1));
+        let raw = vec![
+            uid,
+            rec(
+                "checkin.pws",
+                "",
+                vec![
+                    ("computed_power_mah", f(499.0)),
+                    ("battery_capacity_mah", f(8469.0)),
+                ],
+            ),
+            rec("checkin.dc", "", vec![("total_mah", f(509.0))]),
+        ];
+        let report = build_power_use(&raw, "src", None, Some(36), 10);
+        assert_eq!(report.model_audit.model_total_mah, Some(499.0));
+        assert_eq!(report.model_audit.discharge_total_mah, Some(509.0));
+        assert_eq!(report.model_audit.coverage_ratio, Some(40.3 / 499.0));
+        assert!(report
+            .model_audit
+            .warnings
+            .iter()
+            .any(|w| { w.code == bh_checkin::power::POWER_MODEL_LOW_COVERAGE }));
+        let app = &report.apps[0];
+        assert_eq!(app.screen_power_mah, Some(4.0));
+        assert_eq!(app.proportional_smear_mah, Some(2.0));
+        assert_eq!(app.is_system, Some(true));
+    }
+
+    #[test]
+    fn component_issue_has_global_warning_without_low_coverage() {
+        let raw = vec![
+            pwi("uid|10001|0", "uid", f(40.0)),
+            pwi("", "cell", f(200.0)),
+            rec("checkin.pws", "", vec![("computed_power_mah", f(100.0))]),
+        ];
+        let report = build_power_use(&raw, "src", None, Some(36), 10);
+        assert_eq!(report.model_audit.coverage_ratio, Some(0.4));
+        assert!(!report
+            .model_audit
+            .warnings
+            .iter()
+            .any(|w| w.code == bh_checkin::power::POWER_MODEL_LOW_COVERAGE));
+        assert!(report
+            .model_audit
+            .warnings
+            .iter()
+            .any(|w| w.code == bh_checkin::power::POWER_COMPONENT_EXCEEDS_REFERENCE));
+    }
+
+    #[test]
+    fn extreme_uid_and_low_coverage_are_visible() {
+        let raw = vec![
+            pwi("uid|10001|0", "uid", f(600.0)),
+            rec("checkin.pws", "", vec![("computed_power_mah", f(499.0))]),
+        ];
+        let report = build_power_use(&raw, "src", None, Some(36), 10);
+        assert!(report.apps[0]
+            .warnings
+            .as_ref()
+            .unwrap()
+            .contains(&bh_checkin::power::POWER_COMPONENT_EXCEEDS_REFERENCE.to_string()));
+        assert_eq!(report.apps[0].quality_evidence.as_deref(), Some("low"));
+        assert!(report
+            .model_audit
+            .warnings
+            .iter()
+            .any(|w| { w.code == bh_checkin::power::POWER_MODEL_APP_SUM_EXCEEDS_REFERENCE }));
     }
 }

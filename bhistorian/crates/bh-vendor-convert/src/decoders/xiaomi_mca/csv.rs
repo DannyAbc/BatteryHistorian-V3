@@ -193,7 +193,7 @@ pub fn decode(file: &SourceFile, zone: &Zone, out: &mut IrBundle) -> Result<(), 
         })
         .collect();
     let mut skipped = SkippedLines::new(&file.name);
-    let mut values = [0i64; 17];
+    let mut invalid_fields = std::collections::BTreeMap::<usize, usize>::new();
     let mut dst_notes = 0usize;
     for (idx, line) in lines {
         let line_no = idx + 1;
@@ -209,21 +209,18 @@ pub fn decode(file: &SourceFile, zone: &Zone, out: &mut IrBundle) -> Result<(), 
             skipped.add(line_no);
             continue;
         };
-        let mut parsed = true;
+        let mut values = [0i64; 17];
+        let mut valid = [false; 17];
         for (i, sp) in EMIT.iter().enumerate() {
             if sp.is_some() {
                 match fields[i].parse::<i64>() {
-                    Ok(v) => values[i] = v,
-                    Err(_) => {
-                        parsed = false;
-                        break;
+                    Ok(v) => {
+                        values[i] = v;
+                        valid[i] = true;
                     }
+                    Err(_) => *invalid_fields.entry(i).or_default() += 1,
                 }
             }
-        }
-        if !parsed {
-            skipped.add(line_no);
-            continue;
         }
         let t = match zone.local_to_utc_us(&civil) {
             Ok((t, note)) => {
@@ -238,13 +235,21 @@ pub fn decode(file: &SourceFile, zone: &Zone, out: &mut IrBundle) -> Result<(), 
             }
         };
         for (i, s) in series.iter_mut().enumerate() {
-            if let Some(s) = s {
-                s.push(t, values[i]);
+            if valid[i] {
+                if let Some(s) = s {
+                    s.push(t, values[i]);
+                }
             }
         }
     }
     if skipped.count > 0 {
         out.skipped.push(skipped);
+    }
+    for (index, count) in invalid_fields {
+        out.warnings.push(format!(
+            "{}: {} 列 {} 行含非法数值，仅丢弃对应字段采样，其他有效列保留",
+            file.name, HEADER[index], count
+        ));
     }
     if dst_notes > 0 {
         out.warnings.push(format!(
@@ -326,6 +331,34 @@ mod tests {
         );
         assert_eq!(temp.unit, "deci_celsius");
         assert_eq!(temp.scale, 10);
+    }
+
+    #[test]
+    fn invalid_numeric_cell_drops_only_that_field() {
+        let body = format!(
+            "{}\n2026/01/02,09:00:00,50,Charging,25,4100,-500,1,USB,4400,5000,100,7,100,0,0,0\n2026/01/02,09:00:10,51,Charging,26,4110,-480,1,USB,4400,5000,100,7,99,ERROR,0,0\n",
+            HEADER.join(",")
+        );
+        let mut out = IrBundle::new("xiaomi.mca");
+        decode(&file(body.as_bytes()), &zone(), &mut out).unwrap();
+        assert!(out.skipped.is_empty());
+        let capacity = out
+            .series
+            .iter()
+            .find(|s| s.metric_name == "mca.csv.capacity")
+            .unwrap();
+        assert_eq!(capacity.samples.len(), 2);
+        assert_eq!(capacity.samples[1].v, 51);
+        let screen = out
+            .series
+            .iter()
+            .find(|s| s.metric_name == "mca.csv.screen_state")
+            .unwrap();
+        assert_eq!(screen.samples.len(), 1);
+        assert!(out
+            .warnings
+            .iter()
+            .any(|w| w.contains("screen_state") && w.contains("1 行")));
     }
 
     #[test]

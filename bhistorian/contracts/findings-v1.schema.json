@@ -21,6 +21,16 @@
         }
       ]
     },
+    "discharge_window": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/DischargeWindow"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "findings": {
       "description": "异常信号（稳定序：rule_id/entity_key/metric_name/首证据 record_id；≤MAX_FINDINGS）。",
       "type": "array",
@@ -29,7 +39,7 @@
       }
     },
     "rules": {
-      "description": "规则声明（固定 3 项，rule_id 字典序）。",
+      "description": "规则声明（6 项；A 类原序，B 类字典序追加）。",
       "type": "array",
       "items": {
         "$ref": "#/definitions/RuleDecl"
@@ -60,6 +70,12 @@
           "$ref": "#/definitions/SummaryWindow"
         }
       ]
+    },
+    "window_kind": {
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "additionalProperties": false,
@@ -77,6 +93,27 @@
         }
       ]
     },
+    "DischargeWindow": {
+      "type": "object",
+      "required": [
+        "duration_ms",
+        "kind",
+        "source_field"
+      ],
+      "properties": {
+        "duration_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "source_field": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "Finding": {
       "description": "单条异常信号（事实比较＋证据引用；不携带自由因果文本）。",
       "type": "object",
@@ -92,6 +129,16 @@
         "threshold"
       ],
       "properties": {
+        "dimensions": {
+          "description": "非数值语义维度（来源、归因范围、严重度等）。",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "entity_key": {
           "description": "实体键（无实体为空串）。",
           "type": "string"

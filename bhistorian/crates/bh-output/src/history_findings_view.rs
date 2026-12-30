@@ -77,6 +77,8 @@ pub struct HistoryFindingsView {
     pub skipped: Vec<SkippedRule>,
     /// 是否发生 B2 派生 64 上限截断（与 AI 预算裁剪互不相干）。
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_summaries: Option<Vec<crate::bh_report_model::BhHistoryOverview>>,
 }
 
 /// 单条 AI 有界行（canonical 前缀；证据取同 finding 前 3 项）。
@@ -97,6 +99,8 @@ pub struct HistoryFindingRow {
     pub threshold: BTreeMap<String, AggNumber>,
     /// 证据 record ID（canonical 前 3，属 history 投影）。
     pub evidence_record_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<BTreeMap<String, String>>,
 }
 
 /// AI-context 加性可选 history_findings（有界行＋total/selected/omitted 计数）。
@@ -129,6 +133,8 @@ pub struct AiContextHistoryFindings {
     pub skipped: Vec<SkippedRule>,
     /// B2 派生 64 上限截断标志（非 AI 预算裁剪）。
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_summaries: Option<Vec<crate::bh_report_model::BhHistoryOverview>>,
 }
 
 impl AiContextHistoryFindings {
@@ -169,6 +175,7 @@ pub fn build_view(
         findings: report.findings.clone(),
         skipped: report.skipped.clone(),
         truncated: report.truncated,
+        history_summaries: None,
     }
 }
 
@@ -208,6 +215,7 @@ pub fn select_ai(view: &HistoryFindingsView) -> AiContextHistoryFindings {
                 .take(HISTORY_FINDINGS_AI_EVIDENCE_LIMIT)
                 .cloned()
                 .collect(),
+            dimensions: f.dimensions.clone(),
         })
         .collect();
     let mut dto = AiContextHistoryFindings {
@@ -224,6 +232,10 @@ pub fn select_ai(view: &HistoryFindingsView) -> AiContextHistoryFindings {
         rows,
         skipped: view.skipped.clone(),
         truncated: view.truncated,
+        history_summaries: view
+            .history_summaries
+            .as_ref()
+            .map(|rows| rows.iter().take(8).cloned().collect()),
     };
     dto.refresh_counts();
     dto
@@ -254,6 +266,7 @@ mod tests {
             threshold,
             evidence_record_ids: (0..ev).map(|i| format!("ev{n}-{i}")).collect(),
             reason_code: "DERIVED_COMPUTATION".to_string(),
+            dimensions: None,
         }
     }
 
@@ -269,6 +282,8 @@ mod tests {
                 to: None,
                 axis: None,
             },
+            window_kind: None,
+            discharge_window: None,
             rules: Vec::new(),
             findings,
             skipped: Vec::new(),

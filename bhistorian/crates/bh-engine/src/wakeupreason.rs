@@ -14,12 +14,8 @@ use std::path::Path;
 
 use bh_checkin::wakeupreason::{decode_wakeup_reason, is_supported_device};
 use bh_record::RecordValue;
-use bh_source::{
-    checkin_byte_range, open_text, read_zip_main_entry, sniff_kind, ContainerKind, SourceBudget,
-    SourceError,
-};
+use bh_source::{SourceBudget, SourceError};
 
-use crate::extract::extract_records;
 use crate::EngineError;
 
 /// `wakeupreason-csv/v1` 固定 header。
@@ -55,7 +51,7 @@ pub fn extract_wakeup_reasons(
     device: &str,
     budget: &SourceBudget,
 ) -> Result<WakeupReasonOutcome, EngineError> {
-    let extracted = extract_records(input, budget)?;
+    let extracted = crate::extract_checkin_records(input, budget)?;
     let positions = wr_line_positions(input, budget)?;
 
     let raw_rows: Vec<&bh_record::StandardRecord> = extracted
@@ -76,7 +72,11 @@ pub fn extract_wakeup_reasons(
     }
 
     let supported = is_supported_device(device);
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = if supported {
+        Vec::new()
+    } else {
+        vec![format!("decoded=false; device {device:?} has no registered wakeup-reason table; raw values preserved")]
+    };
     let mut errors: Vec<String> = Vec::new();
     let mut rows: Vec<WakeupReasonRow> = Vec::with_capacity(raw_rows.len());
 
@@ -168,36 +168,7 @@ fn csv_field(field: &str) -> String {
 /// 取 checkin 段 body 字节（与 `extract_records` 同口径：ZIP 主条目 / 段定位 /
 /// 裸 checkin 整文件）。
 fn checkin_body(input: &Path, budget: &SourceBudget) -> Result<Vec<u8>, EngineError> {
-    let bytes = std::fs::read(input).map_err(|e| SourceError::Io {
-        detail: format!("{}: {e}", input.display()),
-    })?;
-    checkin_body_bytes(&bytes, &bh_source::source_display_name(input), budget)
-}
-
-fn checkin_body_bytes(
-    bytes: &[u8],
-    display_name: &str,
-    budget: &SourceBudget,
-) -> Result<Vec<u8>, EngineError> {
-    match sniff_kind(&bytes[..4.min(bytes.len())])? {
-        ContainerKind::Zip => {
-            let main = read_zip_main_entry(std::io::Cursor::new(bytes), display_name, budget)?;
-            checkin_body_bytes(&main.bytes, &main.name, budget)
-        }
-        ContainerKind::Text => match open_text(bytes, display_name, budget) {
-            Ok(opened) => {
-                let (start, end) = checkin_byte_range(&opened.scan).ok_or_else(|| {
-                    SourceError::UnsupportedFormat {
-                        detail: "bug report has no CHECKIN BATTERYSTATS section".into(),
-                    }
-                })?;
-                Ok(bytes[start as usize..end as usize].to_vec())
-            }
-            // 裸 checkin（无 dumpstate 头）：整文件按 checkin 段解析。
-            Err(SourceError::UnsupportedFormat { .. }) => Ok(bytes.to_vec()),
-            Err(e) => Err(e.into()),
-        },
-    }
+    Ok(bh_source::read_checkin_entry_bytes(input, budget)?.bytes)
 }
 
 /// 结构有效 `wr` 行的行号（1-based，wire 序），与 raw `checkin.wr` 记录一一对应。
@@ -359,7 +330,8 @@ mod tests {
         let out =
             extract_wakeup_reasons(Path::new(POSITIVE), "mako", &SourceBudget::default()).unwrap();
         assert!(!out.supported);
-        assert!(out.warnings.is_empty(), "不支持设备 warnings 空");
+        assert_eq!(out.warnings.len(), 1);
+        assert!(out.warnings[0].contains("decoded=false"));
         assert_eq!(
             out.rows[0].name,
             "304:qpnp_adc_tm_interrupt:200:qcom,smd-rpm:random:reason"

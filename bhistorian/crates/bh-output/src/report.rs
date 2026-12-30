@@ -1840,6 +1840,20 @@ if (filter) {{
     std::fs::write(&report_path, &html)
         .map_err(|e| OutputError::InputIo(format!("write {HTML_REPORT_FILE}: {e}")))?;
     let report_sha = crate::sha256_file(&report_path)?;
+    let (tables_file, tables_sha256) =
+        if let Some(data) = timeline.and_then(|t| t.bh_report_data.as_ref()) {
+            let json = serde_json::to_string(data)
+                .map_err(|e| OutputError::Internal(format!("bh-tables serialize: {e}")))?;
+            let path = out_dir.join("bh-tables.json");
+            std::fs::write(&path, format!("{json}\n"))
+                .map_err(|e| OutputError::InputIo(format!("write bh-tables.json: {e}")))?;
+            (
+                Some("bh-tables.json".to_string()),
+                Some(crate::sha256_file(&path)?),
+            )
+        } else {
+            (None, None)
+        };
     let manifest = ExportManifest {
         schema_version: EXPORT_SCHEMA_VERSION.to_string(),
         format: "html".to_string(),
@@ -1847,6 +1861,8 @@ if (filter) {{
         records_sha256: reader.records_sha256().to_string(),
         output_file: HTML_REPORT_FILE.to_string(),
         ndjson_sha256: report_sha,
+        tables_file,
+        tables_sha256,
     };
     let manifest_json = serde_json::to_string(&manifest)
         .map_err(|e| OutputError::Internal(format!("export manifest serialize: {e}")))?;
@@ -2015,6 +2031,7 @@ mod tests {
             findings: Vec::new(),
             skipped: Vec::new(),
             truncated: false,
+            history_summaries: None,
         }
     }
 
@@ -2153,6 +2170,7 @@ mod tests {
             threshold: BTreeMap::new(),
             evidence_record_ids: vec!["ev<script>".to_string()],
             reason_code: "DERIVED_COMPUTATION".to_string(),
+            dimensions: None,
         }];
         view.skipped = vec![crate::findings::SkippedRule {
             rule_id: "B-KWL-SESSION".to_string(),
@@ -2196,6 +2214,8 @@ mod tests {
                     den,
                     ppm: num.map(|_| 0),
                     zero_denominator_reason: reason.map(str::to_string),
+                    metric_kind: "ratio".to_string(),
+                    not_applicable_reason: None,
                 },
             );
         }

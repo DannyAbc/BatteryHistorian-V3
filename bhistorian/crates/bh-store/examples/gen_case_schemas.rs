@@ -6,7 +6,7 @@
 //! 经 schemars 生成；与签入文件逐字节防漂移测试见 bh-store
 //! `*_schema_generation_is_stable`。
 //! （example 名避开 bh-record 的 gen_schema，防止 target 产物名冲突。）
-use bh_store::{CapabilityDetail, CaseCapabilities, CaseManifest};
+use bh_store::{CapabilityDetail, CapabilityDetailV2, CaseCapabilities, CaseManifest};
 
 fn main() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
@@ -22,6 +22,10 @@ fn main() {
         (
             "capability-detail-v1.schema.json",
             schemars::schema_for!(CapabilityDetail),
+        ),
+        (
+            "capability-detail-v2.schema.json",
+            schemars::schema_for!(CapabilityDetailV2),
         ),
     ] {
         let json = serde_json::to_string_pretty(&schema).unwrap();

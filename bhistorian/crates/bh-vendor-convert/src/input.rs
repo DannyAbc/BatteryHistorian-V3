@@ -75,11 +75,11 @@ impl InputBundle {
     }
 
     /// 目录内给定目录下的文件（成员名以 `<dir>/` 开头），保持排序。
-    pub fn files_under(&self, dir: &str) -> impl Iterator<Item = &SourceFile> {
+    pub fn files_under<'a>(&'a self, dir: &'a str) -> impl Iterator<Item = &'a SourceFile> {
         let prefix = format!("{dir}/");
-        self.files
-            .iter()
-            .filter(move |f| f.name.starts_with(&prefix))
+        self.files.iter().filter(move |f| {
+            f.name.starts_with(&prefix) || f.name.split('/').any(|part| part == dir)
+        })
     }
 }
 
@@ -133,6 +133,66 @@ fn read_capped(path: &Path) -> Result<Vec<u8>, ConvertError> {
     Ok(buf)
 }
 
+fn is_miui_power_asset(name: &str) -> bool {
+    let normalized = name.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    (lower.contains("fs/data/miuilog/power/battery-stats/") && base.ends_with(".xm"))
+        || (base.starts_with("power_log_") && base.ends_with(".log"))
+        || (lower.contains("powerinsight")
+            && matches!(base.rsplit('.').next(), Some("log" | "txt" | "json" | "db")))
+}
+
+pub fn is_miui_power_asset_name(name: &str) -> bool {
+    is_miui_power_asset(name)
+}
+
+fn is_vendor_payload(name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    (base.starts_with("charge_logger_a") && base.ends_with(".csv"))
+        || ((base.starts_with("charge_log_") || base.starts_with("mca_log_"))
+            && base.ends_with(".log"))
+        || is_miui_power_asset(name)
+}
+
+fn append_zip_payload<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    prefix: &str,
+    out: &mut Vec<SourceFile>,
+) -> Result<(), ConvertError> {
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|e| ConvertError::usage(format!("zip 目录项读取失败: {e}")))?;
+        if entry.is_dir() || !is_vendor_payload(entry.name()) {
+            continue;
+        }
+        if entry.size() > MAX_MEMBER_BYTES {
+            return Err(ConvertError::usage(format!(
+                "zip 成员 {} 超过大小上限",
+                entry.name()
+            )));
+        }
+        let Some(name) = normalize_name(entry.name()) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        entry.take(MAX_MEMBER_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_MEMBER_BYTES {
+            return Err(ConvertError::usage("zip 成员读取超过大小上限"));
+        }
+        out.push(SourceFile {
+            name: if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            },
+            bytes,
+        });
+    }
+    Ok(())
+}
+
 fn load_zip(path: &Path, label: &str) -> Result<InputBundle, ConvertError> {
     let file = File::open(path)?;
     let mut archive = zip::ZipArchive::new(file)
@@ -153,7 +213,9 @@ fn load_zip(path: &Path, label: &str) -> Result<InputBundle, ConvertError> {
     }
     hits.sort();
     let Some((name, size)) = hits.into_iter().next() else {
-        return Ok(empty_bundle(InputKind::BugreportZip, label));
+        let mut files = Vec::new();
+        append_zip_payload(&mut archive, "", &mut files)?;
+        return finish(InputKind::BugreportZip, label, files);
     };
     if size > MAX_MEMBER_BYTES {
         return Err(ConvertError::usage(format!(
@@ -172,7 +234,11 @@ fn load_zip(path: &Path, label: &str) -> Result<InputBundle, ConvertError> {
             "zip 成员 {name} 解压后超过上限 {MAX_MEMBER_BYTES}"
         )));
     }
-    bundle_from_tar(&buf, InputKind::BugreportZip, label)
+    drop(zf);
+    let bundle = bundle_from_tar(&buf, InputKind::BugreportZip, label)?;
+    let mut files = bundle.files;
+    append_zip_payload(&mut archive, "bugreport", &mut files)?;
+    finish(InputKind::BugreportZip, label, files)
 }
 
 fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, ConvertError> {
@@ -291,7 +357,17 @@ pub fn bundle_from_tar(
     kind: InputKind,
     label: &str,
 ) -> Result<InputBundle, ConvertError> {
-    let files = parse_tar(bytes)?;
+    let parsed = parse_tar(bytes)?;
+    let mut files = Vec::new();
+    for file in parsed {
+        if file.bytes.starts_with(b"PK\x03\x04") {
+            if let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(&file.bytes)) {
+                append_zip_payload(&mut archive, &file.name, &mut files)?;
+            }
+        } else {
+            files.push(file);
+        }
+    }
     finish(kind, label, files)
 }
 
@@ -545,6 +621,35 @@ mod tests {
         .unwrap();
         assert_eq!(dup.files.len(), 1);
         assert_eq!(dup.files[0].bytes, b"1", "重名保留先出现者");
+    }
+
+    #[test]
+    fn nested_zip_exposes_registered_vendor_payloads() {
+        use std::io::Write as _;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options: zip::write::SimpleFileOptions = Default::default();
+            writer
+                .start_file("inner/charge_logger_a.csv", options)
+                .unwrap();
+            writer.write_all(b"date,time\n").unwrap();
+            writer
+                .start_file("inner/mca_log/mca_log_00_test.log", options)
+                .unwrap();
+            writer.write_all(b"sample").unwrap();
+            writer.finish().unwrap();
+        }
+        let mut tar = tar_member("nested.zip", b'0', cursor.get_ref());
+        tar.extend(tar_end());
+        let bundle =
+            bundle_from_tar(&tar, InputKind::ChargeLoggerTar, "charge_logger.tar").unwrap();
+        assert_eq!(bundle.files.len(), 2);
+        assert!(bundle
+            .files
+            .iter()
+            .any(|f| f.name == "nested.zip/inner/charge_logger_a.csv"));
+        assert!(bundle.files_under("mca_log").any(|f| f.bytes == b"sample"));
     }
 
     #[test]
