@@ -140,6 +140,10 @@ The macOS desktop app wraps the existing v2 report in a native AppKit window wit
 - Toolbar actions cover exporting the self-contained HTML, revealing reports in Finder, and opening the live report in your default browser. Shell labels follow the macOS system language (Chinese/English), while reports keep their built-in `中文 / EN` switch.
 - Reports are stored in `~/Library/Application Support/BH-V3/reports` and logs in `~/Library/Logs/BH-V3/serve.log`. Closing the main window keeps the local service alive in the Dock (click the Dock icon to reopen). `Cmd+Q` quits the app and stops its embedded `bhistorian serve` child process.
 
+### 5. Windows desktop launcher (optional, mirrors the macOS shell)
+
+Alongside `bh-web.bat` / `bh-report.bat`, Windows ships an optional launcher `bh-desktop.exe` (sources in `windows/launcher/`). It starts the bundled `bhistorian serve --port 0 --no-open`, then opens the shared `/app` workbench page in an Edge app window (`--app`, no address bar). The layout matches the macOS shell: a Recent sidebar rebuilt from disk across restarts, a drop-zone home screen (`Analyze`, include vendor power data, Kernel Trace marked coming soon), a three-step progress view, and the report embedded in the same window. Re-analyzing an identical log shows the same Open Existing Report / Analyze Again / Cancel prompt. Closing the window stops the local service; data lives in `%LOCALAPPDATA%\BH-V3` (`reports\`, `logs\serve.log`). The launcher only calls existing endpoints; the `bhistorian` CLI and browser web page are unchanged.
+
 **Full CLI preserved:** the GUI never replaces or wraps `bhistorian`. Alongside the binary embedded in `.app`, the build script exports a ready-to-run CLI pair in `dist/macos/cli/`:
 
 ```bash
@@ -249,6 +253,7 @@ Platform differences live in parallel directories (`macos/` for the macOS native
 
 - Recommended: MSVC toolchain with the "Desktop development with C++" workload in Visual Studio Build Tools. Run `cargo build --release --bin bhistorian --bin bh-vendor-convert` from `bhistorian/`.
 - For `x86_64-pc-windows-gnu`, note that `.cargo/config.toml` sets `zigcc.exe` as the linker for that target; adjust it for your environment or remove it to use MSVC.
+- Desktop launcher packaging: `powershell -ExecutionPolicy Bypass -File tools/build_windows_desktop.ps1` outputs `dist/windows/BH-V3/` (`bh-desktop.exe`, `bhistorian.exe`, `bh-vendor-convert.exe`) plus a zip.
 
 ### Linux (source)
 

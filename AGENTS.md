@@ -26,7 +26,7 @@
 ## 3. 桌面形态与平台边界
 
 - macOS 桌面版 `BH-V3.app` 使用 AppKit 原生外壳（首页、进度、侧栏、菜单、导出等）承载 `bhistorian serve` 子进程，报告主体在 WKWebView 中渲染。
-- Windows 继续使用现有浏览器网页版与 `.bat`/`.ps1` 脚本入口；外观不要求与 macOS 原生壳统一，但共享的分析结果和报告能力保持一致。
+- Windows 继续使用现有浏览器网页版与 `.bat`/`.ps1` 脚本入口；另提供可选桌面启动器 `windows/launcher/`（`bh-desktop.exe`，启动 `bhistorian serve` 并用 Edge 应用窗口打开共享的 `/app` 工作台），不替换现有入口，共享的分析结果和报告能力保持一致。
 - Linux 优先复用 `bhistorian serve` 浏览器工作流（无桌面环境支持 `--no-open`）。
 
 ## 4. CLI 接口与报告冻结约束（不可破坏）

@@ -139,6 +139,10 @@ macOS 桌面版使用原生 AppKit 窗口、左侧最近分析列表、原生拖
 - 报告页工具栏支持「导出报告…」（也可直接用页面内下载链接）、「在 Finder 中显示」和「在浏览器中打开」。外壳界面跟随系统语言（中文 / 英文），报告内部保留自带的「中文 / EN」切换。
 - 报告保存在 `~/Library/Application Support/BH-V3/reports`，运行日志在 `~/Library/Logs/BH-V3/serve.log`。关闭主窗口时服务保留在 Dock 中，点击 Dock 图标可重新打开；按 `Cmd+Q` 退出 App 会同时停止内置的 `bhistorian serve` 子进程。
 
+### 方式五：Windows 桌面启动器（可选，参考 macOS 外壳）
+
+Windows 除 `bh-web.bat` / `bh-report.bat` 外，还提供可选桌面启动器 `bh-desktop.exe`（源码在 `windows/launcher/`）：它启动同目录的 `bhistorian serve --port 0 --no-open`，再用 Edge 应用窗口（`--app`，无地址栏）打开共享的 `/app` 工作台页面，布局与 macOS 外壳一致：左侧「最近分析」列表（重启后从磁盘恢复）、拖放/选择文件首页（`开始分析`、附带厂商电源数据、Kernel Trace 标为后续支持）、三步进度页，以及内嵌在窗口里的报告；同文件重复分析同样会弹出「打开已有报告 / 仍然重新分析 / 取消」。关闭窗口会停止本地服务，数据在 `%LOCALAPPDATA%\BH-V3`（报告 `reports\`、日志 `logs\serve.log`）。启动器只调用现有接口，`bhistorian` CLI 与浏览器网页版入口保持不变。
+
 **CLI 完全保留**：GUI 不会替换或包装 `bhistorian` 二进制。除 App 内置二进制外，打包脚本还会输出一套可直接在终端使用的完整 CLI：
 
 ```bash
@@ -250,13 +254,14 @@ bash tools/build_macos_app.sh \
 
 #### 跨平台开发约定
 
-平台差异使用平行目录区分（macOS 原生壳在 `macos/`，共享 Rust 核心在 `bhistorian/`，Windows 现有脚本与网页入口保持不变，Linux 复用 `serve`）。Git 只使用 `main`（稳定发版）和 `develop`（日常开发）两个分支，日常开发直接在 `develop` 上进行，未经明确要求不创建 `feat/*`、`fix/*` 或平台分支；发版时从 `develop` 合入 `main` 并在 `main` 上打 tag。完整规则（包括 CLI 契约、许可证与发布安全约束）写在根目录 [`AGENTS.md`](AGENTS.md)，AI 编程助手与贡献者都必须遵守。
+平台差异使用平行目录区分（macOS 原生壳在 `macos/`，Windows 可选桌面启动器在 `windows/launcher/`，共享 Rust 核心在 `bhistorian/`，Windows 现有脚本与网页入口保持不变，Linux 复用 `serve`）。Git 只使用 `main`（稳定发版）和 `develop`（日常开发）两个分支，日常开发直接在 `develop` 上进行，未经明确要求不创建 `feat/*`、`fix/*` 或平台分支；发版时从 `develop` 合入 `main` 并在 `main` 上打 tag。完整规则（包括 CLI 契约、许可证与发布安全约束）写在根目录 [`AGENTS.md`](AGENTS.md)，AI 编程助手与贡献者都必须遵守。
 
 ### Windows 源码构建
 
 - 推荐 MSVC 工具链：安装 Visual Studio Build Tools 的「使用 C++ 的桌面开发」负载，然后执行同样的 `cargo build --release --bin bhistorian --bin bh-vendor-convert` 命令（默认产物是 `.exe`）。
 - 也可以使用 `x86_64-pc-windows-gnu` 目标；仓库的 `.cargo/config.toml` 为该目标配置了 `zigcc.exe` 链接器，使用前请按本机环境调整，或者删除该配置文件改用 MSVC。
 - 源码目录下还有 `tools/bh-report.cmd` 和 `tools/bh-report.ps1` 两个便捷脚本。
+- 桌面启动器打包：`powershell -ExecutionPolicy Bypass -File tools/build_windows_desktop.ps1`，产物在 `dist/windows/BH-V3/`（`bh-desktop.exe`、`bhistorian.exe`、`bh-vendor-convert.exe`）及同名 zip。
 
 ### Linux 源码构建
 

@@ -533,14 +533,14 @@ fn send_html(stream: &mut TcpStream, html: &str, extra: &[(&str, &str)]) {
     );
 }
 
-fn html_escape(s: &str) -> String {
+pub(super) fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
 
-fn js_str(s: &str) -> String {
+pub(super) fn js_str(s: &str) -> String {
     serde_json::to_string(s)
         .unwrap_or_else(|_| "\"\"".to_string())
         .replace('<', "\\u003c")
@@ -594,6 +594,7 @@ impl JobRecord {
 struct InnerState {
     running_id: Option<String>,
     jobs: Vec<JobRecord>,
+    input_hashes: HashMap<String, String>,
 }
 
 struct AppState {
@@ -669,6 +670,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<ExitCode, String> {
         inner: Mutex::new(InnerState {
             running_id: None,
             jobs: Vec::new(),
+            input_hashes: HashMap::new(),
         }),
     });
 
@@ -805,6 +807,23 @@ fn route_request(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<AppState
             send_html(stream, PENDING_HTML, &[]);
             return;
         }
+        ("GET", "/app") => {
+            let html = render_workbench_page(state);
+            let cookie_val = format!(
+                "{COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Strict",
+                state.token
+            );
+            send_html(stream, &html, &[("Set-Cookie", &cookie_val)]);
+            return;
+        }
+        ("GET", "/api/history") => {
+            handle_history(stream, state);
+            return;
+        }
+        ("GET", "/api/duplicates") => {
+            handle_duplicates(stream, req, state);
+            return;
+        }
         ("POST", "/api/uploads") => {
             handle_upload(stream, req, state);
             return;
@@ -837,9 +856,22 @@ fn route_request(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<AppState
         _ => {}
     }
 
+    if req.method == "POST" {
+        if let Some(id) = req.raw_path.strip_prefix("/api/jobs/") {
+            if let Some(id) = id.strip_suffix("/reupload") {
+                handle_reupload(stream, id, state);
+                return;
+            }
+        }
+    }
+
     if req.method == "DELETE" {
         if let Some(id) = req.raw_path.strip_prefix("/api/jobs/") {
             handle_delete_job(stream, id, state);
+            return;
+        }
+        if let Some(id) = req.raw_path.strip_prefix("/api/uploads/") {
+            handle_delete_upload(stream, id, state);
             return;
         }
     }
@@ -866,7 +898,7 @@ fn route_request(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<AppState
 
     if matches!(
         req.raw_path.as_str(),
-        "/" | "/api/uploads" | "/api/jobs" | "/watch-pending"
+        "/" | "/app" | "/api/uploads" | "/api/jobs" | "/api/history" | "/api/duplicates" | "/watch-pending"
     ) {
         send_status_json(stream, 405, "该路径不支持此 HTTP 方法");
     } else {
@@ -1386,6 +1418,7 @@ fn run_job_worker(state: Arc<AppState>, job_id: String, opts: ReportOptions) {
     {
         let mut inner = lock_inner(&state);
         if let Some(j) = inner.jobs.iter_mut().find(|j| j.id == job_id) {
+            let display_name = j.filename.clone();
             j.elapsed_ms = Some(elapsed_ms);
             match &result {
                 Ok(o) => {
@@ -1402,6 +1435,7 @@ fn run_job_worker(state: Arc<AppState>, job_id: String, opts: ReportOptions) {
                     j.html_sha256 = o.html_sha256.clone();
                     disk_summary = serde_json::json!({
                         "job_id": job_id,
+                        "filename": display_name,
                         "status": "done",
                         "record_count": o.record_count,
                         "source_id": o.source_id,
@@ -1420,6 +1454,7 @@ fn run_job_worker(state: Arc<AppState>, job_id: String, opts: ReportOptions) {
                     j.error = Some(pe.message.clone());
                     disk_summary = serde_json::json!({
                         "job_id": job_id,
+                        "filename": display_name,
                         "status": "error",
                         "error": pe.message,
                         "code": pe.code,
@@ -1567,6 +1602,65 @@ fn handle_delete_job(stream: &mut TcpStream, id: &str, state: &AppState) {
     }
 }
 
+fn handle_delete_upload(stream: &mut TcpStream, id: &str, state: &AppState) {
+    match delete_upload(state, id) {
+        Ok(()) => send_json(
+            stream,
+            200,
+            "OK",
+            &serde_json::json!({ "upload_id": id, "status": "deleted" }),
+        ),
+        Err((status, message)) => send_status_json(stream, status, message),
+    }
+}
+
+fn handle_reupload(stream: &mut TcpStream, id: &str, state: &AppState) {
+    match prepare_reupload(state, id) {
+        Ok(v) => send_json(stream, 201, "Created", &v),
+        Err((status, message)) => send_status_json(stream, status, message),
+    }
+}
+
+fn handle_history(stream: &mut TcpStream, state: &AppState) {
+    let now = now_millis();
+    let inner = lock_inner(state);
+    let jobs = collect_history(&state.out_dir, &inner, now);
+    let running = inner.running_id.clone();
+    let keep = state.config.keep_cases;
+    let max_upload_mb = state.config.max_upload_bytes / (1024 * 1024);
+    drop(inner);
+    send_json(
+        stream,
+        200,
+        "OK",
+        &serde_json::json!({
+            "running": running,
+            "jobs": jobs,
+            "keep": keep,
+            "max_upload_mb": max_upload_mb,
+        }),
+    );
+}
+
+fn handle_duplicates(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) {
+    let raw = req
+        .query
+        .get("sha256")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        send_status_json(stream, 400, "sha256 需为 64 位十六进制摘要");
+        return;
+    }
+    let matches = find_duplicate_jobs(state, &raw);
+    send_json(
+        stream,
+        200,
+        "OK",
+        &serde_json::json!({ "sha256": raw, "matches": matches }),
+    );
+}
+
 fn handle_job_status(stream: &mut TcpStream, id: &str, state: &AppState) {
     if !is_valid_job_id(id) {
         send_status_json(stream, 404, "无效的任务 ID");
@@ -1617,6 +1711,308 @@ fn handle_job_status(stream: &mut TcpStream, id: &str, state: &AppState) {
         return;
     }
     send_status_json(stream, 404, "未找到该任务（可能已被自动清理）");
+}
+
+fn job_id_timestamp_ms(id: &str) -> u64 {
+    id.split('-')
+        .nth(1)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn main_input_in_job_dir(job_dir: &Path) -> Option<PathBuf> {
+    let rd = fs::read_dir(job_dir.join("input")).ok()?;
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            !(n.starts_with("pm_input") || n.starts_with("kt_input") || n.starts_with("snap_"))
+        })
+        .collect();
+    files.sort();
+    files.into_iter().next()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hex_encode(&hasher.finalize()))
+}
+
+/// 把磁盘上的单个 `job-*` 任务目录还原成与 `JobRecord::to_json` 同形的条目。
+/// 与 macOS 外壳 `JobItem.fromDisk` 保持同一字段口径；`job-result.json` 缺少 `filename`
+/// （旧版本任务）时回退为 input 目录里的主输入文件名。
+fn disk_job_record(out_dir: &Path, id: &str) -> Option<serde_json::Value> {
+    let job_dir = out_dir.join(id);
+    for ancestor in [out_dir, job_dir.as_path()] {
+        let meta = fs::symlink_metadata(ancestor).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return None;
+        }
+    }
+    let result_path = job_dir.join("job-result.json");
+    let html_path = job_dir
+        .join("html")
+        .join(bh_output::HTML_REPORT_FILE);
+    let has_result = result_path.is_file();
+    let has_html = html_path.is_file();
+    if !has_result && !has_html {
+        return None;
+    }
+    let summary: serde_json::Value = if has_result {
+        fs::read(&result_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::Value::Null
+    };
+    let status = summary
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if has_html {
+                "done".to_string()
+            } else {
+                "error".to_string()
+            }
+        });
+    let filename = summary
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            main_input_in_job_dir(&job_dir)
+                .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        })
+        .unwrap_or_else(|| id.to_string());
+    let date_path = if has_html { &html_path } else { &result_path };
+    let date_ms = fs::metadata(date_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let report_url = if has_html {
+        serde_json::json!(format!("/cases/{id}/report.html"))
+    } else {
+        serde_json::Value::Null
+    };
+    let download_url = if has_html {
+        serde_json::json!(format!("/cases/{id}/report.html?download=1"))
+    } else {
+        serde_json::Value::Null
+    };
+    Some(serde_json::json!({
+        "job_id": id,
+        "filename": filename,
+        "status": status,
+        "stage": if status == "done" { "done".to_string() } else { status.clone() },
+        "detail": "",
+        "report_url": report_url,
+        "download_url": download_url,
+        "error": summary.get("error").cloned().unwrap_or(serde_json::Value::Null),
+        "notes": summary.get("notes").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "vendor_warnings": summary.get("vendor_warnings").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "vendor_applied": summary.get("vendor_applied").and_then(|v| v.as_bool()).unwrap_or(false),
+        "record_count": summary.get("record_count").and_then(|v| v.as_u64()).unwrap_or(0),
+        "parse": summary.get("parse").and_then(|v| v.as_str()).unwrap_or(""),
+        "html_sha256": summary.get("html_sha256").and_then(|v| v.as_str()).unwrap_or(""),
+        "elapsed_ms": summary.get("elapsed_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+        "date_ms": date_ms,
+    }))
+}
+
+/// 历史列表 = 磁盘 `job-*` 目录 + 本次会话内存任务（内存条目覆盖同 id 的磁盘条目）。
+fn collect_history(out_dir: &Path, inner: &InnerState, now_ms: u64) -> Vec<serde_json::Value> {
+    let mut items: HashMap<String, (u64, u64, serde_json::Value)> = HashMap::new();
+    if let Ok(rd) = fs::read_dir(out_dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if !is_valid_job_id(&name) {
+                continue;
+            }
+            if let Some(v) = disk_job_record(out_dir, &name) {
+                let ts = job_id_timestamp_ms(&name);
+                let date_ms = v.get("date_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+                items.insert(name, (ts, date_ms, v));
+            }
+        }
+    }
+    for j in &inner.jobs {
+        if !(j.status == "done" || j.status == "running" || j.error.is_some()) {
+            continue;
+        }
+        let mut v = j.to_json(now_ms);
+        v["date_ms"] = serde_json::json!(j.started_ms);
+        let ts = job_id_timestamp_ms(&j.id);
+        items.insert(j.id.clone(), (ts, j.started_ms, v));
+    }
+    let mut list: Vec<(u64, u64, serde_json::Value)> = items.into_values().collect();
+    list.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    list.into_iter().take(100).map(|(_, _, v)| v).collect()
+}
+
+/// 在已完成任务里找主输入文件 SHA256 相同的报告，哈希按 job id 缓存在内存里。
+fn find_duplicate_jobs(state: &AppState, target_sha: &str) -> Vec<serde_json::Value> {
+    let mut hashes = std::mem::take(&mut lock_inner(state).input_hashes);
+    let mut matches: Vec<(u64, u64, serde_json::Value)> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&state.out_dir) {
+        for ent in rd.flatten() {
+            let id = ent.file_name().to_string_lossy().into_owned();
+            if !is_valid_job_id(&id) {
+                continue;
+            }
+            let Some(v) = disk_job_record(&state.out_dir, &id) else {
+                continue;
+            };
+            if v.get("status").and_then(|s| s.as_str()) != Some("done")
+                || v.get("report_url").map(|u| u.is_null()).unwrap_or(true)
+            {
+                continue;
+            }
+            seen.push(id.clone());
+            let hash = match hashes.get(&id) {
+                Some(h) => Some(h.clone()),
+                None => main_input_in_job_dir(&state.out_dir.join(&id))
+                    .and_then(|p| sha256_file_hex(&p))
+                    .inspect(|h| {
+                        hashes.insert(id.clone(), h.clone());
+                    }),
+            };
+            if hash.as_deref() == Some(target_sha) {
+                let ts = job_id_timestamp_ms(&id);
+                let date_ms = v.get("date_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+                matches.push((ts, date_ms, v));
+            }
+        }
+    }
+    hashes.retain(|k, _| seen.iter().any(|s| s == k));
+    lock_inner(state).input_hashes = hashes;
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    matches.into_iter().map(|(_, _, v)| v).collect()
+}
+
+fn delete_upload(state: &AppState, id: &str) -> Result<(), (u16, String)> {
+    if !is_valid_upload_id(id) {
+        return Err((404, "无效的上传 ID".to_string()));
+    }
+    let dir = state.out_dir.join("_uploads").join(id);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err((400, "上传暂存路径不安全，拒绝删除".to_string()));
+            }
+            fs::remove_dir_all(&dir).map_err(|e| (500, format!("删除上传暂存失败：{e}")))?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err((500, format!("无法检查上传目录：{e}"))),
+    }
+    Ok(())
+}
+
+/// 失败任务重试：把任务目录里保留的主输入重新做成一个 upload，供客户端再次提交 `POST /api/jobs`。
+fn prepare_reupload(state: &AppState, id: &str) -> Result<serde_json::Value, (u16, String)> {
+    if !is_valid_job_id(id) {
+        return Err((404, "无效的任务 ID".to_string()));
+    }
+    let job_dir = state.out_dir.join(id);
+    let meta = fs::symlink_metadata(&job_dir)
+        .map_err(|_| (404, "未找到该任务目录（可能已被删除或自动清理）".to_string()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err((400, "任务路径不安全".to_string()));
+    }
+    let main = main_input_in_job_dir(&job_dir)
+        .ok_or_else(|| (404, "该任务缺少可重试的输入文件".to_string()))?;
+    let display = fs::read(job_dir.join("job-result.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| {
+            v.get("filename")
+                .and_then(|f| f.as_str())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            main.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| id.to_string());
+
+    let uploads_root = state.out_dir.join("_uploads");
+    fs::create_dir_all(&uploads_root)
+        .map_err(|e| (500, format!("无法创建上传暂存目录：{e}")))?;
+    let mut upload_id = format!("u{}", random_hex(8));
+    let mut up_dir = uploads_root.join(&upload_id);
+    for _ in 0..3 {
+        if !up_dir.exists() {
+            break;
+        }
+        upload_id = format!("u{}", random_hex(8));
+        up_dir = uploads_root.join(&upload_id);
+    }
+    fs::create_dir(&up_dir).map_err(|e| (500, format!("创建上传暂存目录失败：{e}")))?;
+    let final_path = up_dir.join("payload");
+    let copied: io::Result<(u64, [u8; 32])> = (|| {
+        let mut src = File::open(&main)?;
+        let mut dst = File::create(&final_path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+            size += n as u64;
+        }
+        dst.flush()?;
+        Ok((size, hasher.finalize().into()))
+    })();
+    let (size, digest) = match copied {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&up_dir);
+            return Err((500, format!("复制任务输入文件失败：{e}")));
+        }
+    };
+    let sha_hex = hex_encode(&digest);
+    let meta = serde_json::json!({ "name": display, "size": size, "sha256": sha_hex });
+    let _ = fs::write(
+        up_dir.join("meta.json"),
+        serde_json::to_vec(&meta).unwrap_or_default(),
+    );
+    Ok(serde_json::json!({
+        "upload_id": upload_id,
+        "size": size,
+        "name": display,
+        "sha256": sha_hex,
+    }))
 }
 
 fn handle_report_file(stream: &mut TcpStream, rest: &str, req: &HttpRequest, state: &AppState) {
@@ -1683,6 +2079,15 @@ fn render_upload_page(state: &AppState) -> String {
             "__MAX_MB__",
             &(state.config.max_upload_bytes / (1024 * 1024)).to_string(),
         )
+}
+
+fn render_workbench_page(state: &AppState) -> String {
+    super::serve_workbench::render(
+        &state.token,
+        env!("CARGO_PKG_VERSION"),
+        &state.out_dir.display().to_string(),
+        state.config.max_upload_bytes / (1024 * 1024),
+    )
 }
 
 fn render_watch_page(job_id: &str, state: &AppState) -> String {
@@ -2602,6 +3007,7 @@ mod tests {
             inner: Mutex::new(InnerState {
                 running_id: None,
                 jobs: vec![record(id, "done")],
+                input_hashes: HashMap::new(),
             }),
         };
 
@@ -2650,5 +3056,290 @@ mod tests {
             .file_type()
             .is_symlink());
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn temp_state(tag: &str) -> (AppState, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "bh-{tag}-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let state = AppState {
+            config: ServeConfig::default(),
+            out_dir: root.clone(),
+            token: "test-token".to_string(),
+            local_port: 9999,
+            inner: Mutex::new(InnerState::default()),
+        };
+        (state, root)
+    }
+
+    fn write_disk_job(
+        root: &Path,
+        id: &str,
+        input_name: &str,
+        input_bytes: &[u8],
+        result: Option<serde_json::Value>,
+        html: bool,
+    ) {
+        let dir = root.join(id);
+        fs::create_dir_all(dir.join("input")).unwrap();
+        fs::write(dir.join("input").join(input_name), input_bytes).unwrap();
+        if let Some(r) = result {
+            fs::write(
+                dir.join("job-result.json"),
+                serde_json::to_vec_pretty(&r).unwrap(),
+            )
+            .unwrap();
+        }
+        if html {
+            fs::create_dir_all(dir.join("html")).unwrap();
+            fs::write(
+                dir.join("html").join(bh_output::HTML_REPORT_FILE),
+                b"<!doctype html>",
+            )
+            .unwrap();
+        }
+    }
+
+    fn live_record(id: &str, filename: &str, status: &str) -> JobRecord {
+        JobRecord {
+            id: id.to_string(),
+            filename: filename.to_string(),
+            status: status.to_string(),
+            stage: status.to_string(),
+            detail: String::new(),
+            report_url: (status == "done").then(|| format!("/cases/{id}/report.html")),
+            download_url: None,
+            error: (status == "error").then(|| "failed live".to_string()),
+            notes: Vec::new(),
+            vendor_warnings: Vec::new(),
+            vendor_applied: false,
+            record_count: 0,
+            parse: String::new(),
+            html_sha256: String::new(),
+            started_ms: now_millis(),
+            elapsed_ms: Some(1_000),
+        }
+    }
+
+    #[test]
+    fn history_merges_disk_and_live_jobs() {
+        let (state, root) = temp_state("history-test");
+        let done_id = "job-1766851200000-000101-done";
+        let noname_id = "job-1766851200001-000102-noname";
+        let err_id = "job-1766851200002-000103-err";
+        let empty_id = "job-1766851200003-000104-empty";
+        let live_id = "job-1766851300000-000105-live";
+
+        write_disk_job(
+            &root,
+            done_id,
+            "bugreport-A.zip",
+            b"a",
+            Some(serde_json::json!({
+                "job_id": done_id, "filename": "bugreport-A.zip", "status": "done",
+                "record_count": 12, "elapsed_ms": 3456, "html_sha256": "abc"
+            })),
+            true,
+        );
+        write_disk_job(
+            &root,
+            noname_id,
+            "bugreport-noname.txt",
+            b"n",
+            Some(serde_json::json!({ "job_id": noname_id, "status": "done" })),
+            true,
+        );
+        // 无 html 且带旧式错误结果的目录：显示为失败，无 report_url
+        write_disk_job(
+            &root,
+            err_id,
+            "bugreport-err.zip",
+            b"e",
+            Some(serde_json::json!({
+                "job_id": err_id, "filename": "bugreport-err.zip", "status": "error", "error": "boom"
+            })),
+            false,
+        );
+        fs::create_dir_all(root.join(empty_id)).unwrap();
+        fs::create_dir_all(root.join("other-dir")).unwrap();
+
+        {
+            let mut inner = lock_inner(&state);
+            inner.jobs.push(live_record(live_id, "live.zip", "running"));
+            // 内存条目覆盖同 id 的磁盘条目
+            let mut done_live = live_record(done_id, "bugreport-A.zip", "done");
+            done_live.record_count = 99;
+            inner.jobs.push(done_live);
+        }
+
+        let history = collect_history(&root, &lock_inner(&state), now_millis());
+        let ids: Vec<&str> = history
+            .iter()
+            .filter_map(|v| v["job_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec![live_id, err_id, noname_id, done_id]);
+
+        let by_id = |id: &str| {
+            history
+                .iter()
+                .find(|v| v["job_id"].as_str() == Some(id))
+                .unwrap()
+                .clone()
+        };
+        let done = by_id(done_id);
+        assert_eq!(done["record_count"].as_u64(), Some(99), "live record wins");
+        assert_eq!(done["filename"].as_str(), Some("bugreport-A.zip"));
+        let noname = by_id(noname_id);
+        assert_eq!(noname["filename"].as_str(), Some("bugreport-noname.txt"));
+        assert_eq!(
+            noname["report_url"].as_str(),
+            Some(format!("/cases/{noname_id}/report.html").as_str())
+        );
+        let err = by_id(err_id);
+        assert_eq!(err["status"].as_str(), Some("error"));
+        assert_eq!(err["error"].as_str(), Some("boom"));
+        assert!(err["report_url"].is_null());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn duplicates_match_completed_inputs_and_cache_hashes() {
+        let (state, root) = temp_state("dup-test");
+        let hello_sha = sha256_file_hex_bytes(b"hello bugreport");
+        let ok_id = "job-1766851200000-000201-match";
+        let other_id = "job-1766851200001-000202-other";
+        let err_id = "job-1766851200002-000203-err";
+        write_disk_job(
+            &root,
+            ok_id,
+            "bugreport-match.zip",
+            b"hello bugreport",
+            Some(serde_json::json!({ "job_id": ok_id, "filename": "bugreport-match.zip", "status": "done", "record_count": 3 })),
+            true,
+        );
+        write_disk_job(
+            &root,
+            other_id,
+            "bugreport-other.zip",
+            b"something else",
+            Some(serde_json::json!({ "job_id": other_id, "filename": "bugreport-other.zip", "status": "done" })),
+            true,
+        );
+        // 同内容但失败的任务不算重复
+        write_disk_job(
+            &root,
+            err_id,
+            "bugreport-err.zip",
+            b"hello bugreport",
+            Some(serde_json::json!({ "job_id": err_id, "filename": "bugreport-err.zip", "status": "error", "error": "boom" })),
+            false,
+        );
+
+        let matches = find_duplicate_jobs(&state, &hello_sha);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["job_id"].as_str(), Some(ok_id));
+        assert_eq!(
+            matches[0]["report_url"].as_str(),
+            Some(format!("/cases/{ok_id}/report.html").as_str())
+        );
+        let cached = lock_inner(&state).input_hashes.clone();
+        assert_eq!(cached.get(ok_id).map(String::as_str), Some(hello_sha.as_str()));
+        assert!(!cached.contains_key(err_id));
+
+        // 命中缓存后结果一致
+        let again = find_duplicate_jobs(&state, &hello_sha);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0]["job_id"].as_str(), Some(ok_id));
+        assert!(find_duplicate_jobs(&state, &"0".repeat(64)).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn sha256_file_hex_bytes(bytes: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        hex_encode(&h.finalize())
+    }
+
+    #[test]
+    fn reupload_and_delete_upload_roundtrip() {
+        let (state, root) = temp_state("reupload-test");
+        let failed_id = "job-1766851200000-000301-fail";
+        write_disk_job(
+            &root,
+            failed_id,
+            "bugreport-NOH.zip",
+            b"failed input bytes",
+            Some(serde_json::json!({
+                "job_id": failed_id, "filename": "bugreport-NOH.zip", "status": "error", "error": "boom"
+            })),
+            false,
+        );
+
+        let prep = prepare_reupload(&state, failed_id).unwrap();
+        let upload_id = prep["upload_id"].as_str().unwrap().to_string();
+        assert!(is_valid_upload_id(&upload_id));
+        assert_eq!(prep["name"].as_str(), Some("bugreport-NOH.zip"));
+        assert_eq!(prep["size"].as_u64(), Some(18));
+        assert_eq!(
+            prep["sha256"].as_str(),
+            Some(sha256_file_hex_bytes(b"failed input bytes").as_str())
+        );
+        assert_eq!(
+            fs::read(upload_payload_path(&state, &upload_id).unwrap()).unwrap(),
+            b"failed input bytes"
+        );
+        assert_eq!(upload_display_name(&state, &upload_id), "bugreport-NOH.zip");
+        // 原任务输入仍在
+        assert!(root.join(failed_id).join("input").join("bugreport-NOH.zip").is_file());
+
+        delete_upload(&state, &upload_id).unwrap();
+        assert!(upload_payload_path(&state, &upload_id).is_none());
+        assert!(!root.join("_uploads").join(&upload_id).exists());
+        // 已删除的上传再次删除保持幂等
+        delete_upload(&state, &upload_id).unwrap();
+        assert_eq!(delete_upload(&state, "../u0123456789abcdef").unwrap_err().0, 404);
+        assert_eq!(prepare_reupload(&state, "job-1766851200000-000302-missing").unwrap_err().0, 404);
+        assert_eq!(prepare_reupload(&state, "../job-1-2").unwrap_err().0, 404);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workbench_page_has_shell_views_and_expected_endpoints() {
+        let h = crate::serve_workbench::WORKBENCH_HTML;
+        for id in [
+            "id=\"sidebar\"",
+            "id=\"job-list\"",
+            "id=\"new-analysis\"",
+            "id=\"dropzone\"",
+            "id=\"vendor-input\"",
+            "id=\"start-btn\"",
+            "id=\"view-home\"",
+            "id=\"view-progress\"",
+            "id=\"view-report\"",
+            "id=\"report-frame\"",
+            "id=\"progress-retry\"",
+            "id=\"modal-backdrop\"",
+            "id=\"ctx-menu\"",
+        ] {
+            assert!(h.contains(id), "workbench page missing {id}");
+        }
+        for endpoint in ["/api/history", "/api/duplicates", "/reupload", "/api/uploads/", "/api/jobs"] {
+            assert!(h.contains(endpoint), "workbench page missing endpoint {endpoint}");
+        }
+        assert!(h.contains("id=\"lang-toggle\"") && h.contains("langToggle"));
+        assert!(!h.contains("<script src=") && !h.contains("http://") && !h.contains("https://"));
+        for banned in ["小米", "华为", "cheetah", "charge_logger", "madrid", "NOH", "MCA"] {
+            assert!(
+                !h.contains(banned),
+                "workbench copy must not bind specific vendor/device tokens: {banned}"
+            );
+        }
+        let rendered = crate::serve_workbench::render("tok123", "0.2.3", r"D:\reports", 8192);
+        assert!(rendered.contains("\"tok123\""));
+        assert!(rendered.contains("const MAX_MB = 8192;"));
+        assert!(rendered.contains(r#""D:\\reports""#));
     }
 }

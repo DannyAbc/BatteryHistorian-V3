@@ -19,6 +19,7 @@
 mod bh_report_feed;
 mod pipeline;
 mod serve;
+mod serve_workbench;
 
 use crate::pipeline::cmd_report;
 use crate::serve::cmd_serve;
