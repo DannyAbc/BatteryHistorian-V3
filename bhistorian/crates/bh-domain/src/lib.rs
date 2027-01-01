@@ -10,6 +10,7 @@
 
 pub mod entity;
 pub mod ids;
+pub mod jobtag;
 pub mod order;
 pub mod quality;
 pub mod scope;
@@ -17,6 +18,7 @@ pub mod time;
 pub mod units;
 
 pub use entity::{EntityKey, EntityKind, EntityRef, PackageName, UserId};
+pub use jobtag::is_job_component_or_tag;
 pub use ids::{RecordId, RecordKind, SourceId};
 pub use order::CanonicalOrderKey;
 pub use quality::{DataNature, EvidenceStrength, ParseQuality, Quality, ReasonCode};

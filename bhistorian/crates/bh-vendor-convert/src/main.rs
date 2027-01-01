@@ -1,13 +1,17 @@
 //! `bh-vendor-convert`：契约外参考转换器的命令行入口（07 §8）。
 //!
 //! ```text
-//! bh-vendor-convert probe   <input>
+//! bh-vendor-convert probe   <input> [--max-uncompressed-mb <N>]
 //! bh-vendor-convert convert <input> --out <sidecar.json> --report <report.json>
 //!                           --sample-origin <id> [--timezone <IANA>] [--collected-at <UTC>]
+//!                           [--max-uncompressed-mb <N>]
 //! ```
 //!
 //! `<input>`：bugreport zip、`charge_logger.tar` 或解包目录。
-//! 退出码：0 成功或未发现格式族；2 用法/IO/缺参数/超限；3 发现格式族但无可解码数据；
+//! `--max-uncompressed-mb`：目标 section 读取总预算（MiB，1..=8192，默认 8192），
+//! 只计实际读取的目标成员字节；CSV 主 section 优先读取，超预算不拒绝，
+//! 被跳过的成员与超预算情况显式记入报告。
+//! 退出码：0 成功或未发现格式族；2 用法/IO/缺参数/超硬上限；3 发现格式族但无可解码数据；
 //! 4 契约自检失败。stdout 只输出 JSON，人可读消息走 stderr。
 
 use std::path::{Path, PathBuf};
@@ -16,7 +20,9 @@ use bh_vendor_convert::assembler::{assemble, ProvenanceSpec};
 use bh_vendor_convert::clock::Zone;
 use bh_vendor_convert::error::ConvertError;
 use bh_vendor_convert::exit_code;
-use bh_vendor_convert::input::load_input;
+use bh_vendor_convert::input::{
+    load_input_with_budget, LoadBudget, MAX_UNCOMPRESSED_MB_CEILING,
+};
 use bh_vendor_convert::registry::{decoders, probe_all};
 use bh_vendor_convert::report::{
     write_json, Assumptions, ConvertReport, FamilyReport, InputReport, ProbeOutput, SidecarReport,
@@ -24,7 +30,7 @@ use bh_vendor_convert::report::{
 };
 use bh_vendor_convert::CONVERTER_VERSION;
 
-const USAGE: &str = "用法:\n  bh-vendor-convert probe <input>\n  bh-vendor-convert convert <input> --out <sidecar.json> --report <report.json> --sample-origin <id> [--timezone <IANA>] [--collected-at <YYYY-MM-DDTHH:MM:SSZ>]\n\n<input>: bugreport zip、charge_logger.tar 或解包目录";
+const USAGE: &str = "用法:\n  bh-vendor-convert probe <input> [--max-uncompressed-mb <N>]\n  bh-vendor-convert convert <input> --out <sidecar.json> --report <report.json> --sample-origin <id> [--timezone <IANA>] [--collected-at <YYYY-MM-DDTHH:MM:SSZ>] [--max-uncompressed-mb <N>]\n\n<input>: bugreport zip、charge_logger.tar 或解包目录\n--max-uncompressed-mb <N>: 目标 section 读取总预算（MiB，1..=8192，默认 8192）。只计实际读取的目标成员（charge_logger_a*.csv、charge_log_*.log / mca_log_*.log、MIUI power 资产及嵌套 zip 内目标成员）字节；无关大成员直接跳过不计预算。CSV 主 section 始终优先读取，超预算不拒绝装载：预算不足的非 CSV 目标成员被跳过并记入报告 truncated/warnings；sidecar 超过 8 MiB 时按时间桶降采样并以 PARTIAL_DATA 标记。单成员/容器防爆硬上限不变。";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -133,9 +139,23 @@ fn to_json<T: serde::Serialize>(value: &T) -> Result<String, ConvertError> {
         .map_err(|e| ConvertError::self_check(format!("JSON 序列化失败: {e}")))
 }
 
+/// `--max-uncompressed-mb`：目标 section 读取总预算（MiB），命名与取值范围同 bhistorian 主 CLI。
+fn budget_from_opts(opts: &Options) -> Result<LoadBudget, ConvertError> {
+    let Some(value) = opts.flag("max-uncompressed-mb") else {
+        return Ok(LoadBudget::default());
+    };
+    let mb: u64 = value.parse().ok().filter(|mb| (1..=MAX_UNCOMPRESSED_MB_CEILING).contains(mb)).ok_or_else(|| {
+        usage(format!(
+            "--max-uncompressed-mb 需要 1..={MAX_UNCOMPRESSED_MB_CEILING} 的整数，收到 {value:?}"
+        ))
+    })?;
+    Ok(LoadBudget::from_uncompressed_mb(mb))
+}
+
 fn cmd_probe(args: &[String]) -> Result<i32, ConvertError> {
-    let opts = parse_options(args, &[])?;
-    let bundle = load_input(Path::new(opts.input()?))?;
+    let opts = parse_options(args, &["max-uncompressed-mb"])?;
+    let budget = budget_from_opts(&opts)?;
+    let bundle = load_input_with_budget(Path::new(opts.input()?), budget)?;
     let hits = probe_all(&bundle);
     let out = ProbeOutput {
         format: PROBE_FORMAT,
@@ -196,8 +216,16 @@ fn on_decode_error(
 fn cmd_convert(args: &[String]) -> Result<i32, ConvertError> {
     let opts = parse_options(
         args,
-        &["out", "report", "timezone", "sample-origin", "collected-at"],
+        &[
+            "out",
+            "report",
+            "timezone",
+            "sample-origin",
+            "collected-at",
+            "max-uncompressed-mb",
+        ],
     )?;
+    let budget = budget_from_opts(&opts)?;
     let input = opts.input()?;
     let out_path = PathBuf::from(opts.flag_required("out")?);
     let report_path = PathBuf::from(opts.flag_required("report")?);
@@ -209,7 +237,7 @@ fn cmd_convert(args: &[String]) -> Result<i32, ConvertError> {
         validate_collected_at(c)?;
     }
     let zone = opts.flag("timezone").map(Zone::parse).transpose()?;
-    let bundle = load_input(Path::new(input))?;
+    let bundle = load_input_with_budget(Path::new(input), budget)?;
     let hits = probe_all(&bundle);
     if hits.is_empty() {
         let out = ProbeOutput {
@@ -289,9 +317,23 @@ fn cmd_convert(args: &[String]) -> Result<i32, ConvertError> {
         .iter()
         .map(|m| format!("series {m} 无样本，已丢弃"))
         .collect();
+    for t in &bundle.truncated {
+        extra_warnings.push(format!(
+            "成员 {}（声明 {} 字节）因超出目标 section 预算 {} 字节被跳过，未参与解码",
+            t.name, t.declared_bytes, bundle.budget.max_section_bytes
+        ));
+    }
+    if bundle.over_budget() {
+        extra_warnings.push(format!(
+            "目标 section 读取字节 {} 超过预算 {}（CSV 主 section 优先读取，未拒绝）",
+            bundle.total_bytes, bundle.budget.max_section_bytes
+        ));
+    }
     if assembled.sampled {
-        extra_warnings
-            .push("sidecar 超过 8 MiB 预算，已执行时间桶降采样并以 PARTIAL_DATA 标记".to_string());
+        extra_warnings.push(format!(
+            "sidecar 超过 {} 字节预算，已执行时间桶降采样并以 PARTIAL_DATA 标记",
+            bh_vendor::VENDOR_MAX_FILE_BYTES
+        ));
     }
     let report = ConvertReport::success(
         &bundle,

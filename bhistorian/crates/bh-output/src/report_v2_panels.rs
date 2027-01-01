@@ -20,7 +20,8 @@ use crate::power_insights::{DrainWindowView, SnapshotWindowView};
 use crate::report::html_escape as esc;
 use crate::svg_charts::{
     bullet_threshold_svg, color_at, drain_windows_overview_svg, hbar_svg, hbar_svg_scaled,
-    stacked_hbar_svg, DrainOverviewItem, HBarItem, StackSeg,
+    line_chart_svg_opts, stacked_hbar_svg, DrainOverviewItem, GapSpan, HBarItem, LineChartOpts,
+    LineSeries, StackSeg,
 };
 
 pub(crate) struct PanelsCtx<'a> {
@@ -444,7 +445,10 @@ pub(crate) fn timeline_calibration_panel(c: &PanelsCtx<'_>, hidden: bool) -> Str
     let hidden_attr = if hidden { " hidden" } else { "" };
     let mut h = format!(
         "<div class=\"pv2-root pv2-tl-calibration\" id=\"pv2-timeline-calibration\"{hidden_attr}><div class=\"pv2-card\"><h2>{}</h2><p class=\"pv2-note\">{}</p>",
-        tl_text("Timeline 指标口径与校准", "Timeline metric semantics & calibration"),
+        tl_text(
+            "Timeline 指标口径与校准",
+            "Timeline metric semantics & calibration"
+        ),
         tl_text(
             "上方 matrix 是按时间排列的指标泳道。此面板只解释并重新汇总报告已有的原始区间，不修改 Timeline 图形或数据。",
             "The matrix above is a set of time-based metric lanes. This panel explains and re-aggregates the report's existing source intervals without changing Timeline graphics or data."
@@ -547,26 +551,264 @@ pub(crate) fn timeline_calibration_panel(c: &PanelsCtx<'_>, hidden: bool) -> Str
                 tl_text("校准后范围", "Calibrated range")
             ));
         }
+
+        // UI-6：时间轴锁泳道与规则/checkin 同源口径外置面板（共享同一封存 HistoryLockFacts；
+        // 不改 Timeline 冻结 matrix 内部字节，仅在此处显式并列解释三种不同口径）。
+        let lf = &c.power.lock_facts;
+        let w_closed_n = lf
+            .global_flag_intervals
+            .iter()
+            .filter(|iv| !iv.censored)
+            .count();
+        let w_total_text = format_duration_ms(lf.global_flag_non_censored_total_ms());
+        let ewl_closed_n = lf.ewl_closed_intervals.len();
+        let apportioned_text = lf
+            .checkin_apportioned_total_msec
+            .map(|v| format_duration_ms(v.round() as i64))
+            .unwrap_or_else(|| "—".to_string());
+        let actual_total_text = lf
+            .checkin_actual_total_msec
+            .map(format_duration_ms)
+            .unwrap_or_else(|| "—".to_string());
+        let ewl_state_zh = match lf.ewl_consistency_error() {
+            None => "一致（通过预检）".to_string(),
+            Some(d) => format!("不一致：{d}"),
+        };
+        let ewl_state_en = match lf.ewl_consistency_error() {
+            None => "Consistent (preflight passed)".to_string(),
+            Some(d) => format!("Inconsistent: {d}"),
+        };
+        let rule_status = c
+            .history_findings
+            .map(|hf| {
+                let mut parts: Vec<String> = hf
+                    .skipped
+                    .iter()
+                    .filter(|s| s.rule_id == "B-KWL-SESSION" || s.rule_id == "B-DOZE-INTRUSION")
+                    .map(|s| format!("{}={}", s.rule_id, s.reason_code))
+                    .collect();
+                parts.sort();
+                parts.join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                "B-KWL-SESSION / B-DOZE-INTRUSION lock findings not emitted".to_string()
+            });
+
+        h.push_str(&format!(
+            "<div class=\"pv2-card\" id=\"pv2-tl-lock-ssot\"><h3>{}</h3><p class=\"pv2-sub-note\">{}</p><div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\" id=\"pv2-tl-lock-ssot-table\"><thead><tr><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
+            tl_text("唤醒锁泳道、规则与 checkin 同源口径（SSOT）", "Wakelock lanes, rules & checkin shared-source semantics (SSOT)"),
+            tl_text(
+                "下方 Timeline 内嵌 matrix 的锁泳道来自继承的 BH CSV 状态机（冻结图形不改）；本表、B2 规则与 Power 锁卡片统一从同一封存 HistoryLockFacts 与 canonical app.wakelock 读取。不同口径数值不要求相等，差异原因逐行列明。",
+                "The embedded Timeline matrix lanes come from the inherited BH CSV state machine (frozen graphics unchanged). This table, B2 rules and Power lock cards read the same sealed HistoryLockFacts and canonical app.wakelock. Different metrics need not be equal; reasons are listed per row."
+            ),
+            tl_text("口径 / 事实源", "Metric / fact source"),
+            tl_text("本报告值", "Value"),
+            tl_text("语义与差异原因", "Semantics & why numbers differ")
+        ));
+        let ssot_rows = [
+            (
+                tl_text(
+                    "history w 全局位闭合区间（系统级）",
+                    "history w global-flag closed intervals (system-wide)",
+                ),
+                tl_text(
+                    &format!("{w_closed_n} 段 · 非删失合计 {w_total_text}"),
+                    &format!("{w_closed_n} intervals · non-censored total {w_total_text}"),
+                ),
+                tl_text(
+                    "w 是 mWakeLockNesting>0 的系统布尔位；裸 w= 为 tag 观察不重置起点；未闭合不外推窗末。全局位时长合并了并发/嵌套持锁，不等于各锁时长之和。",
+                    "w is the mWakeLockNesting>0 global flag. Bare w= is tag observation, not a new acquire; unclosed sessions are never projected to window end. Global held time merges concurrent locks and is not the sum of per-lock times.",
+                ),
+            ),
+            (
+                tl_text(
+                    "Power Top5 / 应用榜 tag 观察分段",
+                    "Power Top5 / app tag-observation segments",
+                ),
+                tl_text(
+                    &format!("{} 段（分段累计非独占）", lf.window_tag_segments.len()),
+                    &format!("{} segments (non-exclusive)", lf.window_tag_segments.len()),
+                ),
+                tl_text(
+                    "供 Power 窗内 Top5 与应用榜观察使用的 tag 分段重叠累计（非独占单锁持有），所以与 w 全局位总时长、checkin 累计总时长口径不同。",
+                    "Tag-segment window overlap used by Power Top5/app cards for observation only (not exclusive per-lock holds), hence differs from global flag total and checkin cumulative totals.",
+                ),
+            ),
+            (
+                tl_text(
+                    "Ewl 显式 +/- 闭合锁会话（规则候选源）",
+                    "Ewl explicit +/- closed lock sessions (rule candidates)",
+                ),
+                tl_text(
+                    &format!(
+                        "{ewl_closed_n} 段 · 起始快照 {snap} · 未闭合排除 {unc} · 边界截断排除 {bc}",
+                        snap = lf.ewl_snapshot_count,
+                        unc = lf.ewl_unclosed_acquire_count,
+                        bc = lf.ewl_boundary_censored_count,
+                    ),
+                    &format!(
+                        "{ewl_closed_n} closed · {snap} start snapshots · {unc} unclosed excluded · {bc} boundary-censored",
+                        snap = lf.ewl_snapshot_count,
+                        unc = lf.ewl_unclosed_acquire_count,
+                        bc = lf.ewl_boundary_censored_count,
+                    ),
+                ),
+                tl_text(
+                    &format!(
+                        "按事件时刻解析的 uid+锁名配对（非 pool_idx）；裸 Ewl= 是起点未知的活动快照，不当时刻 acquire。流一致性：{ewl_state_zh}"
+                    ),
+                    &format!(
+                        "Paired by uid+lock name resolved at event time (not pool_idx). Bare Ewl= is an active snapshot with unknown start, not an acquire. Stream state: {ewl_state_en}"
+                    ),
+                ),
+            ),
+            (
+                tl_text(
+                    "checkin Σ app.wakelock.partial_time_msec（分摊口径）",
+                    "checkin Σ app.wakelock.partial_time_msec (apportioned)",
+                ),
+                tl_text(&apportioned_text, &apportioned_text),
+                tl_text(
+                    "pooled/apportioned 分摊总时长（对应 Userspace Wakelock Time 口径），since-reset 累计，不等于实际独占墙钟时长。",
+                    "Pooled/apportioned total time (the Userspace Wakelock Time metric), cumulative since reset, not actual exclusive wall-clock hold time.",
+                ),
+            ),
+            (
+                tl_text(
+                    "checkin Σ 可信 app.wakelock.partial_total_duration_msec（非分摊口径）",
+                    "checkin Σ valid app.wakelock.partial_total_duration_msec (actual non-pooled)",
+                ),
+                tl_text(&actual_total_text, &actual_total_text),
+                tl_text(
+                    "仅累计 >0 且 ≥ partial_max_duration_msec 的可信非分摊行（0/-1 常为未跟踪占位）；与非分摊单次最长 partial_max_duration_msec 配套解读。",
+                    "Sums only plausible actual-total rows (>0 and >= partial_max_duration_msec); 0/-1 are often untracked placeholders. Read together with non-pooled partial_max_duration_msec.",
+                ),
+            ),
+        ];
+        for (src, val, note) in ssot_rows {
+            h.push_str(&format!(
+                "<tr><td>{src}</td><td>{val}</td><td>{note}</td></tr>"
+            ));
+        }
+        h.push_str(&format!(
+            "</tbody></table></div><p class=\"pv2-note\" id=\"pv2-tl-lock-rule-status\">{}</p></div>",
+            tl_text(
+                &format!("B2 锁区间规则当前输出状态（跳过原因码）：{rule_status}。长锁权威依据为 checkin Userspace Wakelocks 表 / app.wakelock.partial_max_duration_msec，而非未对账的 history 区间重建。"),
+                &format!("B2 lock rule status (skip reason codes): {rule_status}. Authoritative long-lock evidence is the checkin Userspace Wakelocks table / app.wakelock.partial_max_duration_msec, not unreconciled history interval reconstruction.")
+            )
+        ));
     }
 
     let definitions = [
-        ("Screen", "S", "亮屏状态 true/false；与亮度档位独立记录。", "Screen on/off state; recorded independently from brightness."),
-        ("Brightness", "Sb", "0–4 档位：dark / dim / medium / light / bright；不是百分比。", "Buckets 0–4: dark / dim / medium / light / bright; not a percentage."),
-        ("Doze", "di", "off=未启用，light=浅度休眠，full=深度休眠（AOSP DEVICE_IDLE_MODE_DEEP），???=未知。", "off=inactive, light=light idle, full=deep idle (AOSP DEVICE_IDLE_MODE_DEEP), ???=unknown."),
-        ("Battery Level", "Bl", "剩余电量百分比（%）。", "Remaining battery level in percent (%)."),
-        ("Temperature", "Bt", "原始单位为 0.1°C；显示值为原值 ÷10，例如 350=35.0°C。", "Raw unit is 0.1°C; display divides by 10, e.g. 350=35.0°C."),
-        ("Voltage", "Bv", "原始与泳道单位均为 mV；1000 mV=1 V。", "Raw and lane values are mV; 1000 mV=1 V."),
-        ("Coulomb charge", "Bcc", "库仑计剩余电量读数，单位 mAh，不是本区间耗电量。", "Coulomb-counter remaining-charge reading in mAh, not energy consumed during an interval."),
-        ("Plug / Plugged", "Bp / BP", "Bp：n/a/u/w=无/交流/USB/无线；BP：是否外接供电。", "Bp: n/a/u/w=none/AC/USB/wireless; BP: external-power connected or not."),
-        ("Charging status / Charging on", "Bs / ch", "Bs：?=未知、n=未充电、d=放电、c=充电、f=已满；ch 为充电开关状态。", "Bs: ?=unknown, n=not charging, d=discharging, c=charging, f=full; ch is the charging state flag."),
-        ("Mobile / Wifi signal strength", "Pss / Wss", "0–4 等级：none / poor / moderate / good / great；不是 dBm，0=none 不是数值缺失。", "Levels 0–4: none / poor / moderate / good / great; not dBm, and 0=none is not missing data."),
-        ("Mobile network type", "Pcn", "移动网络类型文本（如 nr、oos、lte），不是信号强度。", "Mobile network type text (e.g. nr, oos, lte), not signal strength."),
-        ("Network connectivity", "Ecn", "网络接口类型及连接状态（如 TYPE_WIFI / CONNECTED）。", "Network interface type and connection state (e.g. TYPE_WIFI / CONNECTED)."),
-        ("Wifi supplicant", "Wsp", "Wi-Fi 协商状态机，如 compl=COMPLETED、ascing=ASSOCIATING。", "Wi-Fi supplicant state machine, e.g. compl=COMPLETED, ascing=ASSOCIATING."),
-        ("CPU running", "r", "CPU 处于运行状态的覆盖区间；色块不是时长数值。", "Coverage intervals while the CPU is running; bars are not numeric durations."),
-        ("Wakelock / Job / Sync / Top app", "w / Ejb / Esy / Etp", "按名称或 UID 的服务/实体活动区间；标签不是数值。", "Named service/entity activity intervals by name or UID; labels are not numeric values."),
-        ("GPS / Sensor / Audio / Camera / Video", "g / s / a / ca / v", "布尔活动状态；仅 On 区间着色，空白为 Off 或无覆盖。", "Boolean activity states; On intervals are colored, blank means Off or no coverage."),
-        ("Health", "Bh", "电池健康枚举：g=good、h=overheat、d=dead、v=over-voltage、c=cold、f=failure、?=unknown。", "Battery health enum: g=good, h=overheat, d=dead, v=over-voltage, c=cold, f=failure, ?=unknown."),
+        (
+            "Screen",
+            "S",
+            "亮屏状态 true/false；与亮度档位独立记录。",
+            "Screen on/off state; recorded independently from brightness.",
+        ),
+        (
+            "Brightness",
+            "Sb",
+            "0–4 档位：dark / dim / medium / light / bright；不是百分比。",
+            "Buckets 0–4: dark / dim / medium / light / bright; not a percentage.",
+        ),
+        (
+            "Doze",
+            "di",
+            "off=未启用，light=浅度休眠，full=深度休眠（AOSP DEVICE_IDLE_MODE_DEEP），???=未知。",
+            "off=inactive, light=light idle, full=deep idle (AOSP DEVICE_IDLE_MODE_DEEP), ???=unknown.",
+        ),
+        (
+            "Battery Level",
+            "Bl",
+            "剩余电量百分比（%）。",
+            "Remaining battery level in percent (%).",
+        ),
+        (
+            "Temperature",
+            "Bt",
+            "原始单位为 0.1°C；显示值为原值 ÷10，例如 350=35.0°C。",
+            "Raw unit is 0.1°C; display divides by 10, e.g. 350=35.0°C.",
+        ),
+        (
+            "Voltage",
+            "Bv",
+            "原始与泳道单位均为 mV；1000 mV=1 V。",
+            "Raw and lane values are mV; 1000 mV=1 V.",
+        ),
+        (
+            "Coulomb charge",
+            "Bcc",
+            "库仑计剩余电量读数，单位 mAh，不是本区间耗电量。",
+            "Coulomb-counter remaining-charge reading in mAh, not energy consumed during an interval.",
+        ),
+        (
+            "Plug / Plugged",
+            "Bp / BP",
+            "Bp：n/a/u/w=无/交流/USB/无线；BP：是否外接供电。",
+            "Bp: n/a/u/w=none/AC/USB/wireless; BP: external-power connected or not.",
+        ),
+        (
+            "Charging status / Charging on",
+            "Bs / ch",
+            "Bs：?=未知、n=未充电、d=放电、c=充电、f=已满；ch 为充电开关状态。",
+            "Bs: ?=unknown, n=not charging, d=discharging, c=charging, f=full; ch is the charging state flag.",
+        ),
+        (
+            "Mobile / Wifi signal strength",
+            "Pss / Wss",
+            "0–4 等级：none / poor / moderate / good / great；不是 dBm，0=none 不是数值缺失。",
+            "Levels 0–4: none / poor / moderate / good / great; not dBm, and 0=none is not missing data.",
+        ),
+        (
+            "Mobile network type",
+            "Pcn",
+            "移动网络类型文本（如 nr、oos、lte），不是信号强度。",
+            "Mobile network type text (e.g. nr, oos, lte), not signal strength.",
+        ),
+        (
+            "Network connectivity",
+            "Ecn",
+            "网络接口类型及连接状态（如 TYPE_WIFI / CONNECTED）。",
+            "Network interface type and connection state (e.g. TYPE_WIFI / CONNECTED).",
+        ),
+        (
+            "Wifi supplicant",
+            "Wsp",
+            "Wi-Fi 协商状态机，如 compl=COMPLETED、ascing=ASSOCIATING。",
+            "Wi-Fi supplicant state machine, e.g. compl=COMPLETED, ascing=ASSOCIATING.",
+        ),
+        (
+            "CPU running",
+            "r",
+            "CPU 处于运行状态的覆盖区间；色块不是时长数值。",
+            "Coverage intervals while the CPU is running; bars are not numeric durations.",
+        ),
+        (
+            "Wakelock global flag (w)",
+            "w",
+            "系统全局 partial wakelock 嵌套计数 >0 布尔位；分段上的 tag 是观察标签而非独占持锁区间，裸 w= 不是新 acquire。",
+            "Global partial-wakelock nesting>0 boolean flag; lane tag is an observation label, not an exclusive per-lock hold interval, and bare w= is not a new acquire.",
+        ),
+        (
+            "Wakelock_in (Ewl) / Job / Sync / Top app",
+            "Ewl / Ejb / Esy / Etp",
+            "Ewl 为事件追踪器（裸值为起始快照，+/- 仅 mRecordAllHistory 开启时有）；Job/Sync/Top 为按名称或 UID 活动区间；标签非数值。",
+            "Ewl is an event tracker (bare values are start snapshots; +/- only when mRecordAllHistory is enabled); Job/Sync/Top are named/UID activity intervals; labels are not numeric.",
+        ),
+        (
+            "GPS / Sensor / Audio / Camera / Video",
+            "g / s / a / ca / v",
+            "布尔活动状态；仅 On 区间着色，空白为 Off 或无覆盖。",
+            "Boolean activity states; On intervals are colored, blank means Off or no coverage.",
+        ),
+        (
+            "Health",
+            "Bh",
+            "电池健康枚举：g=good、h=overheat、d=dead、v=over-voltage、c=cold、f=failure、?=unknown。",
+            "Battery health enum: g=good, h=overheat, d=dead, v=over-voltage, c=cold, f=failure, ?=unknown.",
+        ),
     ];
     h.push_str(&format!(
         "<details class=\"pv2-details\"><summary>{}</summary><div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\" id=\"pv2-tl-metric-definitions\"><thead><tr><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
@@ -774,6 +1016,710 @@ fn stat_window_text(c: &PanelsCtx<'_>, tf: &TimeFormatter) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// 经典 BH 汇总表（UI-8：一级 Summary 复用 Timeline 经典面板同源 BhReportData）
+// ---------------------------------------------------------------------------
+
+/// 渲染单张经典 BhTable：原生 table + pv2 样式，全部单元格 escape，内部不带 id。
+fn classic_bh_table_html(t: &crate::bh_report_model::BhTable, annotate: bool) -> String {
+    let mut h = String::from("<div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr>");
+    for hd in &t.headers {
+        h.push_str(&format!("<th>{}</th>", esc(hd)));
+    }
+    h.push_str("</tr></thead><tbody>");
+    for r in &t.rows {
+        h.push_str("<tr>");
+        for (i, cell) in r.cells.iter().enumerate() {
+            let text = if annotate && i == 0 {
+                classic_bh_metric_label(cell)
+            } else {
+                cell.clone()
+            };
+            h.push_str(&format!("<td>{}</td>", esc(&text)));
+        }
+        h.push_str("</tr>");
+    }
+    h.push_str("</tbody></table></div>");
+    h
+}
+
+/// UI-5：易误读行 label 在本渲染层补口径（不改上游冻结数据源 bh_system_stats）。
+fn classic_bh_metric_label(label: &str) -> String {
+    match label {
+        "Screen Off Uptime" => {
+            "Screen Off Uptime（灭屏期间 CPU 清醒时长，非灭屏总时长）".to_string()
+        }
+        _ => label.to_string(),
+    }
+}
+
+fn classic_bh_section_rows(sec: &crate::bh_report_model::BhSection) -> usize {
+    sec.tables.iter().map(|t| t.rows.len()).sum()
+}
+
+fn classic_bh_tables_html(sec: &crate::bh_report_model::BhSection, annotate: bool) -> String {
+    let mut h = String::new();
+    for t in &sec.tables {
+        if t.rows.is_empty() {
+            continue;
+        }
+        h.push_str(&classic_bh_table_html(t, annotate));
+    }
+    for b in &sec.blocks {
+        if !b.heading.is_empty() {
+            h.push_str(&format!("<h4>{}</h4>", esc(&b.heading)));
+        }
+        if let Some(t) = &b.table {
+            if !t.rows.is_empty() {
+                h.push_str(&classic_bh_table_html(t, annotate));
+            }
+        }
+        if !b.text.is_empty() {
+            h.push_str(&format!("<p class=\"pv2-note\">{}</p>", esc(&b.text)));
+        }
+    }
+    if h.is_empty() {
+        h.push_str("<p class=\"pv2-note\">该分节无数据行（不伪造空表）。</p>");
+    }
+    h
+}
+
+fn classic_bh_app_stats_html(app: &crate::bh_report_model::BhAppData) -> String {
+    let opts: Vec<&crate::bh_report_model::BhSortOption> = app
+        .sort_options
+        .iter()
+        .filter(|o| o.value != "name")
+        .collect();
+    let mut h = format!(
+        "<details class=\"pv2-details\"><summary>App Stats 按 App 指标总表（{} 个应用 × {} 项指标，点击展开；列多可横向滚动，不截断指标）</summary>",
+        app.apps.len(),
+        opts.len()
+    );
+    if app.apps.is_empty() || opts.is_empty() {
+        h.push_str("<p class=\"pv2-note\">无 App Stats 数据行。</p></details>");
+        return h;
+    }
+    h.push_str("<div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr><th>应用</th><th>uid</th>");
+    for o in &opts {
+        h.push_str(&format!("<th>{}</th>", esc(&o.label)));
+    }
+    h.push_str("</tr></thead><tbody>");
+    for a in &app.apps {
+        h.push_str(&format!("<tr><td>{}</td><td>{}</td>", esc(&a.name), a.uid));
+        for o in &opts {
+            let cell = match a.sort_vals.get(&o.value) {
+                Some(v) if v.is_finite() => match o.data_type.as_str() {
+                    "duration" => crate::bh_report_model::bh_js_format_duration(*v),
+                    "percentage" => format!("{:.2}%", v),
+                    _ if v.fract() == 0.0 => format!("{}", *v as i64),
+                    _ => format!("{:.2}", v),
+                },
+                _ => "—".to_string(),
+            };
+            h.push_str(&format!("<td>{}</td>", esc(&cell)));
+        }
+        h.push_str("</tr>");
+    }
+    h.push_str("</tbody></table></div></details>");
+    h
+}
+
+fn classic_bh_history_html(history: &crate::bh_report_model::BhHistoryData) -> String {
+    if history.summaries.is_empty() {
+        return String::new();
+    }
+    let mut h = format!(
+        "<details class=\"pv2-details\"><summary>Battery History 分段汇总（{} 段，点击展开）</summary>",
+        history.count
+    );
+    h.push_str("<div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr><th>段号</th><th>窗口起点 → 终点</th><th>时长</th><th>掉电（%）</th><th>掉电率</th></tr></thead><tbody>");
+    for s in &history.summaries {
+        let o = &s.overview;
+        h.push_str(&format!(
+            "<tr><td>{}</td><td>{} → {}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            o.index,
+            esc(&o.start_text),
+            esc(&o.end_text),
+            esc(&o.duration_text),
+            o.level_drop,
+            esc(&o.rate_text)
+        ));
+    }
+    h.push_str("</tbody></table></div>");
+    for s in &history.summaries {
+        if s.sections.is_empty() {
+            continue;
+        }
+        h.push_str(&format!(
+            "<details class=\"pv2-details\"><summary>第 {} 段分明细（{} 个分节）</summary>",
+            s.index,
+            s.sections.len()
+        ));
+        for sec in &s.sections {
+            if classic_bh_section_rows(sec) == 0 && sec.blocks.is_empty() {
+                continue;
+            }
+            h.push_str(&format!("<h4>{}</h4>", esc(&sec.title)));
+            h.push_str(&classic_bh_tables_html(sec, false));
+        }
+        h.push_str("</details>");
+    }
+    h.push_str("</details>");
+    h
+}
+
+fn classic_bh_summary_block(c: &PanelsCtx<'_>) -> String {
+    let mut h = String::from(
+        "<div class=\"pv2-card\" id=\"pv2-classic-bh-summary\"><h3 style=\"margin-top:0\">经典 BH 汇总表（System Stats / App Stats · 同源 canonical）</h3>",
+    );
+    let Some(data) = c.timeline_view.and_then(|t| t.bh_report_data.as_ref()) else {
+        h.push_str("<p class=\"pv2-note\">未加载经典 BH 汇总数据源（无 history/Timeline 输入）；不拼装备用裸 JSON 表。</p></div>");
+        return h;
+    };
+    h.push_str("<p class=\"pv2-note\">与 Timeline 底部经典面板同源（BhReportData，零重复解析原始文本）；核心 Aggregated Checkin Stats 默认展开，其余分节、Battery History 与 App Stats 默认折叠。</p>");
+    let mut core_shown = false;
+    for sec in &data.system.sections {
+        let rows = classic_bh_section_rows(sec);
+        if sec.kind == crate::bh_report_model::BhSectionKind::Summary {
+            core_shown = true;
+            h.push_str(&format!("<h4>{}（{} 行）</h4>", esc(&sec.title), rows));
+            h.push_str(&classic_bh_tables_html(sec, true));
+            // UI-5 补充行：灭屏总时长（canonical battery.time.screen_off_realtime_msec，经 power_facts 同源）。
+            if let Some(v) = c.power_facts.screen_off_realtime_msec {
+                if v.is_finite() && v >= 0.0 {
+                    h.push_str(&format!(
+                        "<div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr><th>补充口径行（非经典原表）</th><th>时长</th></tr></thead><tbody><tr><td>灭屏总时长（battery.time.screen_off_realtime_msec）</td><td>{}</td></tr></tbody></table></div>",
+                        esc(&format_duration_ms(v as i64))
+                    ));
+                }
+            }
+            h.push_str(concat!(
+                "<p class=\"pv2-note\">口径注记：",
+                "① Screen On/Off Discharge Rate 以 checkin 整数百分比 ÷ 对应亮/灭屏时长，短窗口受整数舍入影响大（亮屏极短时 0% 即显示 0.00%/hr）；上方「亮屏 / 灭屏实测放电速率」按库仑计 mAh 折算，口径与统计窗口不同，两者不可直接互推。",
+                "② App Wakeup Alarms 汇总自各应用 checkin apk.wakeups 字段；按闹钟名明细（App Wakeup Alarms 分节）另含 *job.deadline* 等 JobScheduler 到期闹钟，两口径合计可能不一致。",
+                "③ Device Idle Mode Enabled Time 读 misc.device_idle_mode_enabled_time_msec，部分 ROM 该字段恒 0；Device Idling Time 读 device_idling_time_msec（Idling 汇总）；前者为 0 不代表未进入 Doze，Doze 时长以 Idling 行为准。",
+                "</p>"
+            ));
+        } else if sec.id == "sorted-apps-section" {
+            // App Stats 总表在下方由 BhAppData 同源渲染，避免双套表。
+            continue;
+        } else {
+            h.push_str(&format!(
+                "<details class=\"pv2-details\"><summary>{}（{} 行，点击展开）</summary>",
+                esc(&sec.title),
+                rows
+            ));
+            h.push_str(&classic_bh_tables_html(sec, false));
+            h.push_str("</details>");
+        }
+    }
+    if !core_shown {
+        h.push_str("<p class=\"pv2-note\">数据源中无核心 Summary 分节（不伪造空表）。</p>");
+    }
+    h.push_str(&classic_bh_history_html(&data.history));
+    h.push_str(&classic_bh_app_stats_html(&data.app));
+    if !data.notes.is_empty() {
+        h.push_str("<p class=\"pv2-note\">数据源注记：");
+        for n in &data.notes {
+            h.push_str(&format!("<br>· {}", esc(n)));
+        }
+        h.push_str("</p>");
+    }
+    h.push_str("</div>");
+    h
+}
+
+/// UI-1：Summary 首屏电池状态摘要卡（缺失数据一律 N/A 并注明原因，绝不填 0）。
+/// 数据全部来自已解析 view/canonical（原则1 SSOT）：厂商 sidecar 读数经
+/// `summary_battery_status`，实测掉电/速率经 `power_facts`，学习容量回退经 canonical。
+fn summary_battery_status_card(c: &PanelsCtx<'_>) -> String {
+    let bs = &c.power.summary_battery_status;
+    let facts = &c.power_facts;
+    let mut h = String::from(
+        "<div class=\"pv2-card\" id=\"pv2-battery-status\"><h3 style=\"margin-top:0\">电池状态摘要（窗口读数与健康）</h3>",
+    );
+    h.push_str("<p class=\"pv2-note\">读数来自已解析厂商 sidecar（vendor_reported，未独立校准）与 canonical 库仑计；缺失项显式 N/A 并注明原因，不补假 0。电流符号约定：放电正/充电负。</p>");
+    h.push_str("<div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr><th>项目</th><th>读数</th><th>口径与来源</th></tr></thead><tbody>");
+    let mut row = |label: &str, value: String, note: String| {
+        h.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(label),
+            esc(&value),
+            esc(&note)
+        ));
+    };
+    // 窗口首/末 SOC。
+    let soc_val = match (bs.soc_first_pct, bs.soc_last_pct) {
+        (Some(f), Some(l)) => format!("{} → {}", format_percent(f), format_percent(l)),
+        _ => "N/A".to_string(),
+    };
+    let soc_note = bs
+        .soc_source
+        .clone()
+        .unwrap_or_else(|| "N/A（未获取厂商 SOC 序列或 history Bl）".to_string());
+    row("窗口首/末 SOC（%）", soc_val, soc_note);
+    // 实测掉电 mAh（库仑计口径）。
+    let drain_val = facts
+        .discharge_total_mah
+        .filter(|v| v.is_finite())
+        .map(format_mah)
+        .unwrap_or_else(|| "N/A".to_string());
+    let drain_note = if facts.discharge_total_mah.is_some() {
+        "Measured 库仑计（battery.discharge total_mah，since-charged 窗口）".to_string()
+    } else {
+        "N/A（未获取 battery.discharge 实测掉电）".to_string()
+    };
+    row("实测掉电（mAh）", drain_val, drain_note);
+    // 灭屏/亮屏掉电速率（mAh/h 优先，并列 %/h）。
+    let rate_txt = |mah: Option<f64>, pct: Option<f64>| -> String {
+        match (mah, pct) {
+            (Some(m), Some(p)) => format!("{:.2} mAh/h（{:.2} %/h）", m, p),
+            (Some(m), None) => format!("{:.2} mAh/h", m),
+            (None, Some(p)) => format!("{:.2} %/h", p),
+            _ => "N/A".to_string(),
+        }
+    };
+    row(
+        "灭屏掉电速率",
+        rate_txt(
+            facts.screen_off_drain_rate_mah_per_hour,
+            facts.screen_off_drain_rate_pct_per_hour,
+        ),
+        "mAh/h 库仑计口径；%/h 按电池容量换算（since-charged 窗口）".to_string(),
+    );
+    row(
+        "亮屏掉电速率",
+        rate_txt(
+            facts.screen_on_drain_rate_mah_per_hour,
+            facts.screen_on_drain_rate_pct_per_hour,
+        ),
+        "mAh/h 库仑计口径；%/h 按电池容量换算（since-charged 窗口）".to_string(),
+    );
+    // 温度/电压/电流/插拔（厂商末值）。
+    let temp_val = bs
+        .temp_c
+        .map(|v| format!("{} °C", format_grouped_dec(v, 1, 1)))
+        .unwrap_or_else(|| "N/A".to_string());
+    row(
+        "电池温度（°C）",
+        temp_val,
+        bs.temp_c
+            .map(|_| "厂商温度序列末值（deci-°C 经公共换算）".to_string())
+            .unwrap_or_else(|| "N/A（未获取厂商温度序列）".to_string()),
+    );
+    let volt_val = bs
+        .volt_mv
+        .map(|v| format!("{} mV", format_grouped_dec(v, 0, 0)))
+        .unwrap_or_else(|| "N/A".to_string());
+    row(
+        "电池电压（mV）",
+        volt_val,
+        bs.volt_mv
+            .map(|_| "厂商电压序列末值".to_string())
+            .unwrap_or_else(|| "N/A（未获取厂商电压序列）".to_string()),
+    );
+    let curr_val = bs
+        .curr_ma
+        .map(|v| format!("{} mA", format_grouped_dec(v, 1, 0)))
+        .unwrap_or_else(|| "N/A".to_string());
+    row(
+        "电池电流末值（mA）",
+        curr_val,
+        bs.curr_ma
+            .map(|_| "厂商电流序列末值（放电正/充电负）".to_string())
+            .unwrap_or_else(|| "N/A（未获取厂商电流序列）".to_string()),
+    );
+    row(
+        "插拔/充电状态",
+        bs.plug_text.clone().unwrap_or_else(|| "N/A".to_string()),
+        bs.plug_text
+            .as_ref()
+            .map(|_| "厂商状态序列末值（经公共枚举换算）".to_string())
+            .unwrap_or_else(|| "N/A（未获取厂商插拔状态序列）".to_string()),
+    );
+    // SOH。
+    let soh_val = bs
+        .soh_pct
+        .map(format_percent)
+        .unwrap_or_else(|| "N/A".to_string());
+    row(
+        "电池健康度 SOH（%）",
+        soh_val,
+        bs.soh_pct
+            .map(|_| "厂商 SOH 序列末值（vendor_reported）".to_string())
+            .unwrap_or_else(|| "N/A（未获取厂商 SOH 序列）".to_string()),
+    );
+    // BMS 满充容量（厂商优先，回退 learned）。
+    let fcc_val = bs
+        .fcc_mah
+        .map(format_mah)
+        .unwrap_or_else(|| "N/A".to_string());
+    let fcc_note = if bs.fcc_mah.is_none() {
+        "N/A（厂商 BMS 满充与模型学习容量均缺失）".to_string()
+    } else if bs.fcc_vendor {
+        "来源：厂商 CSV / nature=vendor_reported（BMS 满充序列中位数）".to_string()
+    } else {
+        "来源：模型学习容量 learned（非厂商 BMS 直读；canonical battery.time）".to_string()
+    };
+    row("BMS 满充容量（mAh）", fcc_val, fcc_note);
+    h.push_str("</tbody></table></div>");
+    if let Some(vid) = &bs.vendor_id {
+        h.push_str(&format!(
+            "<p class=\"pv2-note\">厂商来源：{}（vendor_reported，未独立校准）。</p>",
+            esc(vid)
+        ));
+    }
+    h.push_str("</div>");
+    h
+}
+
+/// N-4：Summary 首屏模型覆盖率提示（同源函数；仅 underestimated=true 输出告警框）。
+fn model_coverage_summary_html(c: &PanelsCtx<'_>) -> String {
+    let Some(cov) = c.power.model_coverage.as_ref() else {
+        return String::new();
+    };
+    if let Some(warn) = crate::power_insights::model_coverage_warning_html(cov) {
+        // warn 已是 escape 后的 <div class="model-coverage-warning">…</div>；包进 pv2 容器。
+        return format!(
+            "<div class=\"pv2-card pv2-model-cov-warn\" id=\"pv2-sum-model-cov\">{warn}</div>"
+        );
+    }
+    format!(
+        "<p class=\"pv2-note\" id=\"pv2-sum-model-cov\">{}</p>",
+        esc(&cov.notice_zh)
+    )
+}
+
+/// UI-1：厂商长周期电流与 SOC 覆盖图（全周期，独占整行宽）。无厂商序列时诚实 N/A，
+/// 不拿 checkin 短窗冒充长周期厂商图。数据来自已解析 `summary_vendor_long_series`。
+fn summary_vendor_long_coverage_card(c: &PanelsCtx<'_>) -> String {
+    let p = c.power;
+    let tf = tf_of(c);
+    let series = &p.summary_vendor_long_series;
+    let mut h = String::from(
+        "<div class=\"pv2-card\" id=\"pv2-vendor-long-coverage\" style=\"grid-column:1 / -1\"><h3 style=\"margin-top:0\">厂商长周期电流与 SOC 覆盖图（全周期）</h3>",
+    );
+    if series.is_empty() {
+        h.push_str("<p class=\"pv2-note\">N/A（未获取厂商长周期序列）——本卡不拿 checkin 短窗冒充长周期厂商图。</p></div>");
+        return h;
+    }
+    let all_first = series
+        .iter()
+        .filter_map(|s| s.points.first().map(|pt| pt.0))
+        .min();
+    let all_last = series
+        .iter()
+        .filter_map(|s| s.points.last().map(|pt| pt.0))
+        .max();
+    if let (Some(a), Some(b)) = (all_first, all_last) {
+        let days = (b - a) as f64 / 86_400_000_000.0;
+        let total_pts: usize = series.iter().map(|s| s.points.len()).sum();
+        let gap_n: usize = series.iter().map(|s| s.gaps.len()).sum();
+        let gap_note = if gap_n > 0 {
+            format!("；含 {gap_n} 段声明空窗（图中灰底标注，不插值）")
+        } else {
+            String::new()
+        };
+        h.push_str(&format!(
+            "<p class=\"pv2-note\">厂商序列实际首末：{} → {} · 覆盖约 {:.1} 天 · 合计 {} 个样本{gap_note}。nature=vendor_reported（未独立校准）。</p>",
+            esc(&tf.format_short(a)),
+            esc(&tf.format_short(b)),
+            days,
+            format_int_grouped(total_pts as i64),
+        ));
+    }
+    for (i, s) in series.iter().enumerate() {
+        if s.points.len() < 2 {
+            h.push_str(&format!(
+                "<p class=\"pv2-note\">{}：样本不足 2 点，不绘制曲线（N/A）。</p>",
+                esc(&s.label)
+            ));
+            continue;
+        }
+        let gaps: Vec<GapSpan> = s
+            .gaps
+            .iter()
+            .map(|(f, t, r)| GapSpan {
+                from_us: *f,
+                to_us: *t,
+                reason: r.clone(),
+            })
+            .collect();
+        let is_soc = s.unit_label == "%";
+        let color = if is_soc { "#2f81f7" } else { "#0d9488" };
+        let ls = vec![LineSeries {
+            label: s.label.clone(),
+            points: s.points.clone(),
+            color: color.to_string(),
+            dashed: false,
+        }];
+        let opts = LineChartOpts {
+            min_y_floor: if is_soc { Some(0.0) } else { None },
+            min_pixel_width: Some(960),
+            large_font: true,
+        };
+        let svg = line_chart_svg_opts(
+            &format!("pv2-vlong-{i}"),
+            &format!("厂商长周期 · {}", s.label),
+            &s.unit_label,
+            &ls,
+            s.points[0].0,
+            s.points[s.points.len() - 1].0,
+            &gaps,
+            &[],
+            &tf,
+            1100,
+            220,
+            &opts,
+        );
+        h.push_str(&format!(
+            "<div style=\"overflow-x:auto\">{svg}</div><p class=\"pv2-note\">{} · {} 个样本 · 首末 {} → {}。</p>",
+            esc(&s.label),
+            format_int_grouped(s.points.len() as i64),
+            esc(&tf.format_short(s.points[0].0)),
+            esc(&tf.format_short(s.points[s.points.len() - 1].0)),
+        ));
+    }
+    h.push_str("</div>");
+    h
+}
+
+/// UI-2：电池电流曲线交互控制 JS（纯函数＋DOM 接线）。
+/// 纯函数（filterRange/lastDischargeWindow/envelope/dischargeYRange/buildSvg）经
+/// `globalThis.BhCurrentCurve` 与 `module.exports` 暴露，供 Node `vm`/require 行为测试；
+/// 无 document 时仅暴露纯函数不接线（CSP `script-src 'unsafe-inline'` 允许内联）。
+const CURRENT_CURVE_JS: &str = r##"
+(function () {
+  "use strict";
+  var HOUR_US = 3600000000, DAY_US = 86400000000;
+  function maxT(points) { var m = -Infinity; for (var i = 0; i < points.length; i++) if (points[i][0] > m) m = points[i][0]; return m; }
+  function lastDischargeWindow(points) {
+    var last = -1;
+    for (var i = points.length - 1; i >= 0; i--) { if (points[i][1] > 0) { last = i; break; } }
+    if (last < 0) return null;
+    var a = last, b = last;
+    while (a > 0 && points[a - 1][1] > 0) a--;
+    while (b < points.length - 1 && points[b + 1][1] > 0) b++;
+    return { from: points[a][0], to: points[b][0] };
+  }
+  function filterRange(points, range, nowUs) {
+    if (!points.length) return [];
+    var now = (typeof nowUs === "number") ? nowUs : maxT(points);
+    if (range === "1h") { var c1 = now - HOUR_US; return points.filter(function (p) { return p[0] >= c1; }); }
+    if (range === "24h") { var c24 = now - DAY_US; return points.filter(function (p) { return p[0] >= c24; }); }
+    if (range === "discharge") {
+      var w = lastDischargeWindow(points);
+      if (!w) return points.slice();
+      return points.filter(function (p) { return p[0] >= w.from && p[0] <= w.to; });
+    }
+    return points.slice();
+  }
+  function envelope(points, buckets) {
+    var raw = points.length;
+    if (raw <= buckets * 2 || buckets < 1) return { points: points.slice(), rawCount: raw, renderedCount: raw };
+    var t0 = points[0][0], t1 = points[raw - 1][0];
+    if (t1 <= t0) return { points: points.slice(), rawCount: raw, renderedCount: raw };
+    var mins = new Array(buckets), maxs = new Array(buckets);
+    for (var i = 0; i < raw; i++) {
+      var bi = Math.floor((points[i][0] - t0) / (t1 - t0) * buckets);
+      if (bi >= buckets) bi = buckets - 1; if (bi < 0) bi = 0;
+      var p = points[i];
+      if (!mins[bi] || p[1] < mins[bi][1]) mins[bi] = p;
+      if (!maxs[bi] || p[1] > maxs[bi][1]) maxs[bi] = p;
+    }
+    var out = [];
+    for (var b = 0; b < buckets; b++) {
+      var lo = mins[b], hi = maxs[b];
+      if (!lo) continue;
+      if (lo === hi || lo[0] === hi[0]) { out.push(lo); }
+      else if (lo[0] <= hi[0]) { out.push(lo); out.push(hi); }
+      else { out.push(hi); out.push(lo); }
+    }
+    out.sort(function (a, b) { return a[0] - b[0]; });
+    return { points: out, rawCount: raw, renderedCount: out.length };
+  }
+  function percentile(sorted, q) {
+    if (!sorted.length) return 0;
+    var idx = (sorted.length - 1) * q;
+    var lo = Math.floor(idx), hi = Math.ceil(idx);
+    if (lo === hi) return sorted[lo];
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+  }
+  function dischargeYRange(points, zoomOn) {
+    if (!points.length) return { min: 0, max: 1, zoom: !!zoomOn, clipped: 0 };
+    var allMin = Infinity, allMax = -Infinity;
+    var dis = [];
+    for (var i = 0; i < points.length; i++) {
+      var v = points[i][1];
+      if (v < allMin) allMin = v; if (v > allMax) allMax = v;
+      if (v > 0) dis.push(v);
+    }
+    if (!zoomOn || !dis.length) {
+      var pad = (allMax - allMin) * 0.05 || 1;
+      return { min: allMin - pad, max: allMax + pad, zoom: false, clipped: 0 };
+    }
+    dis.sort(function (a, b) { return a - b; });
+    var p98 = percentile(dis, 0.98);
+    var ymax = p98 > 0 ? p98 : allMax;
+    var clipped = 0;
+    for (var j = 0; j < points.length; j++) if (points[j][1] > ymax) clipped++;
+    var ymin = Math.min(0, dis[0]);
+    return { min: ymin, max: ymax, zoom: true, clipped: clipped, p98: p98 };
+  }
+  function fmtNum(v) { return (Math.round(v * 100) / 100).toString(); }
+  function buildSvg(pts, yMin, yMax, width, height) {
+    var mL = 60, mR = 20, mT = 16, mB = 36;
+    var pw = width - mL - mR, ph = height - mT - mB;
+    var t0 = pts[0][0], t1 = pts[pts.length - 1][0];
+    if (t1 <= t0) t1 = t0 + 1;
+    var yr = yMax - yMin; if (yr <= 0) yr = 1;
+    function X(t) { return mL + (t - t0) / (t1 - t0) * pw; }
+    function Y(v) { var cv = Math.max(yMin, Math.min(yMax, v)); return mT + ph - (cv - yMin) / yr * ph; }
+    var poly = pts.map(function (p) { return X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1); }).join(" ");
+    var s = '<svg viewBox="0 0 ' + width + ' ' + height + '" width="' + width + '" height="' + height + '" style="min-width:900px" role="img">';
+    s += '<rect x="' + mL + '" y="' + mT + '" width="' + pw + '" height="' + ph + '" fill="#f8fafc" stroke="#e2e8f0"/>';
+    for (var k = 0; k <= 4; k++) {
+      var yv = yMin + (yMax - yMin) * k / 4;
+      var yy = Y(yv);
+      s += '<line x1="' + mL + '" y1="' + yy.toFixed(1) + '" x2="' + (mL + pw) + '" y2="' + yy.toFixed(1) + '" stroke="#eef2f6"/>';
+      s += '<text x="' + (mL - 6) + '" y="' + (yy + 4).toFixed(1) + '" text-anchor="end" font-size="12" fill="#57606a">' + fmtNum(yv) + '</text>';
+      var tv = t0 + (t1 - t0) * k / 4;
+      var xx = X(tv);
+      var hrs = (tv - t0) / HOUR_US;
+      s += '<text x="' + xx.toFixed(1) + '" y="' + (mT + ph + 20) + '" text-anchor="middle" font-size="12" fill="#57606a">+' + (Math.round(hrs * 10) / 10) + 'h</text>';
+    }
+    s += '<polyline fill="none" stroke="#0d9488" stroke-width="1.5" points="' + poly + '"/>';
+    s += '<text x="' + mL + '" y="' + (mT - 4) + '" font-size="12" fill="#57606a">mA（放电正/充电负）</text>';
+    s += '</svg>';
+    return s;
+  }
+  var api = { filterRange: filterRange, lastDischargeWindow: lastDischargeWindow, envelope: envelope, dischargeYRange: dischargeYRange, buildSvg: buildSvg, percentile: percentile };
+  if (typeof globalThis !== "undefined") globalThis.BhCurrentCurve = api;
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  if (typeof document === "undefined" || !document.getElementById) return;
+  var card = document.getElementById("pv2-current-curve-card");
+  if (!card) return;
+  var dataEl = document.getElementById("pv2-cur-points-data");
+  var points = [];
+  try { points = JSON.parse(dataEl.textContent || "[]"); } catch (e) { points = []; }
+  var host = document.getElementById("pv2-cur-svg-host");
+  var legend = document.getElementById("pv2-cur-legend");
+  var yrangeEl = document.getElementById("pv2-cur-yrange");
+  var state = { range: "24h", zoom: false };
+  function render() {
+    if (!points.length) return;
+    var filtered = filterRange(points, state.range);
+    if (!filtered.length) filtered = points.slice();
+    var plotW = Math.max(900, (host.clientWidth || 900));
+    var buckets = Math.max(1, Math.floor(plotW / 2));
+    var env = envelope(filtered, buckets);
+    var yr = dischargeYRange(env.points, state.zoom);
+    host.innerHTML = buildSvg(env.points, yr.min, yr.max, plotW, 300);
+    var legendTxt = '图例：<span style="color:#0d9488">━</span> 电池电流（mA，放电正/充电负） · 抽稀：包络 min/max（保留瞬时尖峰） · 原始 ' + env.rawCount + ' 点 → 当前绘制 ' + env.renderedCount + ' 点';
+    legend.innerHTML = legendTxt;
+    var ytxt = 'Y 轴：' + fmtNum(yr.min) + ' ~ ' + fmtNum(yr.max) + ' mA';
+    if (yr.zoom) { ytxt += '（放电放大中，已排除充电极值，上限取放电样本 98 分位'; if (yr.clipped > 0) ytxt += '，' + yr.clipped + ' 个尖峰截断画到边界'; ytxt += '）'; }
+    yrangeEl.textContent = ytxt;
+  }
+  var rangeBtns = card.querySelectorAll("button[data-pv2-cur-range]");
+  for (var i = 0; i < rangeBtns.length; i++) {
+    rangeBtns[i].addEventListener("click", function () {
+      state.range = this.getAttribute("data-pv2-cur-range");
+      for (var j = 0; j < rangeBtns.length; j++) {
+        if (rangeBtns[j] === this) rangeBtns[j].classList.add("pv2-on"); else rangeBtns[j].classList.remove("pv2-on");
+      }
+      render();
+    });
+  }
+  var zoomBtn = document.getElementById("pv2-cur-zoom");
+  if (zoomBtn) zoomBtn.addEventListener("click", function () {
+    state.zoom = !state.zoom;
+    if (state.zoom) zoomBtn.classList.add("pv2-on"); else zoomBtn.classList.remove("pv2-on");
+    render();
+  });
+  var dialog = document.getElementById("pv2-cur-dialog");
+  var body = document.getElementById("pv2-cur-body");
+  var slot = document.getElementById("pv2-cur-dialog-slot");
+  var placeholder = document.getElementById("pv2-cur-placeholder");
+  var expandBtn = document.getElementById("pv2-cur-expand");
+  var closeBtn = document.getElementById("pv2-cur-close");
+  if (expandBtn && dialog && body && slot) expandBtn.addEventListener("click", function () {
+    slot.appendChild(body);
+    if (placeholder) placeholder.hidden = false;
+    if (typeof dialog.showModal === "function") dialog.showModal(); else dialog.setAttribute("open", "");
+    render();
+  });
+  function closeDialog() {
+    if (body && placeholder && placeholder.parentNode) placeholder.parentNode.insertBefore(body, placeholder);
+    if (placeholder) placeholder.hidden = true;
+    if (typeof dialog.close === "function" && dialog.open) dialog.close(); else dialog.removeAttribute("open");
+    render();
+  }
+  if (closeBtn) closeBtn.addEventListener("click", closeDialog);
+  if (dialog) dialog.addEventListener("cancel", function (ev) { ev.preventDefault(); closeDialog(); });
+  if (points.length) { render(); }
+  else {
+    for (var d = 0; d < rangeBtns.length; d++) rangeBtns[d].disabled = true;
+    if (zoomBtn) zoomBtn.disabled = true;
+    if (legend) legend.textContent = "无点序列可交互（展示预渲染静态图）；范围切换与放电放大不可用。";
+  }
+})();
+"##;
+
+/// UI-2：电池电流曲线独占整行交互卡（展开大图/范围切换/放电放大/包络抽稀标注）。
+/// 点序列来自 `overview_current_points`（与预渲染 SVG 同源）；无点时回退静态 SVG 并诚实说明。
+fn current_curve_card(c: &PanelsCtx<'_>) -> String {
+    let p = c.power;
+    let mut h = String::from(
+        "<div class=\"pv2-card\" id=\"pv2-current-curve-card\" style=\"grid-column:1 / -1\">",
+    );
+    h.push_str("<div class=\"pv2-head-row\"><h3 style=\"margin:0\">电池电流曲线（mA）</h3><button type=\"button\" class=\"pv2-btn\" id=\"pv2-cur-expand\">展开大图</button></div>");
+    let source = if p.overview_current_source_label.is_empty() {
+        "厂商电流序列（vendor_reported）".to_string()
+    } else {
+        p.overview_current_source_label.clone()
+    };
+    h.push_str(&format!(
+        "<p class=\"pv2-note\">{} · 符号约定：放电正/充电负。{}</p>",
+        esc(&source),
+        esc(crate::ai_context::CURRENT_SIGN_NOTE_ZH)
+    ));
+    // N-6：均值/中位数口径注记（有 audit 读其 stats_note_zh，否则静态口径）。
+    let stats_note = c
+        .power_facts
+        .vendor_current_audit
+        .as_ref()
+        .and_then(|a| a.stats_note_zh.clone())
+        .unwrap_or_else(|| crate::ai_context::CURRENT_STATS_NOTE_ZH.to_string());
+    h.push_str(&format!(
+        "<p class=\"pv2-note\">电流均值/中位数口径：{}</p>",
+        esc(&stats_note)
+    ));
+    h.push_str("<div id=\"pv2-cur-body\">");
+    h.push_str("<div class=\"pv2-note\" id=\"pv2-cur-legend\">图例：<span style=\"color:#0d9488\">━</span> 电池电流（mA，放电正/充电负） · 抽稀：包络 min/max（保留瞬时尖峰）</div>");
+    h.push_str("<div class=\"pv2-toolbar\" id=\"pv2-cur-controls\"><span class=\"pv2-note\">范围：</span>");
+    h.push_str("<button type=\"button\" class=\"pv2-btn\" data-pv2-cur-range=\"1h\">近 1h</button>");
+    h.push_str("<button type=\"button\" class=\"pv2-btn pv2-on\" data-pv2-cur-range=\"24h\">近 24h</button>");
+    h.push_str("<button type=\"button\" class=\"pv2-btn\" data-pv2-cur-range=\"discharge\">本次放电</button>");
+    h.push_str("<button type=\"button\" class=\"pv2-btn\" data-pv2-cur-range=\"all\">全周期</button>");
+    h.push_str("<button type=\"button\" class=\"pv2-btn\" id=\"pv2-cur-zoom\">放电电流放大</button>");
+    h.push_str("<span class=\"pv2-note\" id=\"pv2-cur-yrange\">Y 轴：自动</span></div>");
+    h.push_str("<div id=\"pv2-cur-plot\" style=\"overflow-x:auto\"><div id=\"pv2-cur-svg-host\" style=\"min-width:900px\">");
+    h.push_str(&p.overview_current_svg);
+    h.push_str("</div></div>");
+    h.push_str("</div>");
+    h.push_str("<div id=\"pv2-cur-placeholder\" class=\"pv2-note\" hidden>大图已展开，关闭后返回此处。</div>");
+    h.push_str("<dialog class=\"pv2-current-dialog\" id=\"pv2-cur-dialog\"><div class=\"pv2-head-row\"><strong>电池电流曲线（mA）· 大图</strong><button type=\"button\" class=\"pv2-btn\" id=\"pv2-cur-close\">关闭</button></div><div id=\"pv2-cur-dialog-slot\"></div></dialog>");
+    if let Ok(pts_json) = crate::report::json_for_script(&p.overview_current_points) {
+        h.push_str(&format!(
+            "<script id=\"pv2-cur-points-data\" type=\"application/json\">{pts_json}</script>"
+        ));
+    }
+    h.push_str(&format!("<script>{CURRENT_CURVE_JS}</script>"));
+    h.push_str("</div>");
+    h
+}
+
+// ---------------------------------------------------------------------------
 // Summary
 // ---------------------------------------------------------------------------
 
@@ -794,10 +1740,26 @@ pub(crate) fn summary_section(c: &PanelsCtx<'_>) -> String {
         c.tz_name.as_deref(),
     );
     if !info_blocks.is_empty() {
-        h.push_str("<div class=\"pv2-card ov-info-zone\"><h3 style=\"margin-top:0\">设备与系统信息（固定信息在前，电池/内存/存储等状态读数在后）</h3>");
+        // 标题按区块实际内容自描述：无内存/存储读数时不空口承诺（名实一致）。
+        let has_mem = info_blocks.contains("内存 (RAM)");
+        let has_storage = info_blocks.contains(">存储</h3>");
+        let state_part = match (has_mem, has_storage) {
+            (true, true) => "电池/内存/存储等状态读数",
+            (true, false) => "电池/内存等状态读数",
+            (false, true) => "电池/存储等状态读数",
+            (false, false) => "电池状态与健康读数",
+        };
+        h.push_str(&format!(
+            "<div class=\"pv2-card ov-info-zone\"><h3 style=\"margin-top:0\">设备与系统信息（固定信息在前，{state_part}在后）</h3>"
+        ));
         h.push_str(&info_blocks);
         h.push_str("</div>");
     }
+
+    // UI-1：电池状态摘要卡（窗口 SOC/实测掉电/速率/温度/电压/电流/插拔/SOH/BMS 满充）。
+    h.push_str(&summary_battery_status_card(c));
+    // N-4：模型覆盖率告警（仅 underestimated=true 时输出告警框；同源函数）。
+    h.push_str(&model_coverage_summary_html(c));
 
     h.push_str("<h3>观测与解析概况</h3>");
     h.push_str("<div class=\"pv2-kpis\">");
@@ -818,20 +1780,52 @@ pub(crate) fn summary_section(c: &PanelsCtx<'_>) -> String {
     } else {
         format!("原始状态 {:?} · 无已记录时间线解析警告", c.caps.parse)
     };
-    let case_sig_n = c.findings.findings.len();
-    let b2_sig_n = c.history_findings.map(|hf| hf.findings.len());
-    let sig_label = if b2_sig_n.is_some() {
+    // 原则5：异常信号 KPI 同时呈现「命中」（matched，规则事实比较命中数）与「展示」
+    // （emitted，受 64 上限截断后实际输出数）；默认跳过的锁规则在 skipped，不计入命中。
+    let case_matched = c.findings.matched_count;
+    let case_emitted = c.findings.emitted_count;
+    let b2_counts = c
+        .history_findings
+        .map(|hf| (hf.matched_count, hf.emitted_count));
+    let sig_label = if b2_counts.is_some() {
         "异常信号（case＋B2）"
     } else {
         "异常信号（case）"
     };
-    let sig_val = match b2_sig_n {
-        Some(bn) => format!("{} 条", case_sig_n + bn),
-        None => format!("{} 条", case_sig_n),
+    let (sig_val, sig_sub) = match b2_counts {
+        Some((bm, be)) => (
+            format!("命中 {} · 展示 {}", case_matched + bm, case_emitted + be),
+            format!(
+                "case：命中 {case_matched} 展示 {case_emitted} · B2：命中 {bm} 展示 {be}（默认跳过锁规则不计入）"
+            ),
+        ),
+        None => (
+            format!("命中 {case_matched} · 展示 {case_emitted}"),
+            "仅 case 规则事实比较（未加载 B2 history）· 非因果断言".to_string(),
+        ),
     };
-    let sig_sub = match b2_sig_n {
-        Some(bn) => format!("case {case_sig_n} 条 · B2 history {bn} 条（启发式·非因果）"),
-        None => "仅 case 规则事实比较（未加载 B2 history）· 非因果断言".to_string(),
+    // UI-1：独立「电池循环次数（BMS）」KPI 小卡（首末值，剔除单点 0 毛刺；厂商序列来源）。
+    let bs = &c.power.summary_battery_status;
+    let fmt_cycle = |v: f64| -> String {
+        if (v - v.round()).abs() < 1e-9 {
+            format_int_grouped(v.round() as i64)
+        } else {
+            format!("{v:.2}")
+        }
+    };
+    let cycle_val = match (bs.cycle_first, bs.cycle_last) {
+        (Some(f), Some(l)) => format!("{} → {} 次", fmt_cycle(f), fmt_cycle(l)),
+        _ => "N/A".to_string(),
+    };
+    let cycle_sub = if bs.cycle_metric.is_some() {
+        let glitch = if bs.cycle_glitch_removed > 0 {
+            format!("（剔除单点 0 毛刺 {} 处）", bs.cycle_glitch_removed)
+        } else {
+            String::new()
+        };
+        format!("厂商 BMS 序列 · 首末值{glitch}")
+    } else {
+        "N/A（未获取厂商循环序列）".to_string()
     };
     let kpis = [
         (
@@ -855,6 +1849,7 @@ pub(crate) fn summary_section(c: &PanelsCtx<'_>) -> String {
             "各记录 time 字段最大值减最小值".to_string(),
         ),
         (sig_label, sig_val, sig_sub),
+        ("电池循环次数（BMS）", cycle_val, cycle_sub),
     ];
     for (l, v, s) in kpis {
         h.push_str(&format!(
@@ -863,7 +1858,7 @@ pub(crate) fn summary_section(c: &PanelsCtx<'_>) -> String {
         ));
     }
     h.push_str("</div>");
-    h.push_str("<p class=\"pv2-note\">异常信号为启发式规则的事实比较（非因果断言）；部分 legacy 规则在现代 checkin 版本因缺少对应输入指标而跳过，合计 0 条不等于「设备无异常」。case 规则与 B2 history 规则明细分别见「异常信号」页对应分组。</p>");
+    h.push_str("<p class=\"pv2-note\">异常信号为启发式规则的事实比较（非因果断言）；部分 legacy 规则在现代 checkin 版本因缺少对应输入指标而跳过；B2 的 B-KWL-SESSION 与 B-DOZE-INTRUSION 两条 history 锁区间规则因 v36 锁状态语义未过一致性/对账门而默认跳过（reason_code=RULE_PENDING_VALIDATION，见 B2 模块跳过原因，不计入上方 B2 条数），长锁请以 checkin Userspace Wakelocks 聚合表为准。合计 0 条不等于「设备无异常」。case 规则与 B2 history 规则明细分别见对应页签。</p>");
     let unavail: &[String] = c
         .timeline_view
         .map(|t| t.unavailable_sources.as_slice())
@@ -896,6 +1891,8 @@ pub(crate) fn summary_section(c: &PanelsCtx<'_>) -> String {
         }
         h.push_str("</details>\n");
     }
+
+    h.push_str(&classic_bh_summary_block(c));
 
     h.push_str("<h3 style=\"margin-top:14px\">放电与耗电数据速览（仅列数值事实）</h3>");
 
@@ -957,7 +1954,10 @@ pub(crate) fn summary_section(c: &PanelsCtx<'_>) -> String {
             .iter()
             .map(|w| w.cards.first().map(|m| m.raw_value).unwrap_or(0.0).max(0.0))
             .fold(1e-9f64, f64::max);
-        h.push_str("<div class=\"pv2-card\"><div class=\"pv2-head-row\"><h3 style=\"margin:0\">非充电主导放电时段掉电（标准档前 8 个 · 起止均含完整日期与秒）</h3><button type=\"button\" class=\"pv2-btn-primary\" data-v2-goto=\"power\">进入耗电洞察 →</button></div>");
+        h.push_str(&format!(
+            "<div class=\"pv2-card\"><div class=\"pv2-head-row\"><h3 style=\"margin:0\">非充电主导放电时段掉电（标准档筛选，当前 {} 条 · 起止均含完整日期与秒）</h3><button type=\"button\" class=\"pv2-btn-primary\" data-v2-goto=\"power\">进入耗电洞察 →</button></div>",
+            top_wins.len()
+        ));
         h.push_str("<p class=\"pv2-note\">时段边界由库仑计端点样本自动划分（起点 → 终点均为完整可读时刻，时区见页首）；掉电为库仑计首末读数差值，非估算平均电流。</p>");
         h.push_str("<div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr><th>顺序</th><th>窗口起点 → 窗口终点</th><th>持续时长</th><th>时段掉电（库仑计端点差）</th><th>SOC 变化（Bl）</th><th>亮屏占比</th><th>下钻</th></tr></thead><tbody>");
         for (wi, w) in top_wins.iter().enumerate() {
@@ -994,10 +1994,13 @@ pub(crate) fn summary_section(c: &PanelsCtx<'_>) -> String {
     }
 
     if !p.coverage_svg.is_empty() {
-        h.push_str("<div class=\"pv2-card\"><h3 style=\"margin-top:0\">数据源有效观测覆盖（各数据源采样时间段与未采样间隔）</h3>");
+        h.push_str("<div class=\"pv2-card\"><h3 style=\"margin-top:0\">窗口内 checkin 库仑计有效观测覆盖（短窗补充）</h3>");
         h.push_str(&p.coverage_svg);
+        h.push_str("<p class=\"pv2-note\">本图为窗口内 checkin 库仑计短窗覆盖（补充性质）；厂商长周期全周期覆盖见下方独立整行卡。</p>");
         h.push_str("</div>");
     }
+    // UI-1：厂商长周期电流与 SOC 覆盖图（全周期，独占整行宽）。
+    h.push_str(&summary_vendor_long_coverage_card(c));
 
     let mut cum_drawn = false;
     if !p.cumulative_apps.is_empty() {
@@ -1168,7 +2171,9 @@ fn estimated_header_divergence(
 pub(crate) fn power_section(c: &PanelsCtx<'_>, bridge_attached: bool) -> String {
     let _tf = tf_of(c);
     let p = c.power;
-    let mut h = String::from("<section id=\"tab-power\">\n<div class=\"pv2-root\">\n<h2>耗电洞察（高耗电时段拆解与窗内应用归因）</h2>\n");
+    let mut h = String::from(
+        "<section id=\"tab-power\">\n<div class=\"pv2-root\">\n<h2>耗电洞察（高耗电时段拆解与窗内应用归因）</h2>\n",
+    );
     h.push_str(POWER_BILINGUAL_CSS);
     h.push_str(&format!(
         "<p class=\"pv2-note\">时区：{} · 数据来源分面展示，不跨 nature 求和。时段内 per-app mAh 只在多快照差分边界吻合时给精确值；单快照绝不把累计 mAh 摊入时段。</p>",
@@ -1242,6 +2247,7 @@ pub(crate) fn power_section(c: &PanelsCtx<'_>, bridge_attached: bool) -> String 
         || !p.overview_vendor_rm_svg.is_empty()
         || !p.overview_current_svg.is_empty()
         || !p.overview_soc_svg.is_empty()
+        || !p.overview_current_points.is_empty()
     {
         h.push_str("<h3>多源时间曲线总览（库仑计与 SOC 对照）</h3>\n");
         if !p.overview_dual_svg.is_empty() {
@@ -1282,21 +2288,17 @@ pub(crate) fn power_section(c: &PanelsCtx<'_>, bridge_attached: bool) -> String 
             }
             h.push_str("</div>");
         }
-        if !p.overview_vendor_rm_svg.is_empty() || !p.overview_current_svg.is_empty() {
+        if !p.overview_vendor_rm_svg.is_empty() {
             h.push_str("<div class=\"pv2-ov-grid\">");
-            if !p.overview_vendor_rm_svg.is_empty() {
-                h.push_str(&format!(
-                    "<div class=\"pv2-card\"><h3>厂商 RM 对照曲线（vendor_reported）</h3>{}</div>",
-                    p.overview_vendor_rm_svg
-                ));
-            }
-            if !p.overview_current_svg.is_empty() {
-                h.push_str(&format!(
-                    "<div class=\"pv2-card\"><h3>电池电流曲线（mA）</h3>{}</div>",
-                    p.overview_current_svg
-                ));
-            }
+            h.push_str(&format!(
+                "<div class=\"pv2-card\"><h3>厂商 RM 对照曲线（vendor_reported）</h3>{}</div>",
+                p.overview_vendor_rm_svg
+            ));
             h.push_str("</div>");
+        }
+        // UI-2：电池电流曲线移出两列网格，独占整行（交互卡片：展开大图/范围切换/放电放大）。
+        if !p.overview_current_svg.is_empty() || !p.overview_current_points.is_empty() {
+            h.push_str(&current_curve_card(c));
         }
     }
 
@@ -1577,6 +2579,20 @@ pub(crate) fn power_section(c: &PanelsCtx<'_>, bridge_attached: bool) -> String 
             ));
         }
         h.push_str("</div>");
+    }
+    // N-4：模型 per-app mAh 排名卡内覆盖率提示（同源函数；仅 underestimated=true 输出告警框，
+    // 说明未覆盖部分不在排名中；正常覆盖时仅一行口径文字，避免误报）。
+    if let Some(cov) = p.model_coverage.as_ref() {
+        if let Some(warn) = crate::power_insights::model_coverage_warning_html(cov) {
+            h.push_str(&format!(
+                "<div class=\"pv2-card pv2-model-cov-warn\" id=\"pv2-cum-model-cov\">{warn}</div>"
+            ));
+        } else {
+            h.push_str(&format!(
+                "<p class=\"pv2-note\" id=\"pv2-cum-model-cov\">{}</p>",
+                esc(&cov.notice_zh)
+            ));
+        }
     }
     if p.power_use_has_data {
         h.push_str(&help_block(
@@ -1920,14 +2936,22 @@ pub(crate) fn power_section(c: &PanelsCtx<'_>, bridge_attached: bool) -> String 
         // UID 分量堆叠排行（解析器已读取 UID 行内括号分量，图表与 15 行详情一一对应）
         if !sec.uid_rows.is_empty() {
             let mut sorted_uids: Vec<_> = sec.uid_rows.iter().collect();
+            // P2-2：total_mah=None 显式排最后（不补假 0），Some 按降序。
             sorted_uids.sort_by(|a, b| {
-                b.total_mah
-                    .partial_cmp(&a.total_mah)
+                let av = a.total_mah.unwrap_or(f64::NEG_INFINITY);
+                let bv = b.total_mah.unwrap_or(f64::NEG_INFINITY);
+                bv.partial_cmp(&av)
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.uid.cmp(&b.uid))
             });
+            // P2-2：无行首总量（None）的行不参与堆叠排行（不对 None 画假 0 条），单独注记 N/A。
+            let none_total_n = sorted_uids.iter().filter(|u| u.total_mah.is_none()).count();
+            let ranked_uids: Vec<_> = sorted_uids
+                .iter()
+                .filter(|u| u.total_mah.is_some())
+                .collect();
             let mut uid_rows_svg: Vec<(String, Vec<StackSeg>)> = Vec::new();
-            for u in sorted_uids.iter().take(15) {
+            for u in ranked_uids.iter().take(15) {
                 let mut comps: Vec<_> = u.components.iter().collect();
                 comps.sort_by(|a, b| {
                     b.mah
@@ -1961,6 +2985,11 @@ pub(crate) fn power_section(c: &PanelsCtx<'_>, bridge_attached: bool) -> String 
                 1080,
                 false,
             ));
+            if none_total_n > 0 {
+                h.push_str(&format!(
+                    "<p class=\"pv2-note\">其中 {none_total_n} 行无行首总量（N/A），未参与堆叠排行（不补假 0）。</p>"
+                ));
+            }
             h.push_str("</details>");
         }
         if p.estimated_power.skipped_uid_rows > 0 {
@@ -1984,7 +3013,9 @@ fn snapshot_card_html(sw: &SnapshotWindowView, is_total: bool) -> String {
     };
     let mut h = format!(
         "<div class=\"pv2-card\" id=\"{dom_id}\" data-snap-card=\"1\" data-sort-mah=\"{sm}\" data-sort-rate=\"{sr}\" data-from-us=\"{from}\">",
-        sm = sw.sort_mah_milli, sr = sw.sort_rate_milli, from = sw.from_us.unwrap_or(0)
+        sm = sw.sort_mah_milli,
+        sr = sw.sort_rate_milli,
+        from = sw.from_us.unwrap_or(0)
     );
     let title = if is_total {
         "全程（total_delta，首→末）".to_string()
@@ -2129,7 +3160,9 @@ fn drain_window_card(
     };
     let mut ov_chips = format!(
         "<span class=\"pv2-dw-chip pv2-dw-chip-main\" title=\"{tip}\"><span class=\"pv2-dw-chip-k\">{k}</span><strong class=\"pv2-dw-chip-v\">{v}</strong></span>",
-        tip = esc(&drop_tip), k = drop_key, v = esc(&drop_val)
+        tip = esc(&drop_tip),
+        k = drop_key,
+        v = esc(&drop_val)
     );
     if let Some(sc) = w.cards.iter().find(|c| c.label.starts_with("SOC")) {
         ov_chips.push_str(&format!(
@@ -2234,7 +3267,7 @@ fn drain_window_card(
     } else {
         ""
     };
-    h.push_str(&format!("<div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr><th>#</th><th>应用 / UID</th><th title=\"窗内唤醒锁累计持有时长（— 表示未持锁，该行因 Job/白名单活动入榜）\">持锁时长</th><th title=\"该 UID 窗内唤醒锁合并区间覆盖时长 ÷ 窗口时长\">覆盖占比</th><th>Job / 唤醒 / 白名单（仅列非零项）</th>{cpu_th}</tr></thead><tbody class=\"pv2-app-tbody\">"));
+    h.push_str(&format!("<div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr><th>#</th><th>应用 / UID</th><th title=\"窗内 tag 分段持锁时长（history w 位 tag 观察分段累计，非独占单锁、非 checkin 累计）\">持锁时长</th><th title=\"该 UID 窗内 tag 分段合并覆盖时长 ÷ 窗口时长\">覆盖占比</th><th>Job / 唤醒 / 白名单（仅列非零项）</th>{cpu_th}</tr></thead><tbody class=\"pv2-app-tbody\">"));
     for (ri, r) in w.app_rows.iter().enumerate() {
         let extra = ri >= 10;
         let row_style = if extra { " style=\"display:none\"" } else { "" };
@@ -2369,9 +3402,10 @@ fn drain_window_card(
         }
         h.push_str("</details>");
     }
-    h.push_str("<p class=\"pv2-note\"><strong>唤醒锁名 Top5（按窗内持有总时长，锁名完整显示，悬停整行看时长）</strong></p>");
+    h.push_str("<p class=\"pv2-note\"><strong>唤醒锁名 Top5（history w 位 tag 观察分段窗内累计 · 非独占单锁持有）</strong></p>");
+    h.push_str("<p class=\"pv2-sub-note\">口径说明：此处按 history w 全局位的闭合 tag 观察分段累计窗内重叠（未闭合不外推），不等于 checkin partial_time_msec（分摊时间）或 partial_total_duration_msec（非分摊实际总时长，since-reset 累计），也不等于 w 全局位总时长（并发合并）。单锁权威累计见 Timeline 内 Userspace Wakelocks checkin 表。</p>");
     if w.lock_rows.is_empty() {
-        h.push_str("<p class=\"pv2-muted\">窗内无持续 ≥1 秒的可归因 wakelock 锁名区间</p>");
+        h.push_str("<p class=\"pv2-muted\">窗内无 ≥1 秒的已闭合 w 位 tag 观察分段</p>");
     }
     for (name, val, wp) in &w.lock_rows {
         let wpv: f64 = wp.parse().unwrap_or(0.0);
@@ -2489,7 +3523,9 @@ fn reason_zh(code: Option<&str>) -> String {
 }
 
 pub(crate) fn capabilities_section(c: &PanelsCtx<'_>) -> String {
-    let mut h = String::from("<section id=\"tab-capabilities\">\n<div class=\"pv2-root\" id=\"pv2-mod-cap\">\n<h2>模块 · 解析能力矩阵（Capabilities）</h2>\n");
+    let mut h = String::from(
+        "<section id=\"tab-capabilities\">\n<div class=\"pv2-root\" id=\"pv2-mod-cap\">\n<h2>模块 · 解析能力矩阵（Capabilities）</h2>\n",
+    );
     h.push_str(&cap_mod_nav(c));
     h.push_str(&explain_card(
         "解析器对这份 bugreport 各数据字段的“支持程度清单”（capabilities/v1 类别级 + capability-detail/v1 字段级）：哪些字段完整解析、哪些部分解析、哪些不支持。",
@@ -2624,7 +3660,9 @@ pub(crate) fn capabilities_section(c: &PanelsCtx<'_>) -> String {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn series_section(c: &PanelsCtx<'_>) -> String {
-    let mut h = String::from("<section id=\"tab-series\">\n<div class=\"pv2-root\" id=\"pv2-mod-series\">\n<h2>模块 · 序列来源性质目录（Series）</h2>\n");
+    let mut h = String::from(
+        "<section id=\"tab-series\">\n<div class=\"pv2-root\" id=\"pv2-mod-series\">\n<h2>模块 · 序列来源性质目录（Series）</h2>\n",
+    );
     h.push_str(&cap_mod_nav(c));
     h.push_str(&explain_card(
         "时间序列的“来源身份证”目录（series-metadata/v1）：列出每条曲线/序列的 nature（来源性质）、解析器来源 adapter_ref 和 schema 指纹。",
@@ -2753,7 +3791,9 @@ pub(crate) fn series_section(c: &PanelsCtx<'_>) -> String {
 
 pub(crate) fn evidence_section(c: &PanelsCtx<'_>) -> String {
     let tf = tf_of(c);
-    let mut h = String::from("<section id=\"tab-evidence\">\n<div class=\"pv2-root\">\n<h2>有限证据浏览（可读时间、单位值摘要）</h2>\n");
+    let mut h = String::from(
+        "<section id=\"tab-evidence\">\n<div class=\"pv2-root\">\n<h2>有限证据浏览（可读时间、单位值摘要）</h2>\n",
+    );
     let limit = 200usize.min(c.records.len());
     let shown = &c.records[..limit];
     let mut metrics: BTreeSet<String> = BTreeSet::new();
@@ -2829,7 +3869,9 @@ fn rule_title_zh(rule_id: &str) -> String {
 
 pub(crate) fn findings_section(c: &PanelsCtx<'_>) -> String {
     let f = c.findings;
-    let mut h = String::from("<section id=\"tab-findings\">\n<div class=\"pv2-root\" id=\"pv2-mod-findings\">\n<h2>模块 · 聚合记录规则信号（Findings）</h2>\n");
+    let mut h = String::from(
+        "<section id=\"tab-findings\">\n<div class=\"pv2-root\" id=\"pv2-mod-findings\">\n<h2>模块 · 聚合记录规则信号（Findings）</h2>\n",
+    );
     h.push_str(&find_mod_nav(c));
     let rule_total = f.rules.len();
     let skip_n = f.skipped.len();
@@ -3029,7 +4071,9 @@ fn entity_sub(key: &str) -> String {
 pub(crate) fn job_pairs_section(c: &PanelsCtx<'_>) -> Option<String> {
     let v = c.job_pairs?;
     let tf = tf_of(c);
-    let mut h = String::from("<section id=\"tab-job-pairs\">\n<div class=\"pv2-root\" id=\"pv2-mod-job-pairs\">\n<h2>模块 · 后台任务运行配对（Job Pairs）</h2>\n");
+    let mut h = String::from(
+        "<section id=\"tab-job-pairs\">\n<div class=\"pv2-root\" id=\"pv2-mod-job-pairs\">\n<h2>模块 · 后台任务运行配对（Job Pairs）</h2>\n",
+    );
     h.push_str(&job_mod_nav(c));
     h.push_str(&explain_card(
         "把 Android JobScheduler 的两类记录按（UID + Job 服务名）配对的结果：调度/运行侧统计（jb：跑了多久、跑了几次、后台跑了多久）与任务完成记录（jbc：任务结束及停止原因计数）。",
@@ -3328,19 +4372,33 @@ pub(crate) fn job_pairs_section(c: &PanelsCtx<'_>) -> Option<String> {
 
 pub(crate) fn b2_section(c: &PanelsCtx<'_>) -> Option<String> {
     let v = c.history_findings?;
-    let mut h = String::from("<section id=\"tab-history-findings\">\n<div class=\"pv2-root\" id=\"pv2-mod-b2\">\n<h2>模块 · 历史时序规则信号（B2 History）</h2>\n");
+    let mut h = String::from(
+        "<section id=\"tab-history-findings\">\n<div class=\"pv2-root\" id=\"pv2-mod-b2\">\n<h2>模块 · 历史时序规则信号（B2 History）</h2>\n",
+    );
     h.push_str(&find_mod_nav(c));
     h.push_str(&explain_card(
-        "基于 batterystats 历史事件流（history projection）重建状态区间后评估的 4 类时序规则：B-DOZE-INTRUSION（Doze 休眠期内持有唤醒锁）、B-KWL-SESSION（单个唤醒锁连续持有超阈值）、B-SCREEN-OFF-DRAIN（灭屏时段掉电速率达阈值）、B-WAKEUP-STORM（滑动窗口内唤醒事件密集聚簇）。",
+        "基于 batterystats 历史投影声明 6 条时序规则：默认评估 B-CHG-ANOMALY、B-DSG-RAPID、B-SCREEN-OFF-DRAIN（灭屏掉电速率）、B-WAKEUP-STORM（唤醒聚簇）；B-KWL-SESSION 与 B-DOZE-INTRUSION 两条锁区间规则默认跳过（RULE_PENDING_VALIDATION），显式开启 enabled=1 后也须通过 Ewl 流一致性门与 checkin app.wakelock 对账门。",
         "做待机掉电、夜间耗电、异常唤醒分析的人——这是本组里与“什么时候耗电/被谁唤醒”最直接相关的规则模块。",
-        "直接给出可疑时间窗的线索：唤醒锁长会话说明某 uid 长时间阻止 CPU 休眠；唤醒风暴说明短时间内唤醒事件密集（如闹钟/推送/网络唤醒反复触发）；Doze 侵入与灭屏掉电则定位系统已进入省电态却仍被拉起的时段。可点卡片上的「打开 Timeline」去对照泳道。",
-        "规则结果属于“启发式阈值下的事实比较”，不是因果判决（例如唤醒锁长会话若跨 history 记录边界会被标 censored，表示区间右端被截断）；部分规则若缺少前置 token 或遇到解析跳变会被跳过并在下方列出原因。与底部「聚合记录规则信号（Findings）」的区别：B2 读时间序列历史事件，Findings 读 checkin 聚合累计值。",
+        "长锁与 Doze 侵入结论不再直接采信 history w/Ewl 事件流配对：w 是系统全局嵌套位（裸 w= 只是 tag 观察），Ewl 裸值为起始快照且 +/- 受 mRecordAllHistory 门控。排查单锁长持有时请优先看 checkin Userspace Wakelocks 聚合表（partial_max_duration_msec / partial_total_duration_msec）与 Timeline 锁泳道对照。",
+        "规则结果属于“启发式阈值下的事实比较”，不是因果判决；默认跳过的锁规则在下方「跳过规则与原因」及上方提示中给出明确 reason_code。开启的锁规则若出现跳行、重复 acquire、孤儿释放、池身份未解析或与 checkin 单次最长/累计矛盾，会整规则 skip 而不输出部分区间（未闭合会话绝不外推到窗末）。",
     ));
     h.push_str(&format!(
         "<p class=\"pv2-note\">观测 report_version={} · {} · 规则阈值与跳过原因透明展示。</p>",
         v.report_version,
         esc(&v.window.axis.clone().unwrap_or_else(|| "wall_clock".into()))
     ));
+    let lock_skips: Vec<String> = v
+        .skipped
+        .iter()
+        .filter(|s| s.rule_id == "B-KWL-SESSION" || s.rule_id == "B-DOZE-INTRUSION")
+        .map(|s| format!("{}（{}）", s.rule_id, s.reason_code))
+        .collect();
+    if !lock_skips.is_empty() {
+        h.push_str(&format!(
+            "<p class=\"pv2-note\" id=\"pv2-b2-lock-skip-note\">锁区间规则未进入异常信号：{}。需完整跳过详情可展开下方「跳过规则与原因」。</p>",
+            esc(&lock_skips.join(" · "))
+        ));
+    }
     let mut rc: BTreeMap<String, usize> = BTreeMap::new();
     for f in &v.findings {
         *rc.entry(f.rule_id.clone()).or_default() += 1;
@@ -3482,7 +4540,9 @@ fn jbc_metric_zh(k: &str) -> &str {
 
 pub(crate) fn jbc_section(c: &PanelsCtx<'_>) -> Option<String> {
     let d = c.jbc?;
-    let mut h = String::from("<section id=\"tab-jbc-diagnostics\">\n<div class=\"pv2-root\" id=\"pv2-mod-jbc\">\n<h2>模块 · 任务完成与停止原因诊断（JBC Diagnostics）</h2>\n");
+    let mut h = String::from(
+        "<section id=\"tab-jbc-diagnostics\">\n<div class=\"pv2-root\" id=\"pv2-mod-jbc\">\n<h2>模块 · 任务完成与停止原因诊断（JBC Diagnostics）</h2>\n",
+    );
     h.push_str(&job_mod_nav(c));
     h.push_str(&explain_card(
         "Job Pairs 完成侧的统计诊断（jbc-diagnostics/v1，JBC = Job Battery Completion 完成记录）：汇总配对覆盖率、完成记录有效率/丢弃比，以及各“停止原因索引”出现的次数与占比。",
@@ -3703,7 +4763,9 @@ pub(crate) fn ctf_section(c: &PanelsCtx<'_>) -> Option<String> {
         color_at(pos).to_string()
     };
 
-    let mut h = String::from("<section id=\"tab-ctf\">\n<div class=\"pv2-root\" id=\"pv2-mod-ctf\">\n<h2>模块 · 应用 CPU 频率驻留时间（CTF）</h2>\n");
+    let mut h = String::from(
+        "<section id=\"tab-ctf\">\n<div class=\"pv2-root\" id=\"pv2-mod-ctf\">\n<h2>模块 · 应用 CPU 频率驻留时间（CTF）</h2>\n",
+    );
     h.push_str(&cpu_mod_nav(c));
     h.push_str(&explain_card(
         "按应用 / UID 统计的 CPU 频率驻留时长（app.cpu_freq_time）：在统计时间段内，每个应用分别在各档 CPU 频率上累计运行了多少毫秒（总驻留），其中在灭屏状态下累计运行了多少毫秒（灭屏驻留）。",
@@ -3810,7 +4872,9 @@ pub(crate) fn gcf_section(c: &PanelsCtx<'_>) -> Option<String> {
     for r in &v.rows {
         by_idx.entry(r.frequency_index).or_insert(r.freq_khz);
     }
-    let mut h = String::from("<section id=\"tab-gcf\">\n<div class=\"pv2-root\" id=\"pv2-mod-gcf\">\n<h2>模块 · CPU 支持的频率档位表（GCF）</h2>\n");
+    let mut h = String::from(
+        "<section id=\"tab-gcf\">\n<div class=\"pv2-root\" id=\"pv2-mod-gcf\">\n<h2>模块 · CPU 支持的频率档位表（GCF）</h2>\n",
+    );
     h.push_str(&cpu_mod_nav(c));
     h.push_str(&explain_card(
         "CPU 支持的频率档位清单（GCF = Global CPU Frequency data，system.cpu_freq_table）：列出日志里每个频率编号（frequency_index）对应的频率值（kHz，页面已换算为 MHz）。它是一份静态查找表，供上方 CTF 把频率编号翻译成 MHz。",
@@ -3884,7 +4948,9 @@ pub(crate) fn awl_section(c: &PanelsCtx<'_>) -> Option<String> {
             .cmp(&a.total_time_msec.unwrap_or(0))
             .then_with(|| a.entity_key.cmp(&b.entity_key))
     });
-    let mut h = String::from("<section id=\"tab-awl\">\n<div class=\"pv2-root\" id=\"pv2-mod-awl\">\n<h2>模块 · 聚合唤醒锁（AWL）</h2>\n");
+    let mut h = String::from(
+        "<section id=\"tab-awl\">\n<div class=\"pv2-root\" id=\"pv2-mod-awl\">\n<h2>模块 · 聚合唤醒锁（AWL）</h2>\n",
+    );
     h.push_str(&lock_mod_nav(c));
     h.push_str(&explain_card(
         "聚合唤醒锁（AWL = Aggregated Wakelock，app.aggregated_wakelock）：系统按 UID/组件标签汇总记录的应用唤醒锁持有统计，给出总持锁时长（total_time_msec）和后台持锁时长（bg_time_msec）。它不同于 Timeline 里逐次的 wakelock 名称记录，而是按实体汇总的时长表。",
@@ -4088,7 +5154,9 @@ pub(crate) fn fgs_section(c: &PanelsCtx<'_>) -> Option<String> {
             .cmp(&a.total_time_msec.unwrap_or(0))
             .then_with(|| a.entity_key.cmp(&b.entity_key))
     });
-    let mut h = String::from("<section id=\"tab-fgs\">\n<div class=\"pv2-root\" id=\"pv2-mod-fgs\">\n<h2>模块 · 前台服务（FGS）</h2>\n");
+    let mut h = String::from(
+        "<section id=\"tab-fgs\">\n<div class=\"pv2-root\" id=\"pv2-mod-fgs\">\n<h2>模块 · 前台服务（FGS）</h2>\n",
+    );
     h.push_str(&job_mod_nav(c));
     h.push_str(&explain_card(
         "前台服务（FGS = Foreground Service，app.foreground_service）：应用通过通知栏常驻通知声明正在执行用户可感知的任务（如音乐播放、导航、同步、语音助手）。系统给予较高优先级，不轻易冻结或回收。",
@@ -4174,7 +5242,9 @@ pub(crate) fn wmct_section(c: &PanelsCtx<'_>) -> Option<String> {
             .cmp(&a.total_time_msec.unwrap_or(0))
             .then_with(|| a.entity_key.cmp(&b.entity_key))
     });
-    let mut h = String::from("<section id=\"tab-wmct\">\n<div class=\"pv2-root\" id=\"pv2-mod-wmct\">\n<h2>模块 · WiFi 组播锁（WMCT）</h2>\n");
+    let mut h = String::from(
+        "<section id=\"tab-wmct\">\n<div class=\"pv2-root\" id=\"pv2-mod-wmct\">\n<h2>模块 · WiFi 组播锁（WMCT）</h2>\n",
+    );
     h.push_str(&lock_mod_nav(c));
     h.push_str(&explain_card(
         "WiFi 组播锁时间（WMCT = WiFi Multicast，system.wifi_multicast）：统计系统范围内持有 WiFi 组播锁（WifiManager.MulticastLock）的累计时长与次数。组播锁允许应用接收局域网组播/广播包（如 mDNS 设备发现、SSDP 投屏发现、DLNA）。",
@@ -4381,6 +5451,7 @@ mod tests {
                     &crate::power_insights::PowerInsightsInput {
                         raw_records: &[],
                         history_records: &[],
+                        lock_facts: None,
                         clear_times_us: &[],
                         overflow_time_us: None,
                         report_version: Some(36),
@@ -4766,6 +5837,175 @@ DUMP OF SERVICE battery:
         assert!(h.contains("合计 0 条不等于「设备无异常」") || h.contains("合计 0 不等于"));
     }
 
+    fn classic_bh_minimal_data() -> crate::bh_report_model::BhReportData {
+        use crate::bh_report_model::*;
+        let core = BhSection {
+            id: "aggregated-checkin".into(),
+            title: "Aggregated Checkin Stats:".into(),
+            kind: BhSectionKind::Summary,
+            tables: vec![BhTable {
+                headers: vec!["Metric".into(), "Value".into()],
+                rows: vec![
+                    BhRow::new(vec!["Screen Off Uptime".into(), "47m29.29s".into()]),
+                    BhRow::new(vec!["App Wakeup Alarms".into(), "72 times".into()]),
+                    BhRow::new(vec!["<script>x</script>".into(), "1&2".into()]),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let inline = BhSection {
+            id: "userspace-wakelocks".into(),
+            title: "Userspace Wakelocks:".into(),
+            kind: BhSectionKind::Inline,
+            tables: vec![BhTable {
+                headers: vec!["Name".into()],
+                rows: vec![BhRow::new(vec!["wl-a".into()])],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        BhReportData {
+            system: BhSystemData {
+                realtime_text: "21h".into(),
+                sections: vec![core, inline],
+                sidebar: vec![],
+            },
+            history: BhHistoryData::default(),
+            app: BhAppData {
+                apps: vec![BhAppEntry {
+                    uid: 1000,
+                    name: "android".into(),
+                    option_label: "android".into(),
+                    sort_vals: [("audio.total_time_msec".to_string(), 1500.0)]
+                        .into_iter()
+                        .collect(),
+                }],
+                sort_options: vec![
+                    BhSortOption {
+                        value: "name".into(),
+                        label: "Name".into(),
+                        data_type: "".into(),
+                    },
+                    BhSortOption {
+                        value: "audio.total_time_msec".into(),
+                        label: "Audio time".into(),
+                        data_type: "duration".into(),
+                    },
+                ],
+                profiles: vec![],
+                device_capacity_mah: 4000.0,
+            },
+            notes: vec![],
+        }
+    }
+
+    fn classic_bh_view(data: Option<crate::bh_report_model::BhReportData>) -> crate::history_timeline::HistoryTimelineView {
+        use crate::history_timeline::{HistoryTimelineView, TimelineMeta, TruncateReason};
+        HistoryTimelineView {
+            face: "history-timeline/v1".into(),
+            source_mode: "read-time".into(),
+            source_id: "s".into(),
+            report_version: 35,
+            meta: TimelineMeta {
+                total_events: 0,
+                embedded_events: 0,
+                omitted_events: 0,
+                truncated: false,
+                reason: TruncateReason::None,
+                anchored: false,
+                unanchored_events: 0,
+                original_time_end_ms: None,
+                embedded_time_end_ms: None,
+                original_domain_start_ms: None,
+                original_domain_end_ms: None,
+                embedded_domain_start_ms: None,
+                embedded_domain_end_ms: None,
+                total_source_rows: 0,
+                embedded_source_rows: 0,
+                omitted_source_rows: 0,
+                source_truncated: false,
+                source_reason: TruncateReason::None,
+                source_original_domain_start_ms: None,
+                source_original_domain_end_ms: None,
+                source_embedded_domain_start_ms: None,
+                source_embedded_domain_end_ms: None,
+                source_sampled: false,
+                lane_items_total: 0,
+                lane_items_embedded: 0,
+                curve_points_total: 0,
+                curve_points_embedded: 0,
+            },
+            report_timezone: None,
+            event_log_start_ms: None,
+            warnings: Vec::new(),
+            warnings_total: 0,
+            unavailable_sources: Vec::new(),
+            pm_present: false,
+            curves: Vec::new(),
+            lanes: Vec::new(),
+            source_events: Vec::new(),
+            apps: Vec::new(),
+            broadcast_summary_skipped: 0,
+            supplemental: Default::default(),
+            raw_records: Vec::new(),
+            bh_report_data: data,
+            time_annotation_events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn summary_classic_bh_block_renders_core_expanded_and_escapes() {
+        let view = classic_bh_view(Some(classic_bh_minimal_data()));
+        let b = CtxBundle::new(&[]);
+        let mut c = b.ctx(&[], None, None, None, &[], None);
+        c.timeline_view = Some(&view);
+        let h = summary_section(&c);
+        assert!(h.contains("id=\"pv2-classic-bh-summary\""));
+        // 核心表行数与数据源一致（3 行）。
+        assert!(h.contains("Aggregated Checkin Stats:（3 行）"));
+        assert!(h.contains("72 times"));
+        // UI-5 label 口径注记。
+        assert!(h.contains("灭屏期间 CPU 清醒时长，非灭屏总时长"));
+        assert!(h.contains("口径注记"));
+        assert!(h.contains("*job.deadline*"));
+        // HTML 特殊字符被 escape。
+        assert!(h.contains("&lt;script&gt;x&lt;/script&gt;"));
+        assert!(h.contains("1&amp;2"));
+        assert!(!h.contains("<script>x</script>"));
+        // 核心展开（无 details 包裹核心表），其余分节折叠且不带 open。
+        assert!(h.contains("<details class=\"pv2-details\"><summary>Userspace Wakelocks:（1 行，点击展开）</summary>"));
+        assert!(!h.contains("<details open"));
+        // App Stats 折叠入口存在，指标列不截断。
+        assert!(h.contains("App Stats 按 App 指标总表（1 个应用 × 1 项指标"));
+        assert!(h.contains("Audio time"));
+        // 无重复 id：容器 id 只出现一次。
+        assert_eq!(h.matches("id=\"pv2-classic-bh-summary\"").count(), 1);
+        // 不引入 Timeline 冻结类名/锚点。
+        let block_start = h.find("id=\"pv2-classic-bh-summary\"").unwrap();
+        let block_end = h[block_start..].find("放电与耗电数据速览").map(|i| block_start + i).unwrap_or(h.len());
+        let block = &h[block_start..block_end];
+        assert!(!block.contains("class=\"tl-") && !block.contains("id=\"tl-"));
+        assert!(!block.contains(" active"));
+    }
+
+    #[test]
+    fn summary_classic_bh_block_none_source_no_fake_table() {
+        let view = classic_bh_view(None);
+        let b = CtxBundle::new(&[]);
+        let mut c = b.ctx(&[], None, None, None, &[], None);
+        c.timeline_view = Some(&view);
+        let h = summary_section(&c);
+        assert!(h.contains("id=\"pv2-classic-bh-summary\""));
+        assert!(h.contains("未加载经典 BH 汇总数据源"));
+        assert!(!h.contains("Aggregated Checkin Stats:（"));
+        // 无 timeline_view 时同样诚实降级，不 panic。
+        let mut c2 = b.ctx(&[], None, None, None, &[], None);
+        c2.timeline_view = None;
+        let h2 = summary_section(&c2);
+        assert!(h2.contains("未加载经典 BH 汇总数据源"));
+    }
+
     fn brightness_test_events() -> Vec<crate::history_timeline::TimelineSourceEvent> {
         vec![
             tl_ev("Battery History", "Screen", 0, 1_000, "true"),
@@ -4853,6 +6093,8 @@ DUMP OF SERVICE battery:
         assert!(h.contains("not dBm"));
         assert!(h.contains("pv2-tl-zh"));
         assert!(h.contains("pv2-tl-en"));
+        assert!(h.contains("id=\"pv2-tl-lock-ssot\""));
+        assert!(h.contains("partial_max_duration_msec"));
         assert!(!h.contains("<section"));
         assert!(!h.contains("#tab-timeline"));
         let hidden = timeline_calibration_panel(&c, true);
@@ -4868,5 +6110,440 @@ DUMP OF SERVICE battery:
         assert!(html.contains("屏幕 &lt;高亮&gt;"));
         assert!(html.contains("Screen &lt;bright&gt;"));
         assert!(POWER_BILINGUAL_CSS.contains("html[lang=\"en\"]"));
+    }
+
+    fn ssot_hist_rec(
+        id: u8,
+        entity: &str,
+        token: &str,
+        tr: &str,
+        t_ms: i64,
+        pool_uid: i64,
+    ) -> bh_record::StandardRecord {
+        use bh_domain::entity::EntityKey;
+        use bh_domain::ids::{Id32, RecordKind};
+        use bh_domain::order::CanonicalOrderKey;
+        use bh_domain::quality::Quality;
+        use bh_domain::scope::AggregationScope;
+        use bh_domain::time::{Clock, SegmentId, TimePoint, TimeQuality};
+        let metric = if entity.is_empty() {
+            "system.history.event"
+        } else {
+            "app.history.event"
+        };
+        let scope = AggregationScope::since_charged();
+        let t_us = t_ms * 1000;
+        let key = CanonicalOrderKey {
+            clock: Clock::WallClock,
+            segment_id: SegmentId(0),
+            optional_time: Some(t_us),
+            entity_key: EntityKey(entity.to_string()),
+            record_kind: RecordKind::Sample,
+            metric_name: metric.to_string(),
+            scope_key: scope.scope_key(),
+            source_id: Id32([9; 32]),
+            record_id: Id32([id; 32]),
+        };
+        let mut values = BTreeMap::new();
+        values.insert(
+            "token".into(),
+            bh_record::RecordValue::Str(token.to_string()),
+        );
+        if !tr.is_empty() {
+            values.insert(
+                "transition".into(),
+                bh_record::RecordValue::Str(tr.to_string()),
+            );
+        }
+        values.insert(
+            "source_event_seq".into(),
+            bh_record::RecordValue::Int(id as i64),
+        );
+        values.insert("token_index".into(), bh_record::RecordValue::Int(0));
+        if token == "Ewl" {
+            values.insert("pool_index".into(), bh_record::RecordValue::Int(7));
+            values.insert("pool_uid".into(), bh_record::RecordValue::Int(pool_uid));
+            values.insert(
+                "pool_string".into(),
+                bh_record::RecordValue::Str("FakeLongLock".to_string()),
+            );
+        }
+        bh_record::StandardRecord {
+            id: key.record_id,
+            order_key: key,
+            scope,
+            time: Some(TimePoint::new(
+                Clock::WallClock,
+                t_us,
+                SegmentId(0),
+                TimeQuality::Exact,
+            )),
+            values,
+            quality: Quality::measured(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn b2_default_lock_skip_and_timeline_ssot_panel_share_facts() {
+        // 1h Doze + 未闭合 Ewl（旧规则会生成满段 1h intrusion）+ 闭合 2h Ewl（若无对账会报长锁）
+        let hist = vec![
+            ssot_hist_rec(1, "", "Sd", "+", 0, 0),
+            ssot_hist_rec(2, "uid|10123|0", "Ewl", "", 0, 10123),
+            ssot_hist_rec(3, "uid|10123|0", "Ewl", "+", 10_000, 10123),
+            ssot_hist_rec(4, "uid|10123|0", "Ewl", "-", 7_210_000, 10123),
+        ];
+        let report =
+            crate::history_findings::derive_history_findings(&hist, &"0".repeat(64), 0, &[], None);
+        assert!(report
+            .findings
+            .iter()
+            .all(|f| f.rule_id != "B-KWL-SESSION" && f.rule_id != "B-DOZE-INTRUSION"));
+        let view = crate::build_history_findings_view(&report, "src-ssot", 36);
+        let facts = crate::history_lock_facts::build_history_lock_facts(&hist, &[], 0, &[], None);
+        let power_view = crate::power_insights::build_power_insights(
+            &crate::power_insights::PowerInsightsInput {
+                raw_records: &[],
+                history_records: &hist,
+                lock_facts: Some(&facts),
+                clear_times_us: &[],
+                overflow_time_us: None,
+                report_version: Some(36),
+                raw_text: None,
+                vendor: None,
+                power_window: None,
+                report_timezone: Some("Asia/Shanghai"),
+                extra_packages: &[],
+                finding_windows: &[],
+                evidence_gate: true,
+                source_id: "src-ssot",
+            },
+            &crate::PowerInsightsConfig::default(),
+        );
+
+        let b = CtxBundle::new(&[]);
+        let mut c = b.ctx(&[], None, None, None, &[], None);
+        c.history_findings = Some(&view);
+        c.power = &power_view;
+
+        let b2_html = b2_section(&c).unwrap();
+        assert!(b2_html.contains("id=\"pv2-b2-lock-skip-note\""));
+        assert!(b2_html.contains("RULE_PENDING_VALIDATION"));
+        assert!(b2_html.contains("B2 本次无异常命中"));
+
+        let tl_view = crate::history_timeline::build_history_timeline_view_with_context(
+            &[],
+            "src-ssot",
+            36,
+            &crate::history_timeline::TimelineContext::default(),
+        );
+        c.timeline_view = Some(&tl_view);
+        let tl_html = timeline_calibration_panel(&c, false);
+        assert!(tl_html.contains("id=\"pv2-tl-lock-ssot\""));
+        assert!(tl_html.contains("B-KWL-SESSION=RULE_PENDING_VALIDATION"));
+        assert!(tl_html.contains("B-DOZE-INTRUSION=RULE_PENDING_VALIDATION"));
+        assert!(!tl_html.contains("#tab-timeline"));
+    }
+
+    // ---- K6b：UI-1 / UI-2 / N-4 / N-6 / 原则5 / P2-2 新增测试 ----
+
+    fn k6b_vendor_series(
+        metric: &str,
+        unit: &str,
+        samples: &[(i64, i64)],
+    ) -> bh_vendor::VendorSeries {
+        bh_vendor::VendorSeries {
+            metric_name: metric.to_string(),
+            entity_ref: "hardware:battery".to_string(),
+            unit: unit.to_string(),
+            clock: bh_vendor::VendorClock::WallClock,
+            epoch: bh_vendor::VendorEpoch::UnixUs,
+            valid_from: samples.first().map(|s| s.0).unwrap_or(0),
+            valid_to: samples.last().map(|s| s.0).unwrap_or(1),
+            samples: samples
+                .iter()
+                .map(|(t, v)| bh_vendor::VendorSample { t: *t, value: *v })
+                .collect(),
+            gaps: vec![],
+            reason_code: "VENDOR_EXTENSION".to_string(),
+        }
+    }
+
+    fn k6b_vendor_ingest(series: Vec<bh_vendor::VendorSeries>) -> bh_vendor::VendorIngest {
+        bh_vendor::VendorIngest {
+            document: bh_vendor::VendorExtension {
+                format: "vendor-extension/v1".to_string(),
+                schema_fingerprint: "0".repeat(64),
+                vendor_id: "xiaomi".to_string(),
+                adapter_version: "1".to_string(),
+                provenance: bh_vendor::VendorProvenance {
+                    source_form: bh_vendor::SourceForm::SidecarFile,
+                    sample_origin: "synthetic".to_string(),
+                    collected_at: "2026-01-01T00:00:00Z".to_string(),
+                    section_name: None,
+                },
+                nature: bh_vendor::VendorNature::VendorReported,
+                calibrated: false,
+                series,
+            },
+            source_id: "k6b-test".to_string(),
+        }
+    }
+
+    fn k6b_empty_view() -> crate::power_insights::PowerInsightsView {
+        CtxBundle::new(&[]).power
+    }
+
+    #[test]
+    fn ui1_summary_battery_status_cycle_and_vendor_long_coverage() {
+        let t0: i64 = 1_798_208_506_000_000;
+        let h: i64 = 3_600_000_000;
+        let vendor = k6b_vendor_ingest(vec![
+            // 单点 0 毛刺（3 → 0 → 28）应剔除，首末 3 → 28。
+            k6b_vendor_series("mca.csv.bms_cycle_count", "count", &[(t0, 3), (t0 + h, 0), (t0 + 2 * h, 28)]),
+            k6b_vendor_series("mca.csv.soh", "percent", &[(t0, 92), (t0 + 2 * h, 91)]),
+            k6b_vendor_series("mca.csv.fcc", "mAh", &[(t0, 4300), (t0 + 2 * h, 4350)]),
+            k6b_vendor_series("mca.csv.uisoc", "percent", &[(t0, 80), (t0 + 2 * h, 60)]),
+            k6b_vendor_series("mca.csv.temp", "deci_celsius", &[(t0, 310), (t0 + 2 * h, 340)]),
+            k6b_vendor_series("mca.csv.volt", "mV", &[(t0, 3900), (t0 + 2 * h, 3800)]),
+            k6b_vendor_series("mca.csv.curr", "mA", &[(t0, 100), (t0 + h, -500), (t0 + 2 * h, 150)]),
+        ]);
+        let view = crate::power_insights::build_power_insights(
+            &crate::power_insights::PowerInsightsInput {
+                raw_records: &[],
+                history_records: &[],
+                lock_facts: None,
+                clear_times_us: &[],
+                overflow_time_us: None,
+                report_version: Some(36),
+                raw_text: None,
+                vendor: Some(&vendor),
+                power_window: None,
+                report_timezone: Some("Asia/Shanghai"),
+                extra_packages: &[],
+                finding_windows: &[],
+                evidence_gate: true,
+                source_id: "k6b-test",
+            },
+            &crate::PowerInsightsConfig::default(),
+        );
+        let bs = &view.summary_battery_status;
+        assert_eq!(bs.cycle_first, Some(3.0));
+        assert_eq!(bs.cycle_last, Some(28.0));
+        assert_eq!(bs.cycle_glitch_removed, 1);
+        assert_eq!(bs.soh_pct, Some(91.0));
+        assert!(bs.fcc_vendor);
+        assert_eq!(bs.temp_c, Some(34.0));
+        assert_eq!(bs.soc_first_pct, Some(80.0));
+        assert_eq!(bs.soc_last_pct, Some(60.0));
+        assert!(!view.summary_vendor_long_series.is_empty());
+        assert!(!view.overview_current_points.is_empty());
+        // skip_serializing：序列化 JSON 不含新字段（schema/字节不变）。
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains("overview_current_points"));
+        assert!(!json.contains("summary_battery_status"));
+        assert!(!json.contains("summary_vendor_long_series"));
+        assert!(!json.contains("overview_current_source_label"));
+
+        let b = CtxBundle::new(&[]);
+        let mut c = b.ctx(&[], None, None, None, &[], None);
+        c.power = &view;
+        let html = summary_section(&c);
+        assert!(html.contains("电池循环次数（BMS）"));
+        assert!(html.contains("3 → 28 次"));
+        assert!(html.contains("剔除单点 0 毛刺 1 处"));
+        assert!(html.contains("电池状态摘要（窗口读数与健康）"));
+        assert!(html.contains("BMS 满充容量（mAh）"));
+        assert!(html.contains("来源：厂商 CSV / nature=vendor_reported"));
+        assert!(html.contains("厂商长周期电流与 SOC 覆盖图（全周期）"));
+        assert!(html.contains("id=\"pv2-vendor-long-coverage\""));
+        assert!(html.contains("grid-column:1 / -1"));
+        // 放电动态条数标题（不再写死前 8 个）。
+        assert!(!html.contains("标准档前 8 个"));
+    }
+
+    #[test]
+    fn ui1_summary_no_vendor_na_not_fake_zero() {
+        let b = CtxBundle::new(&[]);
+        let c = b.ctx(&[], None, None, None, &[], None);
+        let html = summary_section(&c);
+        assert!(html.contains("电池循环次数（BMS）"));
+        assert!(html.contains("N/A（未获取厂商循环序列）"));
+        assert!(html.contains("N/A（未获取厂商长周期序列）"));
+        assert!(html.contains("电池状态摘要（窗口读数与健康）"));
+        assert!(!html.contains("0 → 0 次"));
+    }
+
+    #[test]
+    fn principle5_kpi_shows_matched_and_emitted() {
+        let mut b = CtxBundle::new(&[]);
+        b.findings.matched_count = 70;
+        b.findings.emitted_count = 64;
+        b.findings.truncated = true;
+        let report =
+            crate::history_findings::derive_history_findings(&[], &"0".repeat(64), 0, &[], None);
+        let mut view = crate::build_history_findings_view(&report, "src", 36);
+        view.matched_count = 5;
+        view.emitted_count = 3;
+        let mut c = b.ctx(&[], None, None, None, &[], None);
+        c.history_findings = Some(&view);
+        let html = summary_section(&c);
+        assert!(html.contains("命中 75 · 展示 67"));
+        assert!(html.contains("case：命中 70 展示 64"));
+        assert!(html.contains("B2：命中 5 展示 3"));
+        assert!(html.contains("默认跳过锁规则不计入"));
+    }
+
+    #[test]
+    fn n4_model_coverage_warning_in_summary_and_ranking() {
+        let mut view = k6b_empty_view();
+        view.model_coverage = crate::power_insights::model_coverage_view(Some(1000.0), Some(500.0));
+        assert!(view.model_coverage.as_ref().unwrap().underestimated);
+        let b = CtxBundle::new(&[]);
+        let mut c = b.ctx(&[], None, None, None, &[], None);
+        c.power = &view;
+        let sum = summary_section(&c);
+        assert!(sum.contains("id=\"pv2-sum-model-cov\""));
+        assert!(sum.contains("50.0%"));
+        assert!(sum.contains("不在 per-app 排名中"));
+        let pw = power_section(&c, false);
+        assert!(pw.contains("id=\"pv2-cum-model-cov\""));
+        assert!(pw.contains("不在 per-app 排名中"));
+        // 正常覆盖：不输出告警框，仅口径文字。
+        let mut view2 = k6b_empty_view();
+        view2.model_coverage = crate::power_insights::model_coverage_view(Some(1000.0), Some(1000.0));
+        assert!(!view2.model_coverage.as_ref().unwrap().underestimated);
+        c.power = &view2;
+        let sum2 = summary_section(&c);
+        assert!(!sum2.contains("pv2-model-cov-warn"));
+        assert!(sum2.contains("id=\"pv2-sum-model-cov\""));
+    }
+
+    #[test]
+    fn n6_current_sign_and_stats_note_in_current_card() {
+        let mut view = k6b_empty_view();
+        view.overview_current_points = vec![(0, 100.0), (3_600_000_000, 150.0)];
+        view.overview_current_source_label = "mca.csv.curr（放电正/充电负，vendor_reported）".to_string();
+        let b = CtxBundle::new(&[]);
+        let mut c = b.ctx(&[], None, None, None, &[], None);
+        c.power = &view;
+        let pw = power_section(&c, false);
+        assert!(pw.contains("id=\"pv2-current-curve-card\""));
+        assert!(pw.contains("充电电流取绝对值（原始充电电流为负）"));
+        assert!(pw.contains("mean 含短时亮屏/负载尖峰"));
+        assert!(pw.contains("展开大图"));
+        assert!(pw.contains("放电电流放大"));
+        assert!(pw.contains("data-pv2-cur-range=\"24h\""));
+        assert!(pw.contains("id=\"pv2-cur-points-data\""));
+    }
+
+    #[test]
+    fn p2_2_uid_none_total_na_and_sorted_last() {
+        use crate::estimated_power_text::{
+            EstimatedPowerParseResult, EstimatedPowerSection, PowerComponentMah, PowerUidPowerRow,
+        };
+        let comp = |key: &str, mah: f64| PowerComponentMah {
+            key: key.to_string(),
+            label_zh: key.to_string(),
+            mah,
+            apps_mah: None,
+            duration_ms: None,
+        };
+        let row = |uid: i64, total: Option<f64>, mah: f64| PowerUidPowerRow {
+            uid,
+            uid_raw: format!("u0a{uid}"),
+            total_mah: total,
+            buckets: vec![],
+            components: vec![comp("cpu", mah)],
+            by_mode: vec![],
+        };
+        let section = EstimatedPowerSection {
+            capacity_mah: Some(8000.0),
+            computed_drain_mah: Some(100.0),
+            actual_drain_mah: None,
+            raw_capacity_line: None,
+            global_components: vec![],
+            global_by_mode: vec![],
+            uid_rows: vec![row(1, None, 5.0), row(2, Some(50.0), 50.0), row(3, Some(20.0), 20.0)],
+        };
+        let mut view = k6b_empty_view();
+        view.estimated_power = EstimatedPowerParseResult {
+            found: true,
+            section_count: 1,
+            section: Some(section),
+            skipped_uid_rows: 0,
+            reason_code: None,
+            note: String::new(),
+        };
+        let b = CtxBundle::new(&[]);
+        let mut c = b.ctx(&[], None, None, None, &[], None);
+        c.power = &view;
+        let pw = power_section(&c, false);
+        assert!(pw.contains("1 行无行首总量（N/A）"));
+        // None 行（uid 1）不参与堆叠排行。
+        assert!(!pw.contains("uid 1 ·"));
+        // Some 行按降序：uid 2（50）在 uid 3（20）之前。
+        let pos2 = pw.find("uid 2 ·").expect("uid 2 堆叠行");
+        let pos3 = pw.find("uid 3 ·").expect("uid 3 堆叠行");
+        assert!(pos2 < pos3);
+    }
+
+    #[test]
+    fn ui2_current_curve_js_node_runtime_check() {
+        match std::process::Command::new("node").arg("--version").output() {
+            Ok(o) if o.status.success() => {}
+            _ => {
+                eprintln!("node unavailable; skipping current curve runtime check");
+                return;
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("bh_k6b_cur_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let js_path = dir.join("cur.js");
+        std::fs::write(&js_path, CURRENT_CURVE_JS).unwrap();
+        let harness = r#"
+const api = require(process.argv[2]);
+const H = 3600000000;
+let pts = [];
+for (let i = 0; i <= 48; i++) pts.push([i*H, 50 + (i%3)]);
+pts[10][1] = -3000;
+pts[20][1] = 1500;
+const now = 48*H;
+const r1 = api.filterRange(pts, "1h", now);
+if (r1.length !== 2) { console.error("FAIL 1h count " + r1.length); process.exit(1); }
+const r24 = api.filterRange(pts, "24h", now);
+if (r24.length !== 25) { console.error("FAIL 24h count " + r24.length); process.exit(1); }
+const rAll = api.filterRange(pts, "all", now);
+if (rAll.length !== pts.length) { console.error("FAIL all count"); process.exit(1); }
+const full = api.dischargeYRange(pts, false);
+const zoom = api.dischargeYRange(pts, true);
+if (!(zoom.max < full.max)) { console.error("FAIL zoom.max " + zoom.max + " !< full.max " + full.max); process.exit(1); }
+if (!(zoom.max < 1500)) { console.error("FAIL zoom p98 should exclude 1500 spike, got " + zoom.max); process.exit(1); }
+const env = api.envelope(pts, 20);
+const envMax = Math.max.apply(null, env.points.map(function(p){return p[1];}));
+const envMin = Math.min.apply(null, env.points.map(function(p){return p[1];}));
+if (envMax !== 1500) { console.error("FAIL envelope lost max peak " + envMax); process.exit(1); }
+if (envMin !== -3000) { console.error("FAIL envelope lost min peak " + envMin); process.exit(1); }
+const svg = api.buildSvg(env.points, zoom.min, zoom.max, 960, 300);
+if (svg.indexOf('font-size="12"') < 0 || svg.indexOf('<polyline') < 0) { console.error("FAIL svg ticks/polyline"); process.exit(1); }
+const dw = api.lastDischargeWindow(pts);
+if (!dw || dw.to !== 48*H) { console.error("FAIL discharge window"); process.exit(1); }
+console.log("CUR_OK zoomMax=" + zoom.max + " fullMax=" + full.max + " envN=" + env.renderedCount);
+"#;
+        let harness_path = dir.join("check.js");
+        std::fs::write(&harness_path, harness).unwrap();
+        let out = std::process::Command::new("node")
+            .arg(&harness_path)
+            .arg(&js_path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "node current curve check failed:\n{stdout}\n{stderr}"
+        );
+        assert!(stdout.contains("CUR_OK"), "unexpected stdout: {stdout}");
     }
 }

@@ -113,8 +113,9 @@ const CMD_HELPS: &[CmdHelp] = &[
         usage: "bhistorian analyze --input <bugreport|checkin.txt> --output <case-dir> [--max-entries <N>] [--max-uncompressed-mb <N>] [--vendor-extension <path>] [--fail-on-partial]",
         summary: "解析 bugreport（TXT/ZIP）或裸 checkin 并构建原子封存 case 目录",
         details: r#"--input 与 --output 必填，支持完整 bugreport（TXT/ZIP）或裸 checkin.txt。未登记版本按 restricted 降级并写入 capabilities，不硬拒（--fail-on-partial 且整体 parse=Partial 时 exit 4）。
---max-entries 取 1..=262144（ZIP 条目预算）；--max-uncompressed-mb 取 1..=8192，显式同时设置 ZIP 总解压、单条目和纯文本输入上限（MiB），缺省保持原预算；--vendor-extension 挂载经校验的 vendor-extension/v1 sidecar（zero-emit，records/manifest 与不带时逐字节一致）。
+--max-entries 取 1..=262144（ZIP 条目预算）；--max-uncompressed-mb 取 1..=8192，显式同时设置 ZIP 总解压、单条目和纯文本输入上限（MiB），默认 8192（与 GUI 一致）；--vendor-extension 挂载经校验的 vendor-extension/v1 sidecar（zero-emit，records/manifest 与不带时逐字节一致）。
 stdout：{case_dir, record_count, source_id, parse} JSON；落盘 manifest.json / records.jsonl / capabilities.json / capability-detail.json / findings.json。
+case records_sha256 含 container.metadata/device.metadata 两条容器注记记录与条目名派生的 record id；同一内容在 ZIP 与解压 txt/单文件容器间该哈希不同属预期，跨容器对账应比较 checkin 投影指标与窗口（finding 证据 ID 在相同主条目名时一致）。
 错误（exit 2/3/5）：stderr ErrorObject JSON，stdout 空。"#,
     },
     CmdHelp {
@@ -177,18 +178,19 @@ stdout：export-manifest/v1 JSON（列出 report.html / records.ndjson 与 expor
 输出布局与 tools/bh-report.ps1 一致：<out>/case（封存 case）与 <out>/html/report.html（v2 离线自包含报告）；为避免覆盖数据，若 <out>/case 已存在则拒绝执行（exit 2）。
 厂商转换：默认查找 bh-vendor-convert 可执行文件（优先环境变量 BH_VENDOR_CONVERT 指向的文件，否则查当前 bhistorian.exe 同目录及上一级目录，不查 PATH）；probe 命中后以子进程 convert（不在 crate 内链接 bh-vendor-convert，保持独立子进程边界），时区取 --timezone 或 bugreport 内 persist.sys.timezone（不做静默默认猜测）；探测/转换失败、超时（probe 60s / convert 300s）或超限输出自动降级并记入 notes，不阻塞报告。--timezone 仅作用于厂商转换器，不改变报告展示时区（报告时区取日志时区）。--no-vendor 关闭；可选 --sample-origin <label> 覆盖来源标签（默认取设备名去空白，缺省 user-supplied）。
 --power-snapshot 可重复：给出时自动把主输入作为第 1 个快照、所给路径依次作为后续快照（与 -ExtraSnapshots 语义一致，总数须 >=2 且过版本/身份门）。--power-monitor-input / --kernel-trace-input 始终与主输入 --history-input 配对（与 ps1 脚本一致）。
---max-uncompressed-mb 取 1..=8192，显式同时设置 ZIP 总解压、单条目和纯文本输入上限（MiB），并贯穿 analyze 与 HTML 导出；缺省保持原预算，ZIP 压缩比防护不变。
+--max-uncompressed-mb 取 1..=8192，显式同时设置 ZIP 总解压、单条目和纯文本输入上限（MiB），默认 8192（与 GUI 一致），并贯穿 analyze 与 HTML 导出；ZIP 压缩比防护不变。
 --display-timezone 独立于 --timezone，仅改变 v2 history.summaries 的展示时区；缺省取日志时区，无有效日志时区用 UTC。v2 /Hr 表统一按 battery_realtime 折算，缺分母或 CPU 功耗依据时显示 N/A。
 --legacy-ui（可选）改用 v1 静态 HTML 导出旗标（--history-input + --job-pairs-input，不加 --ui-v2），输出文件名仍为 report.html；不支持 --display-timezone。
 --open：默认不打开浏览器；显式给出才在成功后打开 <out>/html/report.html。
-stdout：成功输出 JSON {out_dir, case_dir, report_path, record_count, source_id, parse, vendor_applied, html_sha256, notes}；错误 stdout 空、stderr ErrorObject JSON（退出码沿用 contracts/error-codes.json）。"#,
+stdout：成功输出 JSON {out_dir, case_dir, report_path, record_count, source_id, parse, vendor_applied, html_sha256, notes}；错误 stdout 空、stderr ErrorObject JSON（退出码沿用 contracts/error-codes.json）。
+case records_sha256 含两条容器注记记录与条目名派生 record id，ZIP 与解压 txt 间不同属预期；跨容器对账比较 checkin 投影指标与窗口。"#,
     },
     CmdHelp {
         name: "serve",
         usage: "bhistorian serve [--port <N>] [--bind <ip>]",
         summary: "启动本机网页上传服务（拖拽选择 bugreport、浏览器分析并在新标签页打开 v2 报告）",
         details: r#"--port 默认 9999（0 表示系统分配空闲端口）；--bind 默认 127.0.0.1（仅回环；显式指定非回环地址时 stderr 打醒目安全警告）。
-其它可选旗标：--no-open（启动后不自动打开上传页）；--out-dir <dir>（报告/任务存放根目录，默认当前目录下 ./bh-web-reports）；--max-upload-mb <N>（单文件上传上限，默认 512，范围 1..=8192）；--max-uncompressed-mb <N>（本服务任务的 ZIP 总解压、单条目和纯文本输入上限，MiB，范围 1..=8192，缺省保持原预算）；--keep <N>（自动清理时保留最近 N 个 job-* 任务目录，默认 20，0 表示不自动清理）。
+其它可选旗标：--no-open（启动后不自动打开上传页）；--out-dir <dir>（报告/任务存放根目录，默认当前目录下 ./bh-web-reports）；--max-upload-mb <N>（单文件上传上限，默认 512，范围 1..=8192）；--max-uncompressed-mb <N>（本服务任务的 ZIP 总解压、单条目和纯文本输入上限，MiB，范围 1..=8192，默认 8192）；--keep <N>（自动清理时保留最近 N 个 job-* 任务目录，默认 20，0 表示不自动清理）。
 安全模型：启动时生成 128 位随机 token，完整地址形如 http://127.0.0.1:<port>/?t=<token>，请用该地址访问（--open 默认会自动打开它）。首次携带正确 ?t= 访问会种下 SameSite=Strict; HttpOnly 的 bh_token Cookie，之后页面内跳转/刷新无需再带 query token。
 防护：校验 Host 为本机地址（防 DNS rebinding）；POST/DELETE 必须带 X-BH-Token 自定义头并校验 Origin（拦截跨站网页 CSRF；不响应任何 CORS 预检放行）；上传按 Content-Length 流式落临时文件并限容（超限 413，拒绝 Transfer-Encoding）；报告与 DELETE /api/jobs/<id> 路径只接受服务端生成的 job id（杜绝目录穿越），删除仅针对任务目录且运行/排队任务返回 409；同一时刻只执行 1 个分析任务（其余返回 409）。
 流程：点击「开始分析」先在本页上传并创建任务（服务端立即开始分析），随即打开新标签页 /watch/<job_id> 进度页 → 分析完成自动跳转 /cases/<job_id>/report.html；若宿主将新窗口转成当前页跳转、或拦截弹窗/用户关闭进度页，分析均不中断，原上传页任务列表与页面链接仍可随时打开报告。报告本身完全离线自包含，服务停止后已下载/保存的 report.html 仍可双击打开。
@@ -239,9 +241,10 @@ stdout：--format json 输出 power-window/v1 JSON（缺失值 null 不补 0）�
         name: "extract-records",
         usage: "bhistorian extract-records [--input <bugreport>] [<bugreport>] [--projection records/v1] [--max-entries <N>] [--max-uncompressed-mb <N>]",
         summary: "行级解析并输出 records/v1 投影信封 JSON",
-        details: r#"输入路径可用 --input <bugreport> 或位置参数二选一（重复给报错）；--projection 目前支持 records/v1；--max-entries 取 1..=262144；--max-uncompressed-mb 取 1..=8192，显式同时设置 ZIP 总解压、单条目和纯文本输入上限（MiB），缺省保持原预算。
+        details: r#"输入路径可用 --input <bugreport> 或位置参数二选一（重复给报错）；--projection 目前支持 records/v1；--max-entries 取 1..=262144；--max-uncompressed-mb 取 1..=8192，显式同时设置 ZIP 总解压、单条目和纯文本输入上限（MiB），默认 8192（与 GUI 一致）。
 stdout：符合 contracts/records-v1.schema.json 的 envelope JSON；stderr：脱敏统计摘要 JSON（counts + 有界 samples + omitted，不混进 stdout）。
-未登记版本 restricted 降级不硬拒。"#,
+未登记版本 restricted 降级不硬拒。
+envelope/case records_sha256 含 container.metadata/device.metadata 两条容器注记与条目名派生 record id；ZIP 与解压 txt 间该哈希不同属预期，跨容器对账比较 checkin 投影指标与窗口。"#,
     },
     CmdHelp {
         name: "job-pairs",
@@ -256,16 +259,19 @@ stdout：仅 app.job_pair 的 records/v1 envelope JSON；stderr：配对摘要 J
         summary: "Job 停止原因码表诊断（jbc-diagnostics/v1，门 35..=36）",
         details: r#"输入用 --input 或单一位置参数；版本门 35..=36（不符 exit 3）。
 按观测值列数 K_obs 匹配已登记码表（T12/T13/T21/T16/T17），无匹配表保持 unresolved/no_table_for_k 不猜名。
+未登记 K（如中间 flag 构建的 K=13，无公开标准码表）时 table.table_id 与 stop_reason_share[].code 刻意为 null（N/A 语义），table.reason="no_table_for_k"、name_state="unresolved"；消费者不得把 null 当 0 或解析失败，也不得凭 vers 猜码表。扩充已取证码表须按 K_obs 提供 AOSP JobParameters.JOB_STOP_REASON_CODES 同长同序源码锚点后登记。
 stdout：jbc-diagnostics/v1 JSON；成功时 stderr 空。"#,
     },
     CmdHelp {
         name: "history-parse",
-        usage: "bhistorian history-parse --input <bugreport|dir> [--summary batteryLevel|totalTime] [--csv <path>] [--scrub|--no-scrub] [--multiple] [--strict]  # legacy/Go 兼容；现代 v35/v36 结构化分析用 history-events",
+        usage: "bhistorian history-parse --input <bugreport|dir> [--summary batteryLevel|totalTime] [--csv <path>] [--scrub|--no-scrub] [--multiple] [--strict] [--max-uncompressed-mb <N>]  # legacy/Go 兼容；现代 v35/v36 结构化分析用 history-events",
         summary: "Go 兼容 history 文本/CSV 解析与摘要打印",
         details: r#"--input 必填（文件或目录）；--summary 取 batteryLevel（默认）或 totalTime；--csv 指定 CSV 落盘路径（可选）。
 --scrub 默认开启，--no-scrub 关闭；--multiple 递归遍历目录（要求 --input 为目录，否则 exit 64）。
+--max-uncompressed-mb 取 1..=8192（MiB），显式同时设置 ZIP 总解压、单条目和纯文本输入上限；缺省沿用默认预算 8192，不改变默认 stdout。
 默认 stdout 为 Go 风格摘要文本（非 JSON），解析错误原文仍写 stdout 且 exit 0。--strict 将解析错误与包映射警告分别聚合为 ErrorObject JSON 写 stderr，并以 exit 2 报告部分失败；CSV 与摘要保持可生成。
-现代 v35/v36 的结构化事件分析请用 history-events / history-findings；usage/输入错误 exit 64（与 Go log.Fatal rc=1 的偏差已登记）。"#,
+错误 JSON 口径：用法错误（未知选项/缺值/重复旗标/非法数值/缺 --input/非法 --summary/multiple 非目录）stderr 单行 ErrorObject JSON code=USAGE exit 64、stdout 空；超预算 code=INPUT_LIMIT exit 2、stdout 空。默认路径输入错误（文件不存在/非 bugreport/IO）保留冻结 Go 兼容纯文本 rc=64（与 Go log.Fatal rc=1 的偏差已登记）。
+现代 v35/v36 的结构化事件分析请用 history-events / history-findings。"#,
     },
     CmdHelp {
         name: "history-events",
@@ -286,8 +292,11 @@ stdout：records/v1 envelope 流；stderr：投影统计摘要。"#,
         usage: "bhistorian history-findings [--input <bugreport>] [<bugreport>] [--rules-config <rules.json>] [--max-uncompressed-mb <N>] [--max-findings <N>]",
         summary: "基于 history 的异常规则检测（findings/v1，门 35..=36）",
         details: r#"输入用 --input 或单一位置参数；版本门 35..=36（不符 exit 3）。--rules-config 与 findings 共用 JSON 格式，可覆盖 B-CHG-ANOMALY、B-DSG-RAPID、B-SCREEN-OFF-DRAIN、B-KWL-SESSION、B-DOZE-INTRUSION、B-WAKEUP-STORM 的登记阈值。
+默认跳过 B-KWL-SESSION 与 B-DOZE-INTRUSION（skipped 中 reason_code=RULE_PENDING_VALIDATION）：v36 的 w 是系统全局布尔位、Ewl 含起始快照且迁移受 mRecordAllHistory 门控。可用 --rules-config 设 {"rules":{"B-KWL-SESSION":{"enabled":1},"B-DOZE-INTRUSION":{"enabled":1}}} 显式开启，开启后仍强制过 Ewl 流一致性门与 checkin app.wakelock 对账门（不一致以 LOCK_STATE_INCONSISTENT / RECONCILIATION_MISMATCH / RECONCILIATION_UNAVAILABLE 整规则 skip，零部分结论；未闭合会话不外推）。
 --max-findings 取 1..=10000（默认 64）；报告包含 matched_count/emitted_count，截断按严重度优先并保证各命中规则至少一条（预算允许时）。
-stdout：findings/v1 JSON（六规则 CHG/DSG/DOZE/KWL/SCREEN/WAKE，启发式·非因果）；stderr：per_rule 评估摘要 JSON。"#,
+stdout：findings/v1 JSON（六规则 CHG/DSG/DOZE/KWL/SCREEN/WAKE，启发式·非因果）；stderr：per_rule 评估摘要 JSON。
+stderr 摘要截断语义（旧键保留）：truncated/output_truncated＝输出条数截断（超 --max-findings 预算）；overflow_stopped/scan_stopped＝扫描因 history OVERFLOW 中止（二者同值，新键为加性别名）。
+case.records_sha256 为 history 投影信封哈希（与 analyze case 的 records_sha256 口径不同）；含容器注记与条目名派生 record id，ZIP 与解压 txt 间不同属预期，跨容器对账比较投影指标与窗口。"#,
     },
     CmdHelp {
         name: "checkin-compare",
@@ -345,7 +354,9 @@ stdout：canonical 排序 CSV；warnings 非空时以 JSON 写 stderr（非致�
 ];
 
 fn usage() -> String {
-    let mut s = String::from("用法（每个子命令可用 `bhistorian <cmd> --help` 或 `bhistorian help <cmd>` 查看完整说明）：\n");
+    let mut s = String::from(
+        "用法（每个子命令可用 `bhistorian <cmd> --help` 或 `bhistorian help <cmd>` 查看完整说明）：\n",
+    );
     for c in CMD_HELPS {
         s.push_str("  ");
         s.push_str(c.usage);
@@ -399,10 +410,15 @@ fn parse_max_entries(value: &str) -> Result<u32, String> {
 const MAX_UNCOMPRESSED_MB_CEILING: u64 = 8192;
 
 fn parse_max_uncompressed_mb(value: &str) -> Result<u64, String> {
+    parse_max_uncompressed_mb_bare(value).map_err(|e| format!("{e}\n{}", usage()))
+}
+
+/// 范围校验唯一实现（SSOT）；不带全量 usage 后缀，供 history-parse 等需要
+/// 简短 ErrorObject message 的出口复用。
+fn parse_max_uncompressed_mb_bare(value: &str) -> Result<u64, String> {
     let invalid = || {
         format!(
-            "--max-uncompressed-mb 需要 1..={MAX_UNCOMPRESSED_MB_CEILING} 的整数，收到 {value:?}\n{}",
-            usage()
+            "--max-uncompressed-mb 需要 1..={MAX_UNCOMPRESSED_MB_CEILING} 的整数，收到 {value:?}"
         )
     };
     let n: u64 = value.parse().map_err(|_| invalid())?;
@@ -900,7 +916,7 @@ fn cmd_validate(args: &[String]) -> Result<ExitCode, String> {
         None => {
             return Ok(output_error_exit(&output_usage_error(
                 "validate 需要 --case",
-            )))
+            )));
         }
     };
     if let Err(e) = require_json_format(&opts.format) {
@@ -922,7 +938,7 @@ fn cmd_evidence(args: &[String]) -> Result<ExitCode, String> {
         None => {
             return Ok(output_error_exit(&output_usage_error(
                 "evidence 需要 --case",
-            )))
+            )));
         }
     };
     let finding = match opts.finding {
@@ -930,7 +946,7 @@ fn cmd_evidence(args: &[String]) -> Result<ExitCode, String> {
         None => {
             return Ok(output_error_exit(&output_usage_error(
                 "evidence 需要 --finding",
-            )))
+            )));
         }
     };
     if let Err(e) = require_json_format(&opts.format) {
@@ -1283,7 +1299,7 @@ fn cmd_ai_context(args: &[String]) -> Result<ExitCode, String> {
         None => {
             return Ok(output_error_exit(&output_usage_error(
                 "ai-context 需要 --case",
-            )))
+            )));
         }
     };
     if let Err(e) = require_json_format(&opts.format) {
@@ -1358,7 +1374,7 @@ fn cmd_ai_context(args: &[String]) -> Result<ExitCode, String> {
         _ => {
             return Ok(output_error_exit(&output_usage_error(
                 "--vendor-window-start-us / --vendor-window-end-us 必须成对给出且 end > start",
-            )))
+            )));
         }
     };
     match bh_output::build_ai_context_with_views_and_job_limit_and_vendor_window(
@@ -1395,7 +1411,7 @@ fn cmd_findings(args: &[String]) -> Result<ExitCode, String> {
         None => {
             return Ok(output_error_exit(&output_usage_error(
                 "findings 需要 --case",
-            )))
+            )));
         }
     };
     if let Err(e) = require_json_format(&opts.format) {
@@ -1896,7 +1912,7 @@ fn cmd_query(args: &[String]) -> Result<ExitCode, String> {
             return Ok(query_error_exit(&bh_query::QueryError::InputIo(format!(
                 "cannot read --request {}: {e}",
                 request.display()
-            ))))
+            ))));
         }
     };
     match bh_query::run_query(&case, &request_json, strategy, rebuild) {
@@ -2793,7 +2809,7 @@ fn cmd_checkin_compare(args: &[String]) -> Result<ExitCode, String> {
             return Err(format!(
                 "checkin-compare 需要 --first 与 --second\n{}",
                 usage()
-            ))
+            ));
         }
     };
     let budget = budget_with_limits(max_entries, max_uncompressed_mb);
@@ -3224,59 +3240,124 @@ fn history_parse_diagnostic(
     }
 }
 
+/// history-parse 失败分类：用法错误走 ErrorObject JSON（USAGE exit 64）、
+/// 预算超限走 INPUT_LIMIT exit 2、默认路径输入/IO 错误保留冻结 Go 兼容纯文本 rc=64。
+enum HistoryParseFail {
+    Usage(String),
+    InputLimit(String),
+    Plain(String),
+}
+
+/// 预算超限出口：单行 ErrorObject JSON（INPUT_LIMIT，exit 2，stdout 空）。
+fn history_parse_limit_exit(detail: String) -> ExitCode {
+    let obj = bh_engine::ErrorObject {
+        code: "INPUT_LIMIT".to_string(),
+        severity: "error".to_string(),
+        message: format!("input limit exceeded: {detail}"),
+        source: "bh-source".to_string(),
+        locator: None,
+        details: None,
+    };
+    eprintln!("{}", serde_json::to_string(&obj).unwrap());
+    ExitCode::from(2)
+}
+
 fn cmd_history_parse(args: &[String]) -> Result<ExitCode, String> {
+    match cmd_history_parse_inner(args) {
+        Ok(code) => Ok(code),
+        Err(HistoryParseFail::Usage(m)) => Ok(output_error_exit(&output_usage_error(m))),
+        Err(HistoryParseFail::InputLimit(m)) => Ok(history_parse_limit_exit(m)),
+        Err(HistoryParseFail::Plain(m)) => Err(m),
+    }
+}
+
+fn cmd_history_parse_inner(args: &[String]) -> Result<ExitCode, HistoryParseFail> {
+    let usage_fail = |m: String| HistoryParseFail::Usage(m);
+    let hint = "（用 bhistorian history-parse --help 查看用法）";
     let mut input: Option<PathBuf> = None;
     // Go flag 默认 `parseutils.FormatBatteryLevel`（LP:32）。
-    let mut summary = bh_history::FORMAT_BATTERY_LEVEL.to_string();
+    let mut summary: Option<String> = None;
     let mut csv: Option<PathBuf> = None;
     // Go `-scrub` 默认 true（LP:35）。
     let mut scrub = true;
     // Go `-multiple` 默认 false（LP:36）。
     let mut multiple = false;
     let mut strict = false;
+    let mut max_uncompressed_mb: Option<u64> = None;
     let mut strict_errors = Vec::new();
     let mut strict_warnings = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        let take_value = |i: &mut usize| -> Result<String, String> {
+        let take_value = |i: &mut usize, flag: &str| -> Result<String, HistoryParseFail> {
             *i += 1;
             args.get(*i)
                 .cloned()
-                .ok_or_else(|| "参数缺少值".to_string())
+                .ok_or_else(|| usage_fail(format!("history-parse {flag} 缺少值{hint}")))
         };
         match args[i].as_str() {
-            "--input" => input = Some(PathBuf::from(take_value(&mut i)?)),
-            "--summary" => summary = take_value(&mut i)?,
-            "--csv" => csv = Some(PathBuf::from(take_value(&mut i)?)),
+            "--input" => {
+                let v = take_value(&mut i, "--input")?;
+                if input.replace(PathBuf::from(v)).is_some() {
+                    return Err(usage_fail(format!("history-parse 重复的 --input{hint}")));
+                }
+            }
+            "--summary" => {
+                let v = take_value(&mut i, "--summary")?;
+                if summary.replace(v).is_some() {
+                    return Err(usage_fail(format!("history-parse 重复的 --summary{hint}")));
+                }
+            }
+            "--csv" => {
+                let v = take_value(&mut i, "--csv")?;
+                if csv.replace(PathBuf::from(v)).is_some() {
+                    return Err(usage_fail(format!("history-parse 重复的 --csv{hint}")));
+                }
+            }
+            "--max-uncompressed-mb" => {
+                let v = take_value(&mut i, "--max-uncompressed-mb")?;
+                let n = parse_max_uncompressed_mb_bare(&v)
+                    .map_err(|e| usage_fail(format!("history-parse {e}{hint}")))?;
+                if max_uncompressed_mb.replace(n).is_some() {
+                    return Err(usage_fail(format!(
+                        "history-parse 重复的 --max-uncompressed-mb{hint}"
+                    )));
+                }
+            }
             "--scrub" => scrub = true,
             "--no-scrub" => scrub = false,
             "--multiple" => multiple = true,
             "--strict" => strict = true,
-            other => return Err(format!("未知选项 {other:?}\n{}", usage())),
+            other => {
+                return Err(usage_fail(format!(
+                    "history-parse 未知选项 {other:?}{hint}"
+                )));
+            }
         }
         i += 1;
     }
-    let format = match summary.as_str() {
+    let format = match summary.as_deref().unwrap_or("batteryLevel") {
         "batteryLevel" => bh_history::FORMAT_BATTERY_LEVEL,
         "totalTime" => bh_history::FORMAT_TOTAL_TIME,
         other => {
-            return Err(format!("不支持的 --summary {other:?}\n{}", usage()));
+            return Err(usage_fail(format!(
+                "history-parse 不支持的 --summary {other:?}{hint}"
+            )));
         }
     };
-    let input = input.ok_or_else(|| format!("history-parse 需要 --input\n{}", usage()))?;
+    let input = input.ok_or_else(|| usage_fail(format!("history-parse 需要 --input{hint}")))?;
     if multiple && !input.is_dir() {
         // Go LP:39-57 未校验目录（Walk 非目录静默空跑）；PLAN 错误路径 rc=64 登记偏差。
-        return Err(format!(
-            "multiple 输入非目录: {}\n{}",
-            input.display(),
-            usage()
-        ));
+        return Err(usage_fail(format!(
+            "history-parse multiple 输入非目录: {}{hint}",
+            input.display()
+        )));
     }
+    let budget = budget_with_limits(None, max_uncompressed_mb);
 
     let mut csv_out = String::new();
-    let mut process = |fname: &str, path: &Path, is_first_file: bool| -> Result<(), String> {
+    let mut process = |fname: &str, path: &Path, is_first_file: bool| -> Result<(), HistoryParseFail> {
         // 输入打开口径与 extract-records 一致（TXT/ZIP；open_path 校验 bugreport 头）。
-        let br = read_report_text(path)?;
+        let br = read_report_text(path, &budget)?;
         println!("Parsing {fname}");
         let (pkgs, pkg_errs) = bh_history::extract_apps_from_bug_report(&br);
         if strict {
@@ -3344,8 +3425,9 @@ fn cmd_history_parse(args: &[String]) -> Result<ExitCode, String> {
         process(&input.to_string_lossy(), &input, true)?;
     }
     if let Some(csv_path) = csv {
-        std::fs::write(&csv_path, csv_out)
-            .map_err(|e| format!("写 CSV 失败 {}: {e}", csv_path.display()))?;
+        std::fs::write(&csv_path, csv_out).map_err(|e| {
+            HistoryParseFail::Plain(format!("写 CSV 失败 {}: {e}", csv_path.display()))
+        })?;
     }
     if strict && !strict_warnings.is_empty() {
         let obj = history_parse_diagnostic(
@@ -3381,9 +3463,9 @@ fn cmd_history_parse(args: &[String]) -> Result<ExitCode, String> {
 fn history_walk(
     dir: &Path,
     display: &str,
-    process: &mut dyn FnMut(&str, &Path, bool) -> Result<(), String>,
+    process: &mut dyn FnMut(&str, &Path, bool) -> Result<(), HistoryParseFail>,
     is_first_file: &mut bool,
-) -> Result<(), String> {
+) -> Result<(), HistoryParseFail> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         // Go Walk 根列举失败＝walkFn(root, err) 后终止，忽略返回值（LP:137-146）。
         return Ok(());
@@ -3391,7 +3473,9 @@ fn history_walk(
     let mut names: Vec<std::ffi::OsString> = Vec::new();
     for res in rd {
         // 条目错误＝Go `log.Fatal` 路径，按 history-parse 登记口径返回 Err（rc=64）。
-        let ent = res.map_err(|e| format!("读目录条目失败 {}: {e}", dir.display()))?;
+        let ent = res.map_err(|e| {
+            HistoryParseFail::Plain(format!("读目录条目失败 {}: {e}", dir.display()))
+        })?;
         names.push(ent.file_name());
     }
     names.sort();
@@ -3417,18 +3501,24 @@ fn history_walk(
 /// Go `bugreportutils.ExtractBugReport`（BU:274-292）对 ZIP 以 map 迭代挑首个
 /// IsBugReport 条目（序不定）；Rust 侧按 `read_zip_main_entry` 主条目规则取一
 /// （登记偏差，报错文本不逐字一致）。
-fn read_report_text(input: &Path) -> Result<String, String> {
-    let budget = bh_source::SourceBudget::default();
-    let opened = bh_source::open_path(input, &budget).map_err(|e| format!("输入错误：{e}"))?;
+fn read_report_text(input: &Path, budget: &bh_source::SourceBudget) -> Result<String, HistoryParseFail> {
+    // 预算超限（总解压/单条目/纯文本上限）→ INPUT_LIMIT exit 2 JSON；其余输入/IO
+    // 错误保留冻结 Go 兼容纯文本 rc=64（文本与改动前逐字一致）。
+    let map_source_err = |e: bh_source::SourceError| match e {
+        bh_source::SourceError::InputLimit { detail } => HistoryParseFail::InputLimit(detail),
+        e => HistoryParseFail::Plain(format!("输入错误：{e}")),
+    };
+    let opened = bh_source::open_path(input, budget).map_err(map_source_err)?;
     let bytes = match opened.container_kind {
-        bh_source::ContainerKind::Text => {
-            std::fs::read(input).map_err(|e| format!("读文件失败 {}: {e}", input.display()))?
-        }
+        bh_source::ContainerKind::Text => std::fs::read(input).map_err(|e| {
+            HistoryParseFail::Plain(format!("读文件失败 {}: {e}", input.display()))
+        })?,
         bh_source::ContainerKind::Zip => {
-            let f = std::fs::File::open(input)
-                .map_err(|e| format!("读文件失败 {}: {e}", input.display()))?;
-            bh_source::read_zip_main_entry(f, &opened.display_name, &budget)
-                .map_err(|e| format!("输入错误：{e}"))?
+            let f = std::fs::File::open(input).map_err(|e| {
+                HistoryParseFail::Plain(format!("读文件失败 {}: {e}", input.display()))
+            })?;
+            bh_source::read_zip_main_entry(f, &opened.display_name, budget)
+                .map_err(map_source_err)?
                 .bytes
         }
     };
@@ -3613,6 +3703,7 @@ struct HistoryFindingsDerived {
     history_records: Vec<bh_record::StandardRecord>,
     clear_times_us: Vec<i64>,
     overflow_time_us: Option<i64>,
+    lock_facts: bh_output::history_lock_facts::HistoryLockFacts,
     raw_text: String,
     report_version: i64,
 }
@@ -3749,11 +3840,17 @@ fn collect_timeline_supplemental(
                 }
                 let note = match g {
                     "main" => "主 bugreport 条目（已解析）",
-                    "tombstones" => "tombstones 目录全部非目录条目计数（含 .pb；仅选择性读取文本头，不解析 .pb）",
-                    "FS" => "已索引（不含单列 tombstones 目录）；未全量解析其余 FS 内容，不伪造能力",
+                    "tombstones" => {
+                        "tombstones 目录全部非目录条目计数（含 .pb；仅选择性读取文本头，不解析 .pb）"
+                    }
+                    "FS" => {
+                        "已索引（不含单列 tombstones 目录）；未全量解析其余 FS 内容，不伪造能力"
+                    }
                     "proto" => "已索引，未做二进制解析",
                     "lshal-debug" => "已索引，未做结构解析",
-                    _ => "其余条目（含 main_entry.txt / version.txt / dumpstate_board.txt 等；board 电源快照已单列提取）",
+                    _ => {
+                        "其余条目（含 main_entry.txt / version.txt / dumpstate_board.txt 等；board 电源快照已单列提取）"
+                    }
                 };
                 ctx.supplemental.archive_groups.push(ArchiveGroupStat {
                     group: g.to_string(),
@@ -3863,6 +3960,7 @@ struct ReportPresentation {
 fn build_timeline_context(
     input: &Path,
     text: &str,
+    full_text: Option<&str>,
     power_monitor_input: Option<&Path>,
     kernel_trace_input: Option<&Path>,
     kernel_device: Option<&str>,
@@ -3873,6 +3971,7 @@ fn build_timeline_context(
     build_timeline_context_with_raw(
         input,
         text,
+        full_text,
         power_monitor_input,
         kernel_trace_input,
         kernel_device,
@@ -3887,6 +3986,7 @@ fn build_timeline_context(
 fn build_timeline_context_with_raw(
     input: &Path,
     text: &str,
+    full_text: Option<&str>,
     power_monitor_input: Option<&Path>,
     kernel_trace_input: Option<&Path>,
     kernel_device: Option<&str>,
@@ -3926,7 +4026,16 @@ fn build_timeline_context_with_raw(
     let mut csv = String::new();
     let rep =
         bh_history::analyze_history(&mut csv, text, bh_history::FORMAT_TOTAL_TIME, &upm, true);
-    for e in rep.errs.iter().take(8) {
+    // P2-1：冻结 Go 兼容解析器对 v36 已登记 token（Chtp/Eds/Sd/Ud/Mrc/Wrc 等）报
+    // unknown key，属投影面已识别的误报；在报告警告呈现路径豁免（history-parse 的
+    // strict_errors Go 兼容面不动）。过滤先于 timeline_warn，warnings 与 warnings_total
+    // 同源同步减少（原则1）；真正未登记 token 仍保留告警。
+    for e in rep
+        .errs
+        .iter()
+        .filter(|e| !bh_history_events::is_known_token_only_error(e))
+        .take(8)
+    {
         timeline_warn(&mut warnings, &mut warnings_total, format!("history: {e}"));
     }
     append_timeline_csv_events(
@@ -3946,7 +4055,10 @@ fn build_timeline_context_with_raw(
             uid: p.uid,
         })
         .collect();
-    let act = bh_timelines::parse_activity_sections(text, &tl_pkgs, Some(&["EVENT LOG"]));
+    // UI-7：text 可能只是 CHECKIN 切片，EVENT LOG/Broadcast 段只存在于完整主报告；
+    // 有全文时仅 Event/Broadcast 两处解析改用全文，其余解析维持原 text（输出零漂移）。
+    let event_text = full_text.unwrap_or(text);
+    let act = bh_timelines::parse_activity_sections(event_text, &tl_pkgs, Some(&["EVENT LOG"]));
     let ev_before = ctx.source_events.len();
     if let Some(log) = act.logs.get("EVENT LOG") {
         if log.csv.lines().count() > 1 {
@@ -3994,7 +4106,7 @@ fn build_timeline_context_with_raw(
 
     // Broadcasts 直接基于已读出的主报告 text 调 bh_timelines（不重新走 ZIP 路径读取）；
     // 现代 report summary 的负偏移/1970 哨兵由 bh_timelines 累计 skipped，不升级为整源错误。
-    let bdet = bh_timelines::parse_broadcasts_detailed(text);
+    let bdet = bh_timelines::parse_broadcasts_detailed(event_text);
     ctx.broadcast_summary_skipped = bdet.skipped_summary;
     if bdet.skipped_summary > 0 {
         timeline_warn(
@@ -4352,7 +4464,14 @@ fn derive_history_findings_with_pre(
         &canonical,
         &bh_output::analysis_window(&canonical),
     );
-    let report = bh_output::history_findings::derive_history_findings_with_power_facts(
+    let lock_facts = bh_output::history_lock_facts::build_history_lock_facts(
+        &envelope.records,
+        &canonical,
+        skipped_lines,
+        &clear_times_us,
+        overflow_time_us,
+    );
+    let report = bh_output::history_findings::derive_history_findings_with_lock_facts(
         &envelope.records,
         &records_sha,
         skipped_lines,
@@ -4361,15 +4480,22 @@ fn derive_history_findings_with_pre(
         rule_config,
         max_findings,
         Some(&power_facts),
+        Some(&lock_facts),
     );
     let mut view = bh_output::build_history_findings_view(&report, &source_id, report_version);
     // P103：同一 text 另派生 totalTime CSV/Event/Broadcast/app/timezone，构建 BH 对齐
     // history-timeline/v1 视图（解析/投影/白名单/上限/统计选择仍在既有层）。
     let timeline = if need_timeline {
+        // UI-7：text 为 CHECKIN 切片；同一预算另读完整主报告供 Event/Broadcast 段解析。
+        // 读取失败（如无主条目的分节 ZIP）回退原 text，保留既有 unavailable 警告。
+        let full_text = bh_source::read_main_entry_bytes(input, source_budget)
+            .ok()
+            .map(|m| String::from_utf8_lossy(&m.bytes).into_owned());
         let timeline_ctx = match pre_raw_records {
             Some(pre_raw) => build_timeline_context_with_raw(
                 input,
                 &text,
+                full_text.as_deref(),
                 power_monitor_input,
                 kernel_trace_input,
                 kernel_device,
@@ -4381,6 +4507,7 @@ fn derive_history_findings_with_pre(
             None => build_timeline_context(
                 input,
                 &text,
+                full_text.as_deref(),
                 power_monitor_input,
                 kernel_trace_input,
                 kernel_device,
@@ -4420,6 +4547,7 @@ fn derive_history_findings_with_pre(
         history_records: envelope.records,
         clear_times_us,
         overflow_time_us,
+        lock_facts,
         raw_text: text,
         report_version,
     })
@@ -4541,9 +4669,12 @@ fn cmd_history_findings(args: &[String]) -> Result<ExitCode, String> {
         "findings": report.findings.len(),
         "skipped": report.skipped.len(),
         "truncated": report.truncated,
+        // P2-6① 加性别名：区分「输出条数截断」与「扫描因 OVERFLOW 中止」。
+        "output_truncated": report.truncated,
         "evidence_gate_skipped_history_lines": derived.skipped_lines,
         "clear_boundaries": derived.clear_boundaries,
         "overflow_stopped": derived.overflow_stopped,
+        "scan_stopped": derived.overflow_time_us.is_some(),
         "per_rule": per_rule,
     });
     eprintln!("{}", serde_json::to_string_pretty(&summary).unwrap());
@@ -5639,6 +5770,7 @@ fn run_v2_export_html_inner(
     let mut timeline_view: Option<bh_output::history_timeline::HistoryTimelineView> = None;
     let mut hist_view: Option<bh_output::HistoryFindingsView> = None;
     let mut power_history_records: Vec<bh_record::StandardRecord> = Vec::new();
+    let mut power_lock_facts: Option<bh_output::history_lock_facts::HistoryLockFacts> = None;
     let mut power_clear_times: Vec<i64> = Vec::new();
     let mut power_overflow_us: Option<i64> = None;
     let mut power_raw_text: Option<String> = None;
@@ -5690,6 +5822,7 @@ fn run_v2_export_html_inner(
                 }
                 hist_view = Some(dv.view);
                 power_history_records = dv.history_records;
+                power_lock_facts = Some(dv.lock_facts);
                 power_clear_times = dv.clear_times_us;
                 power_overflow_us = dv.overflow_time_us;
                 power_raw_text = Some(dv.raw_text);
@@ -5842,6 +5975,7 @@ fn run_v2_export_html_inner(
         &bh_output::PowerInsightsInput {
             raw_records: raw_for_power,
             history_records: &power_history_records,
+            lock_facts: power_lock_facts.as_ref(),
             clear_times_us: &power_clear_times,
             overflow_time_us: power_overflow_us,
             report_version: power_report_version,
@@ -6009,6 +6143,7 @@ mod cli_help_tests {
                 "--no-scrub",
                 "--multiple",
                 "--strict",
+                "--max-uncompressed-mb",
             ],
             "checkin-compare" => &[
                 "--first",
@@ -6125,5 +6260,110 @@ mod cli_help_tests {
             "every dispatched subcommand must have help"
         );
         assert!(subcommand_usage("no-such-cmd").is_none());
+    }
+}
+
+#[cfg(test)]
+mod timeline_full_text_tests {
+    use super::{build_timeline_context_with_raw, ReportPresentation};
+
+    const CHECKIN_SLICE: &str = "\
+------ CHECKIN BATTERYSTATS (2026-11-04 22:06:26) ------
+9,h,0,+r
+9,h,1000,-r
+";
+
+    const EVENT_AND_BROADCAST: &str = "\
+------ EVENT LOG (logcat -b events -v threadtime -v printable -v uid -d *:v) ------
+11-04 22:06:20.100  1000  1234  1256 I am_proc_start: [0,1234,10101,com.example.app,broadcast,com.example.app/.R]
+11-04 22:06:21.200  1000  1234  1256 I am_proc_died: [0,1234,10101]
+11-04 22:06:22.300  1000  1234  1256 I art     : Background partial concurrent mark sweep GC freed 100(1KB) AllocSpace objects, 0(0B) LOS objects, 10% free, 1MB/2MB, paused 1.5ms total 20ms
+------ BROADCAST STATS ------
+    Historical broadcasts summary:
+    #1: act=android.intent.action.SCREEN_ON flg=0x10
+      +1ms dispatch +4ms finish
+      enq=2026-11-04 22:06:20.000 disp=2026-11-04 22:06:20.001 fin=2026-11-04 22:06:20.005
+";
+
+    fn full_report(with_event: bool) -> String {
+        let mut s = String::from(
+            "== dumpstate: 2026-11-04 22:06:26\n[persist.sys.timezone]: [Asia/Shanghai]\n",
+        );
+        s.push_str(CHECKIN_SLICE);
+        if with_event {
+            s.push_str(EVENT_AND_BROADCAST);
+        }
+        s
+    }
+
+    fn build_ctx(
+        tag: &str,
+        full: &str,
+        text: &str,
+        full_text: Option<&str>,
+    ) -> bh_output::history_timeline::TimelineContext {
+        let path = std::env::temp_dir().join(format!("bh-ui7-{tag}-{}.txt", std::process::id()));
+        std::fs::write(&path, full).unwrap();
+        let budget = bh_source::SourceBudget::default();
+        let presentation = ReportPresentation::default();
+        let result = build_timeline_context_with_raw(
+            &path,
+            text,
+            full_text,
+            None,
+            None,
+            None,
+            Some(Vec::new()),
+            &budget,
+            &presentation,
+            Some("Asia/Shanghai"),
+        );
+        let _ = std::fs::remove_file(&path);
+        result.unwrap()
+    }
+
+    #[test]
+    fn full_text_restores_event_and_broadcast_lanes() {
+        let full = full_report(true);
+        let ctx = build_ctx("pos", &full, CHECKIN_SLICE, Some(&full));
+        assert!(
+            !ctx.unavailable_sources.iter().any(|s| s == "Event"),
+            "Event 不应进 unavailable: {:?}",
+            ctx.unavailable_sources
+        );
+        assert!(ctx.event_log_start_ms.is_some());
+        let events: Vec<_> = ctx
+            .source_events
+            .iter()
+            .filter(|e| e.source == "Event")
+            .collect();
+        assert!(events.len() >= 2, "Event 事件数不足: {}", events.len());
+        assert!(events.iter().any(|e| e.metric == "Activity Manager Proc"));
+        assert!(events.iter().any(|e| e.metric.starts_with("GC Pause")));
+        let bcasts = ctx
+            .source_events
+            .iter()
+            .filter(|e| e.source == "Broadcasts")
+            .count();
+        assert!(bcasts >= 1, "Broadcasts 泳道为空");
+    }
+
+    #[test]
+    fn checkin_only_text_keeps_event_unavailable() {
+        let full = full_report(true);
+        let ctx = build_ctx("neg-slice", &full, CHECKIN_SLICE, None);
+        assert!(ctx.unavailable_sources.iter().any(|s| s == "Event"));
+        assert!(ctx.event_log_start_ms.is_none());
+        assert!(!ctx.source_events.iter().any(|e| e.source == "Event"));
+    }
+
+    #[test]
+    fn full_text_without_event_section_keeps_event_unavailable() {
+        let full = full_report(false);
+        let ctx = build_ctx("neg-noevent", &full, CHECKIN_SLICE, Some(&full));
+        assert!(ctx.unavailable_sources.iter().any(|s| s == "Event"));
+        assert!(ctx.event_log_start_ms.is_none());
+        assert!(!ctx.source_events.iter().any(|e| e.source == "Event"));
+        assert!(!ctx.source_events.iter().any(|e| e.source == "Broadcasts"));
     }
 }

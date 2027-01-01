@@ -30,11 +30,25 @@ impl Default for SourceBudget {
         // 参照旧 BH 100 MiB 上传上限（SRC-002）：改为可配置预算，登记为有意差异。
         Self {
             max_entries: DEFAULT_MAX_ENTRIES,
-            max_entry_uncompressed: 512 * 1024 * 1024,
-            max_total_uncompressed: 1024 * 1024 * 1024,
+            max_entry_uncompressed: 8192 * 1024 * 1024,
+            max_total_uncompressed: 8192 * 1024 * 1024,
             max_compression_ratio: 200,
             max_line_len: 1024 * 1024,
-            max_total_bytes: 512 * 1024 * 1024,
+            max_total_bytes: 8192 * 1024 * 1024,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_budget_matches_gui_8192_mb() {
+        let b = SourceBudget::default();
+        assert_eq!(b.max_total_uncompressed, 8192 * 1024 * 1024);
+        assert_eq!(b.max_entry_uncompressed, 8192 * 1024 * 1024);
+        assert_eq!(b.max_total_bytes, 8192 * 1024 * 1024);
+        assert_eq!(b.max_compression_ratio, 200);
     }
 }

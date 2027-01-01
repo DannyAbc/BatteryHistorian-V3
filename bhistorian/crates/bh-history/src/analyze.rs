@@ -146,7 +146,9 @@ pub fn analyze_history_line(
     scrub_pii_requested: bool,
 ) -> Result<(), String> {
     if let Some(pool) = parse_string_pool_line(line) {
-        let service = if scrub_pii_requested {
+        // P2-5b：Job/WorkManager/ComponentName 形态（含 @ 的 tag/命名空间组件）
+        // 复用 bh-domain 唯一判定予以保留，避免 email 正则误脱敏；其余仍 ScrubPII。
+        let service = if scrub_pii_requested && !bh_domain::is_job_component_or_tag(pool.service) {
             scrub_pii(pool.service)
         } else {
             pool.service.to_string()

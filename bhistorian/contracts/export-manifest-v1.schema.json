@@ -4,7 +4,6 @@
   "type": "object",
   "required": [
     "format",
-    "ndjson_sha256",
     "output_file",
     "record_count",
     "records_sha256",
@@ -12,14 +11,26 @@
   ],
   "properties": {
     "format": {
-      "description": "固定 \"ndjson\"；HTML 静态报告属 M2，未实现。",
+      "description": "导出格式：ndjson 或 html。",
       "type": "string"
     },
     "ndjson_sha256": {
-      "type": "string"
+      "description": "遗留字段（deprecated）：仅 ndjson 导出填真实 ndjson 哈希；html 导出为 null （不再把 HTML 哈希塞入此字段）。新消费方请用 `output_file_sha256`。",
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "output_file": {
       "type": "string"
+    },
+    "output_file_sha256": {
+      "description": "自描述字段：`output_file` 指向文件的真实 SHA-256（html 与 ndjson 均填）。 加性可选；旧 manifest 无此字段时为 None，消费方应回退 `ndjson_sha256`。",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "record_count": {
       "type": "integer",

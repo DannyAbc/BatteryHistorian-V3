@@ -880,6 +880,44 @@
       },
       "additionalProperties": false
     },
+    "AiModelCoverage": {
+      "description": "N-4：AI-context 模型低估覆盖摘要（与 power_insights::ModelCoverageView 同判据）。",
+      "type": "object",
+      "required": [
+        "coverage_ratio",
+        "measured_mah",
+        "model_mah",
+        "uncovered_mah",
+        "warning_zh"
+      ],
+      "properties": {
+        "coverage_ratio": {
+          "description": "覆盖率＝model/measured（不 clamp）。",
+          "type": "number",
+          "format": "double"
+        },
+        "measured_mah": {
+          "description": "实测放电 mAh（checkin.dc total_mah）。",
+          "type": "number",
+          "format": "double"
+        },
+        "model_mah": {
+          "description": "模型总 mAh（computed_power_mah）。",
+          "type": "number",
+          "format": "double"
+        },
+        "uncovered_mah": {
+          "description": "未覆盖 mAh＝max(measured−model, 0)。",
+          "type": "number",
+          "format": "double"
+        },
+        "warning_zh": {
+          "description": "告警文案（含覆盖率与「不在 per-app 排名中」提示）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "AiPowerFacts": {
       "type": "object",
       "required": [
@@ -918,6 +956,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/DischargeWindow"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model_coverage": {
+          "description": "N-4：模型总 mAh 显著低于实测放电 mAh 时的覆盖摘要（仅 underestimated=true 时出现；覆盖充足/缺失不序列化，默认 ai-context 字节不变）。",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AiModelCoverage"
             },
             {
               "type": "null"
@@ -1022,6 +1071,14 @@
         "status"
       ],
       "properties": {
+        "charging_mean_abs_ma": {
+          "description": "N-6：充电均值电流绝对值别名（原始充电为负；见 CURRENT_SIGN_NOTE_ZH）。",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "charging_mean_ma": {
           "type": [
             "number",
@@ -1057,6 +1114,7 @@
           "minimum": 0.0
         },
         "mean_ma": {
+          "description": "主窗口放电侧电流均值（mA；含短时亮屏/负载尖峰；典型底电流见 median_ma）。",
           "type": [
             "number",
             "null"
@@ -1086,10 +1144,24 @@
             "$ref": "#/definitions/AiVendorCurrentWindow"
           }
         },
+        "peak_windows_note": {
+          "description": "N-6：峰值窗口空列表原因（样本数/时间覆盖率门槛未达；不硬推 2 点假峰值）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "sample_count": {
           "type": "integer",
           "format": "uint64",
           "minimum": 0.0
+        },
+        "stats_note_zh": {
+          "description": "N-6：mean/median 统计口径说明（mean 含尖峰；median 代表典型底电流）。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "status": {
           "type": "string"
@@ -1135,7 +1207,23 @@
         "to_us"
       ],
       "properties": {
+        "charging_mean_abs_ma": {
+          "description": "N-6：充电均值电流绝对值别名（与 charging_mean_ma 同值；原始充电电流为负， 本面取绝对值输出正数，见 CURRENT_SIGN_NOTE_ZH）。",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "charging_mean_ma": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "charging_median_abs_ma": {
+          "description": "N-6：充电中位数电流绝对值别名（同 charging_median_ma）。",
           "type": [
             "number",
             "null"
@@ -1743,6 +1831,13 @@
         "rule_id": {
           "description": "规则 ID。",
           "type": "string"
+        },
+        "severity": {
+          "description": "严重度档位（顶层标准字段，镜像 Finding.severity）。",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false
@@ -1825,6 +1920,13 @@
         "rule_id": {
           "description": "规则 ID（登记常量）。",
           "type": "string"
+        },
+        "severity": {
+          "description": "严重度档位（顶层标准字段，镜像 Finding.severity；N-3）。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "threshold": {
           "description": "applied 阈值（DTO 数值原样，BTreeMap 键序）。",

@@ -7,8 +7,9 @@
 //! - 时段内 per-app mAh **绝不**把 since-charged 累计 `pwi` 按比例摊入时段（B4 D1 / ADR-D7）：
 //!   单快照时段卡 per-app mAh 为 `None` 且说明文案明确；精确 per-app mAh 只来自多快照 `power-window` 差分窗
 //!   （自动时段仅在边界与快照窗几乎重合时直接附值，否则给相交快照窗索引跳转）。
-//! - 窗内应用榜用完整 uid（`pool_uid`/`uid` Int，保留 user 位）聚合；wakelock 区间遵循 D2=B（同 `history_findings` 规则，
-//!   独立实现使 `history_findings.rs` 零改动）；`Ejb` 按 `pool_index` 开闭区间；`Ewa` 瞬时事件计数（不计 `Eal`）；
+//! - 窗内应用榜用完整 uid（`pool_uid`/`uid` Int，保留 user 位）聚合；wakelock 区间统一消费共享封存
+//!   `history_lock_facts`（或同一共享构建函数）的 `window_tag_segments`——它是 **history `w` 全局位 tag 观察分段**
+//!   （非独占单锁持有、非 checkin 累计），`app.wakelock` 聚合真值另列口径；`Ejb` 按 `pool_index` 开闭区间；`Ewa` 瞬时事件计数（不计 `Eal`）；
 //!   `Etw` 只计进入（非 `-`）；`Dcpu` 单位 ms（P110 已核），按时间桶与窗口重叠比例用 `i128` 整数算术归属。
 //! - v2 候选原因补充屏幕/亮度、整机与 per-UID Dcpu、亮灭屏持锁、射频/Wi-Fi、定位/传感器/音视频等观测；
 //!   缺测保持 `None`，原因只表达时段相关性，不把累计 Estimated mAh 摊入单窗。
@@ -60,6 +61,7 @@ impl Default for PowerInsightsConfig {
 pub struct PowerInsightsInput<'a> {
     pub raw_records: &'a [StandardRecord],
     pub history_records: &'a [StandardRecord],
+    pub lock_facts: Option<&'a crate::history_lock_facts::HistoryLockFacts>,
     pub clear_times_us: &'a [i64],
     pub overflow_time_us: Option<i64>,
     pub report_version: Option<i64>,
@@ -287,6 +289,178 @@ pub struct PowerInsightsView {
     pub snapshot_total_card: Option<SnapshotWindowView>,
     pub snapshot_identity_mode: Option<String>,
     pub snapshot_notes: Vec<String>,
+    /// 共享封存锁事实（与 B2 规则同源）；仅内部 v2 面板消费，不进任何序列化 JSON。
+    #[serde(skip_serializing)]
+    pub lock_facts: crate::history_lock_facts::HistoryLockFacts,
+    /// N-4：模型总 mAh 对实测放电 mAh 的覆盖视图（加性；实测/模型缺失时 None，不补假 0）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_coverage: Option<ModelCoverageView>,
+    /// UI-2：电流曲线交互点序列（t_us, mA；放电正/充电负，与 overview_current_svg 的
+    /// curr_best 同源）。仅 v2 面板交互消费，`skip_serializing` 保证 JSON 字节/schema 不变。
+    #[serde(skip_serializing)]
+    pub overview_current_points: Vec<(i64, f64)>,
+    /// UI-2：电流曲线来源说明（curr_best metric 名＋符号约定；无序列时为空）。
+    #[serde(skip_serializing)]
+    pub overview_current_source_label: String,
+    /// UI-1：厂商长周期电流/SOC 序列（从已解析 vendor document 拷入；无厂商时为空）。
+    /// 仅 v2 Summary 长周期覆盖图消费，不进序列化 JSON。
+    #[serde(skip_serializing)]
+    pub summary_vendor_long_series: Vec<VendorLongSeriesView>,
+    /// UI-1：Summary 电池状态摘要（厂商 sidecar 优先，缺失字段 None，不补假 0）。
+    /// 仅 v2 Summary 面板消费，不进序列化 JSON。
+    #[serde(skip_serializing)]
+    pub summary_battery_status: SummaryBatteryStatusView,
+}
+
+/// UI-1：厂商长周期序列点（仅 v2 Summary 面板消费，不进序列化 JSON）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct VendorLongSeriesView {
+    /// 原始 metric 名（可追溯）。
+    pub metric_name: String,
+    /// 中文可读标签（vendor_metric_zh 同源）。
+    pub label: String,
+    /// 显示单位（mA / %）。
+    pub unit_label: String,
+    /// 采样点（t_us, 换算后值；按时间升序）。
+    pub points: Vec<(i64, f64)>,
+    /// 声明缺口（from_us, to_us, reason_code）。
+    pub gaps: Vec<(i64, i64, String)>,
+}
+
+/// UI-1：Summary 电池状态摘要（全部来自已解析 vendor/canonical；缺失 None，不补假 0）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SummaryBatteryStatusView {
+    /// 窗口首 SOC（%；厂商 SOC 序列优先，回退 history Bl）。
+    pub soc_first_pct: Option<f64>,
+    /// 窗口末 SOC（%）。
+    pub soc_last_pct: Option<f64>,
+    /// SOC 来源说明（厂商 metric / history Bl；缺失 None）。
+    pub soc_source: Option<String>,
+    /// 电池温度末值（°C；厂商 deci_celsius 经公共换算）。
+    pub temp_c: Option<f64>,
+    /// 电池电压末值（mV）。
+    pub volt_mv: Option<f64>,
+    /// 电池电流末值（mA；放电正/充电负）。
+    pub curr_ma: Option<f64>,
+    /// 插拔/充电状态文本（厂商状态枚举经公共换算）。
+    pub plug_text: Option<String>,
+    /// BMS 健康度 SOH 末值（%）。
+    pub soh_pct: Option<f64>,
+    /// BMS 循环次数首值（剔除单点 0 毛刺后）。
+    pub cycle_first: Option<f64>,
+    /// BMS 循环次数末值（剔除单点 0 毛刺后）。
+    pub cycle_last: Option<f64>,
+    /// 剔除的孤立单点 0 毛刺处数。
+    pub cycle_glitch_removed: usize,
+    /// 循环次数来源 metric 名。
+    pub cycle_metric: Option<String>,
+    /// BMS 满充容量（mAh；厂商 sidecar 优先，回退 learned）。
+    pub fcc_mah: Option<f64>,
+    /// true=厂商 sidecar 直读；false=模型学习容量 learned 回退。
+    pub fcc_vendor: bool,
+    /// 厂商标识（vendor_id；无厂商 None）。
+    pub vendor_id: Option<String>,
+}
+
+/// N-4：模型低估判定的最小相对差（无量纲比例；模型比实测低 ≥15% 实测值）。
+/// 理由：per-app 排名只覆盖模型已算部分，覆盖率低于 85% 时排名会系统性误导。
+pub const MODEL_UNDERESTIMATE_MIN_REL_DIFF: f64 = 0.15;
+/// N-4：模型低估判定的最小绝对差（单位 mAh；防小样本噪声，差值 <50 mAh 不告警）。
+pub const MODEL_UNDERESTIMATE_MIN_ABS_MAH: f64 = 50.0;
+
+/// N-4：模型总 mAh vs 实测放电 mAh 覆盖视图（加性字段，不改既有数值口径）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModelCoverageView {
+    /// 实测放电 mAh（checkin.dc total_mah，库仑计口径）。
+    pub measured_mah: f64,
+    /// 模型总 mAh（power 模型 computed_power_mah）。
+    pub model_mah: f64,
+    /// 覆盖率＝model/measured（物理真实比值，不 clamp；>1 即模型超实测）。
+    pub coverage_ratio: f64,
+    /// 未覆盖 mAh＝max(measured − model, 0)。
+    pub uncovered_mah: f64,
+    /// 显著低估：方向为模型<实测，且相对差 ≥15% 且绝对差 ≥50 mAh。
+    pub underestimated: bool,
+    /// 低估告警文案（仅 underestimated=true 时 Some）。
+    pub warning_zh: Option<String>,
+    /// 口径说明（恒在；未低估时说明原因，不硬塞假 0）。
+    pub notice_zh: String,
+}
+
+/// N-4：纯函数构造器；实测/模型缺失或非有限/实测≤0 → None（不补假 0）。
+pub fn model_coverage_view(
+    measured_mah: Option<f64>,
+    model_mah: Option<f64>,
+) -> Option<ModelCoverageView> {
+    let measured = measured_mah.filter(|v| v.is_finite() && *v > 0.0)?;
+    let model = model_mah.filter(|v| v.is_finite() && *v >= 0.0)?;
+    let ratio = model / measured;
+    let uncovered = (measured - model).max(0.0);
+    let rel_diff = (measured - model) / measured;
+    let underestimated = model < measured
+        && rel_diff >= MODEL_UNDERESTIMATE_MIN_REL_DIFF
+        && (measured - model) >= MODEL_UNDERESTIMATE_MIN_ABS_MAH;
+    let warning_zh = underestimated.then(|| {
+        format!(
+            "模型仅覆盖实测放电的 {:.1}%，未覆盖部分（如基带/异常分量）不在 per-app 排名中",
+            ratio * 100.0
+        )
+    });
+    let notice_zh = if underestimated {
+        format!(
+            "模型总 {:.1} mAh 低于实测放电 {:.1} mAh（差 {:.1} mAh，相对低 {:.1}%）；per-app 排名仅覆盖模型已算部分",
+            model,
+            measured,
+            measured - model,
+            rel_diff * 100.0
+        )
+    } else if model >= measured {
+        format!(
+            "模型总 {:.1} mAh 不低于实测放电 {:.1} mAh（覆盖率 {:.1}%），无低估告警",
+            model,
+            measured,
+            ratio * 100.0
+        )
+    } else {
+        format!(
+            "模型覆盖实测放电的 {:.1}%（差 {:.1} mAh），未达显著低估判据（相对差 ≥{:.0}% 且绝对差 ≥{:.0} mAh）",
+            ratio * 100.0,
+            measured - model,
+            MODEL_UNDERESTIMATE_MIN_REL_DIFF * 100.0,
+            MODEL_UNDERESTIMATE_MIN_ABS_MAH
+        )
+    };
+    Some(ModelCoverageView {
+        measured_mah: measured,
+        model_mah: model,
+        coverage_ratio: ratio,
+        uncovered_mah: uncovered,
+        underestimated,
+        warning_zh,
+        notice_zh,
+    })
+}
+
+/// N-4：供 v2 Summary 面板调用的 HTML 片段（纯函数；未低估返回 None）。
+pub fn model_coverage_warning_html(coverage: &ModelCoverageView) -> Option<String> {
+    let warning = coverage.warning_zh.as_ref()?;
+    Some(format!(
+        "<div class=\"model-coverage-warning\">{}</div>",
+        crate::report::html_escape(warning)
+    ))
+}
+
+impl PowerInsightsView {
+    /// N-4：供 v2 Summary 面板调用：低估时返回告警文案，否则返回口径说明；
+    /// 实测/模型缺失（model_coverage=None）时返回 None。
+    pub fn render_model_coverage_notice_zh(&self) -> Option<String> {
+        let cov = self.model_coverage.as_ref()?;
+        Some(
+            cov.warning_zh
+                .clone()
+                .unwrap_or_else(|| cov.notice_zh.clone()),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -665,23 +839,10 @@ fn raw_state_intervals_from_checkin(
 }
 
 // ---------------------------------------------------------------------------
-// Wakelock D2=B 区间（独立实现，规则对齐 history_findings，零改动 history_findings.rs）
+// Wakelock 窗内 tag 观察分段（单一构建函数在 history_lock_facts；此处保留薄委托兼容签名）
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct WLockInterval {
-    pub pool_uid: Option<i64>,
-    pub tag: String,
-    pub start_us: i64,
-    pub end_us: i64,
-    pub eligible: bool,
-}
-
-struct HeldW {
-    pool_uid: Option<i64>,
-    tag: String,
-    start_us: i64,
-}
+pub use crate::history_lock_facts::WakelockTagSegment as WLockInterval;
 
 pub fn build_wlock_intervals(
     records: &[StandardRecord],
@@ -690,105 +851,13 @@ pub fn build_wlock_intervals(
     clear_times_us: &[i64],
     overflow_time_us: Option<i64>,
 ) -> Vec<WLockInterval> {
-    struct Ev {
-        t_us: i64,
-        tr: String,
-        has_pool: bool,
-        pool_uid: Option<i64>,
-        tag: String,
-        ord: usize,
-    }
-    let mut evs: Vec<Ev> = Vec::new();
-    for (ord, r) in records.iter().enumerate() {
-        if token_of(r) != "w" {
-            continue;
-        }
-        let Some(t) = rec_t_us(r) else { continue };
-        if overflow_time_us.is_some_and(|o| t >= o) {
-            continue;
-        }
-        let has_pool = matches!(r.values.get("pool_index"), Some(RecordValue::Int(_)));
-        let pool_uid = rv_i64(r.values.get("pool_uid"));
-        let tag = rv_str(r.values.get("pool_string"))
-            .unwrap_or("")
-            .to_string();
-        evs.push(Ev {
-            t_us: t,
-            tr: rec_tr(r).to_string(),
-            has_pool,
-            pool_uid,
-            tag,
-            ord,
-        });
-    }
-    evs.sort_by_key(|e| (e.t_us, e.ord));
-
-    let mut out: Vec<WLockInterval> = Vec::new();
-    let mut held: Option<HeldW> = None;
-    let close = |held: &mut Option<HeldW>, end_us: i64, out: &mut Vec<WLockInterval>| {
-        if let Some(h) = held.take() {
-            if end_us > h.start_us {
-                let eligible = h.pool_uid.is_some_and(|u| u >= 0);
-                out.push(WLockInterval {
-                    pool_uid: h.pool_uid,
-                    tag: h.tag,
-                    start_us: h.start_us,
-                    end_us,
-                    eligible,
-                });
-            }
-        }
-    };
-
-    let mut clears: Vec<i64> = clear_times_us.to_vec();
-    clears.sort_unstable();
-    clears.dedup();
-    let mut ci = 0usize;
-    let mut last_t: Option<i64> = None;
-
-    for ev in &evs {
-        while ci < clears.len() && clears[ci] <= ev.t_us {
-            close(&mut held, clears[ci], &mut out);
-            ci += 1;
-        }
-        if ev.tr == "+" || ev.tr.is_empty() {
-            if !ev.has_pool {
-                continue;
-            }
-            let new_held = HeldW {
-                pool_uid: ev.pool_uid,
-                tag: ev.tag.clone(),
-                start_us: ev.t_us,
-            };
-            if held.is_some() {
-                if ev.tr.is_empty() || evidence_gate {
-                    close(&mut held, ev.t_us, &mut out);
-                    held = Some(new_held);
-                } else {
-                    // 证据门关闭：丢弃歧义旧区间，开新观测区间
-                    held.take();
-                    held = Some(new_held);
-                }
-            } else {
-                held = Some(new_held);
-            }
-        } else if ev.tr == "-" {
-            close(&mut held, ev.t_us, &mut out);
-        }
-        last_t = Some(ev.t_us);
-    }
-    while ci < clears.len() {
-        close(&mut held, clears[ci], &mut out);
-        ci += 1;
-    }
-    if held.is_some() {
-        if let Some(end) = window_end_us {
-            close(&mut held, end, &mut out);
-        } else if let Some(last_t) = last_t {
-            close(&mut held, last_t, &mut out);
-        }
-    }
-    out
+    crate::history_lock_facts::build_window_tag_segments(
+        records,
+        window_end_us,
+        evidence_gate,
+        clear_times_us,
+        overflow_time_us,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2579,6 +2648,190 @@ fn vendor_fcc_capacity_mah(vendor: Option<&VendorIngest>) -> Option<f64> {
     Some(vals[vals.len() / 2])
 }
 
+/// UI-1：循环次数孤立单点 0 毛刺剔除（与 vendor_r4::cycle_glitch_stats 同口径：
+/// 仅当两端都有正常正邻居时判定，边界点不判，避免误判真实清零）。返回 (毛刺处数, 剔除后值序列)。
+fn summary_cycle_glitch_stats(vals: &[f64]) -> (usize, Vec<f64>) {
+    let mut glitch = vec![false; vals.len()];
+    let mut count = 0usize;
+    for i in 1..vals.len().saturating_sub(1) {
+        if vals[i] == 0.0 && vals[i - 1] > 0.0 && vals[i + 1] > 0.0 {
+            glitch[i] = true;
+            count += 1;
+        }
+    }
+    let kept: Vec<f64> = vals
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !glitch[*i])
+        .map(|(_, v)| *v)
+        .collect();
+    (count, kept)
+}
+
+/// UI-1：判定厂商 series 是否为 SOC 百分比序列（与 vendor_r4 is_soc 同口径）。
+fn is_soc_metric(lower: &str, unit_label: &str) -> bool {
+    if unit_label != "%" {
+        return false;
+    }
+    ["soc", "uisoc", "capacity", "ui_soc", "rsoc", "raw_soc", "mapped_soc"]
+        .iter()
+        .any(|k| lower == *k || lower.ends_with(&format!(".{k}")))
+}
+
+/// UI-1：从已解析 vendor document 取某类序列里样本最多的一条 wall-clock 曲线。
+fn pick_vendor_curve(
+    vendor: Option<&VendorIngest>,
+    pred: impl Fn(&str, &str) -> bool,
+) -> Option<VendorCurve> {
+    let curves = vendor_curves(vendor, pred);
+    let mut best: Option<VendorCurve> = None;
+    for (_, vc) in curves {
+        if vc.points.is_empty() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| vc.points.len() > b.points.len()) {
+            best = Some(vc);
+        }
+    }
+    best
+}
+
+/// UI-1：构造 Summary 电池状态摘要（厂商 sidecar 优先；缺失 None，不补假 0）。
+/// `learned_cap_mah` 为 canonical battery.time 学习容量回退（非厂商 BMS 直读）。
+fn summary_battery_status_view(
+    vendor: Option<&VendorIngest>,
+    bl_pts: &[(i64, f64)],
+    learned_cap_mah: Option<f64>,
+) -> SummaryBatteryStatusView {
+    let mut out = SummaryBatteryStatusView {
+        vendor_id: vendor.map(|v| v.document.vendor_id.clone()),
+        ..Default::default()
+    };
+    // SOC：厂商 SOC 序列优先，回退 history Bl。
+    if let Some(vc) = pick_vendor_curve(vendor, |lower, unit| {
+        let ul = crate::format_value::convert_vendor_value(unit, 0).unit_label;
+        is_soc_metric(lower, &ul)
+    }) {
+        out.soc_first_pct = vc.points.first().map(|p| p.1);
+        out.soc_last_pct = vc.points.last().map(|p| p.1);
+        out.soc_source = Some(format!("厂商 {}（vendor_reported）", vc.metric_name));
+    } else if !bl_pts.is_empty() {
+        out.soc_first_pct = bl_pts.first().map(|p| p.1);
+        out.soc_last_pct = bl_pts.last().map(|p| p.1);
+        out.soc_source = Some("history Bl（measured）".to_string());
+    }
+    // 温度（°C）/电压（mV）/电流（mA）末值。
+    if let Some(vc) = pick_vendor_curve(vendor, |_, unit| unit == "deci_celsius") {
+        out.temp_c = vc.points.last().map(|p| p.1);
+    }
+    if let Some(vc) = pick_vendor_curve(vendor, |_, unit| unit == "mV" || unit == "uV") {
+        out.volt_mv = vc.points.last().map(|p| p.1);
+    }
+    if let Some(vc) = pick_vendor_curve(vendor, is_curr_metric) {
+        out.curr_ma = vc.points.last().map(|p| p.1);
+    }
+    // 插拔/充电状态：取厂商离散状态序列末值经公共换算。
+    if let Some(v) = vendor {
+        for s in &v.document.series {
+            if s.clock != VendorClock::WallClock {
+                continue;
+            }
+            if let Some(sm) = s.samples.last() {
+                if let Some(txt) =
+                    crate::format_value::vendor_state_text(&s.metric_name, &s.unit, sm.value)
+                {
+                    let m = s.metric_name.to_ascii_lowercase();
+                    if m.contains("plug") || m.contains("charge_status") || m.contains("charging") {
+                        out.plug_text = Some(txt);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // SOH（%）：厂商 soh/battery_soh 序列末值。
+    if let Some(vc) = pick_vendor_curve(vendor, |lower, unit| {
+        let ul = crate::format_value::convert_vendor_value(unit, 0).unit_label;
+        ul == "%" && (lower == "soh" || lower.ends_with(".soh") || lower.ends_with(".battery_soh"))
+    }) {
+        out.soh_pct = vc.points.last().map(|p| p.1);
+    }
+    // BMS 循环次数：首末值（剔除单点 0 毛刺）。
+    if let Some(vc) = pick_vendor_curve(vendor, |lower, _| {
+        lower == "cycle"
+            || lower.ends_with(".cycle")
+            || lower == "bms_cycle_count"
+            || lower.ends_with(".bms_cycle_count")
+    }) {
+        let vals: Vec<f64> = vc.points.iter().map(|p| p.1).collect();
+        let (gc, kept) = summary_cycle_glitch_stats(&vals);
+        out.cycle_first = kept.first().copied();
+        out.cycle_last = kept.last().copied();
+        out.cycle_glitch_removed = gc;
+        out.cycle_metric = Some(vc.metric_name.clone());
+    }
+    // BMS 满充容量：厂商 sidecar 优先（中位数口径与 vendor_fcc_capacity_mah 同源），回退 learned。
+    if let Some(v) = vendor_fcc_capacity_mah(vendor) {
+        out.fcc_mah = Some(v);
+        out.fcc_vendor = true;
+    } else if let Some(v) = learned_cap_mah {
+        out.fcc_mah = Some(v);
+        out.fcc_vendor = false;
+    }
+    out
+}
+
+/// UI-1：厂商长周期电流＋SOC 序列（从已解析 vendor document 拷入；无厂商时为空）。
+fn summary_vendor_long_series(
+    vendor: Option<&VendorIngest>,
+    curr_best: Option<&VendorCurve>,
+) -> Vec<VendorLongSeriesView> {
+    let mut out = Vec::new();
+    let to_view = |vc: &VendorCurve| -> VendorLongSeriesView {
+        VendorLongSeriesView {
+            metric_name: vc.metric_name.clone(),
+            label: vc.label.clone(),
+            unit_label: crate::format_value::convert_vendor_value("mA", 0).unit_label,
+            points: vc.points.clone(),
+            gaps: vc
+                .gaps
+                .iter()
+                .map(|g| (g.from_us, g.to_us, g.reason.clone()))
+                .collect(),
+        }
+    };
+    if let Some(vc) = curr_best {
+        if !vc.points.is_empty() {
+            out.push(to_view(vc));
+        }
+    }
+    if let Some(vc) = pick_vendor_curve(vendor, |lower, unit| {
+        let ul = crate::format_value::convert_vendor_value(unit, 0).unit_label;
+        is_soc_metric(lower, &ul)
+    }) {
+        let mut v = to_view(&vc);
+        v.unit_label = "%".to_string();
+        out.push(v);
+    }
+    out
+}
+
+/// UI-1：canonical battery.time 学习容量回退（max_learned_battery_capacity_uah → mAh）。
+fn learned_capacity_mah(records: &[StandardRecord]) -> Option<f64> {
+    for r in records {
+        if r.order_key.metric_name != "battery.time" {
+            continue;
+        }
+        let max_uah = rv_f64(r.values.get("max_learned_battery_capacity_uah"));
+        let min_uah = rv_f64(r.values.get("min_learned_battery_capacity_uah"));
+        let pick = max_uah.or(min_uah)?;
+        if pick.is_finite() && pick > 0.0 {
+            return Some(pick / 1000.0);
+        }
+    }
+    None
+}
+
 fn scan_pwi_flags(text: &str) -> BTreeMap<i64, i64> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
@@ -2931,6 +3184,27 @@ pub fn build_power_insights(
     let power_use_app_count = pu_report.app_count;
     let power_use_has_data = !pu_report.apps.is_empty();
     let model_audit = pu_report.model_audit.clone();
+    let model_coverage =
+        model_coverage_view(model_audit.discharge_total_mah, model_audit.model_total_mah);
+
+    let mut lock_facts_owned = input.lock_facts.cloned().unwrap_or_else(|| {
+        crate::history_lock_facts::build_history_lock_facts(
+            input.history_records,
+            input.raw_records,
+            0,
+            input.clear_times_us,
+            input.overflow_time_us,
+        )
+    });
+    if input.lock_facts.is_none() {
+        lock_facts_owned.window_tag_segments = crate::history_lock_facts::build_window_tag_segments(
+            input.history_records,
+            input.overflow_time_us.map(|o| o - 1),
+            input.evidence_gate,
+            input.clear_times_us,
+            input.overflow_time_us,
+        );
+    }
 
     let (snapshot_windows, snapshot_total_card, snapshot_identity_mode, snapshot_notes) =
         match input.power_window {
@@ -2991,6 +3265,20 @@ pub fn build_power_insights(
 
     let capacity_mah =
         find_capacity_mah(input.raw_records).or_else(|| vendor_fcc_capacity_mah(input.vendor));
+
+    // UI-1/UI-2：Summary 电池摘要与电流交互点序列（skip_serializing，仅 v2 面板消费；
+    // 在主曲线分支前算好，降级返回分支同样初始化，保证 JSON 字节/schema 不变）。
+    let overview_current_points: Vec<(i64, f64)> =
+        curr_best.map(|vc| vc.points.clone()).unwrap_or_default();
+    let overview_current_source_label = curr_best
+        .map(|vc| format!("{}（放电正/充电负，vendor_reported）", vc.metric_name))
+        .unwrap_or_default();
+    let summary_vendor_long_series = summary_vendor_long_series(input.vendor, curr_best);
+    let summary_battery_status = summary_battery_status_view(
+        input.vendor,
+        &bl_pts,
+        learned_capacity_mah(input.raw_records),
+    );
 
     // Dcpu 桶与总桶数提前算（cpu_sort_enabled 在有无主曲线分支都要给准确值）
     let dcpu = build_dcpu_data(
@@ -3058,6 +3346,12 @@ pub fn build_power_insights(
             snapshot_total_card,
             snapshot_identity_mode,
             snapshot_notes,
+            lock_facts: lock_facts_owned,
+            model_coverage: model_coverage.clone(),
+            overview_current_points: overview_current_points.clone(),
+            overview_current_source_label: overview_current_source_label.clone(),
+            summary_vendor_long_series: summary_vendor_long_series.clone(),
+            summary_battery_status: summary_battery_status.clone(),
         };
     };
 
@@ -3374,13 +3668,7 @@ pub fn build_power_insights(
     }
 
     // 预建归因区间与事件索引（只算一次，所有窗复用）
-    let w_intervals = build_wlock_intervals(
-        input.history_records,
-        Some(domain_end_us),
-        input.evidence_gate,
-        input.clear_times_us,
-        input.overflow_time_us,
-    );
+    let w_intervals: Vec<WLockInterval> = lock_facts_owned.window_tag_segments.clone();
     let j_intervals = build_job_intervals(
         input.history_records,
         domain_end_us,
@@ -3934,7 +4222,9 @@ pub fn build_power_insights(
         lock_vec.retain(|(_, us)| *us >= 1_000_000);
         let lock_omitted_cnt = lock_total_before_filter - lock_vec.len();
         let lock_rows_omitted_note = if lock_omitted_cnt > 0 {
-            format!("另有 {lock_omitted_cnt} 个窗内累计持有不足 1 秒的锁名未列入 Top5（不计入排名，避免极短持锁格式化为零分钟的噪声）")
+            format!(
+                "另有 {lock_omitted_cnt} 个窗内累计持有不足 1 秒的锁名未列入 Top5（不计入排名，避免极短持锁格式化为零分钟的噪声）"
+            )
         } else {
             String::new()
         };
@@ -3953,7 +4243,9 @@ pub fn build_power_insights(
             })
             .collect();
         let app_rows_omitted_note = if omitted_uid_cnt > 0 {
-            format!("另有 {omitted_uid_cnt} 个 UID 仅有不足 1 秒的瞬时持锁或无窗内非零活动指标，未列入应用活动排名")
+            format!(
+                "另有 {omitted_uid_cnt} 个 UID 仅有不足 1 秒的瞬时持锁或无窗内非零活动指标，未列入应用活动排名"
+            )
         } else {
             String::new()
         };
@@ -4487,7 +4779,11 @@ pub fn build_power_insights(
     let overview_note = format!(
         "总览曲线按源分面、不同 nature 不混轴不求和；橙色 #1… 色带为非充电主导强度前 8 时段（悬停看起止与掉电）。时区 {}（{}）",
         tz_label,
-        if tf.is_utc_fallback() { "UTC 回退诚实标注".to_string() } else { format!("偏移 {}", tz_short_label) }
+        if tf.is_utc_fallback() {
+            "UTC 回退诚实标注".to_string()
+        } else {
+            format!("偏移 {}", tz_short_label)
+        }
     );
     let has_battery_data = !windows_out.is_empty()
         || power_use_has_data
@@ -4544,6 +4840,12 @@ pub fn build_power_insights(
         snapshot_total_card,
         snapshot_identity_mode,
         snapshot_notes,
+        lock_facts: lock_facts_owned,
+        model_coverage,
+        overview_current_points,
+        overview_current_source_label,
+        summary_vendor_long_series,
+        summary_battery_status,
     }
 }
 
@@ -4566,6 +4868,109 @@ fn fallback_uid_label(u: i64) -> String {
         }
     }
     format!("uid {u}")
+}
+
+/// R09／N-6：vendor sidecar → canonical 派生摘要（影子/opt-in 纯函数，零 IO）。
+///
+/// 原则5：新数据源首版默认不进 canonical——本函数**不**被默认 analyze 路径调用，
+/// 只供 `analyze --vendor-extension` 显式 opt-in 模式构造派生记录；默认
+/// records.jsonl 字节保持不变。字段缺失 → None（不补 0）；单位未登记 → None。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VendorCanonicalDerived {
+    /// 来源口径（恒 "vendor"，与 measured/derived 区分）。
+    pub source: String,
+    /// 厂商标识（sidecar vendor_id 原样）。
+    pub vendor_id: String,
+    /// 派生 metric 名（登记候选）。
+    pub metric_name: String,
+    /// BMS SOH（percent；序列末值）。
+    pub soh_percent: Option<f64>,
+    /// BMS 满充容量（mAh；序列末值；uAh 自动折算）。
+    pub full_charge_mah: Option<f64>,
+    /// BMS 循环次数（count；序列末值）。
+    pub cycle_count: Option<i64>,
+    /// 厂商电流全序列均值（mA；原始符号：放电>0、充电<0）。
+    pub current_mean_ma: Option<f64>,
+    /// 电流均值口径说明（全序列混合充放电状态）。
+    pub current_stats_scope: Option<String>,
+    /// 各数值字段的来源 metric 名（可追溯）。
+    pub source_metrics: BTreeMap<String, String>,
+}
+
+/// R09：从已校验 vendor sidecar 生成规范派生摘要；无 ingest 或全部字段缺失 → None。
+pub fn vendor_canonical_derived(ingest: Option<&VendorIngest>) -> Option<VendorCanonicalDerived> {
+    let ingest = ingest?;
+    let series = &ingest.document.series;
+    let pick = |suffix: &str| {
+        series
+            .iter()
+            .find(|s| s.metric_name == suffix || s.metric_name.ends_with(&format!(".{suffix}")))
+    };
+    let mut source_metrics = BTreeMap::new();
+    let soh_percent = pick("battery_soh").and_then(|s| {
+        if s.unit != "percent" {
+            return None;
+        }
+        let v = s.samples.last()?.value as f64;
+        source_metrics.insert("soh_percent".to_string(), s.metric_name.clone());
+        Some(v)
+    });
+    let full_charge_mah = pick("bms_chg_full").and_then(|s| {
+        let scale = match s.unit.as_str() {
+            "mAh" => 1.0,
+            "uAh" => 0.001,
+            _ => return None,
+        };
+        let v = s.samples.last()?.value as f64 * scale;
+        source_metrics.insert("full_charge_mah".to_string(), s.metric_name.clone());
+        Some(v)
+    });
+    let cycle_count = pick("bms_cycle_count").and_then(|s| {
+        if s.unit != "count" {
+            return None;
+        }
+        let v = s.samples.last()?.value;
+        source_metrics.insert("cycle_count".to_string(), s.metric_name.clone());
+        Some(v)
+    });
+    let (current_mean_ma, current_stats_scope) = match series
+        .iter()
+        .find(|s| s.metric_name == bh_vendor::VENDOR_CURRENT_CHARGING_NEGATIVE_METRIC)
+    {
+        Some(s) if !s.samples.is_empty() && matches!(s.unit.as_str(), "mA" | "uA") => {
+            let scale = if s.unit == "uA" { 0.001 } else { 1.0 };
+            let mean = s
+                .samples
+                .iter()
+                .map(|p| p.value as f64 * scale)
+                .sum::<f64>()
+                / s.samples.len() as f64;
+            source_metrics.insert("current_mean_ma".to_string(), s.metric_name.clone());
+            (
+                Some(mean),
+                Some("full_series_mixed_charge_state_charging_negative".to_string()),
+            )
+        }
+        _ => (None, None),
+    };
+    if soh_percent.is_none()
+        && full_charge_mah.is_none()
+        && cycle_count.is_none()
+        && current_mean_ma.is_none()
+    {
+        return None;
+    }
+    Some(VendorCanonicalDerived {
+        source: "vendor".to_string(),
+        vendor_id: ingest.document.vendor_id.clone(),
+        metric_name: "vendor.battery_summary".to_string(),
+        soh_percent,
+        full_charge_mah,
+        cycle_count,
+        current_mean_ma,
+        current_stats_scope,
+        source_metrics,
+    })
 }
 
 #[cfg(test)]
@@ -4682,6 +5087,7 @@ mod tests {
         PowerInsightsInput {
             raw_records: raw,
             history_records: hist,
+            lock_facts: None,
             clear_times_us: &[],
             overflow_time_us: None,
             report_version: Some(36),
@@ -4919,15 +5325,25 @@ mod tests {
         assert!(ivs_nogate
             .iter()
             .all(|i| !(i.start_us == T0 + 20 * m && i.end_us == T0 + 30 * m)));
-        // 无 pool_index 裸 +w 与负 uid 白名单
+        // 未闭合会话不再外推到窗末：第二个 +w 无 -w → 不产 tag 观察段
         let recs2 = vec![
             w_ev("+", T0, None, None, ""),
             w_ev("+", T0 + m, Some(5), Some(-1), "screen-hw"),
         ];
         let ivs2 = build_wlock_intervals(&recs2, Some(T0 + 10 * m), true, &[], None);
-        assert_eq!(ivs2.len(), 1);
         assert!(
-            !ivs2[0].eligible,
+            ivs2.is_empty(),
+            "unclosed tag segment must not project to window end"
+        );
+        // 负 uid 的已闭合分段 eligible=false
+        let recs3 = vec![
+            w_ev("+", T0, Some(5), Some(-1), "screen-hw"),
+            w_ev("-", T0 + m, Some(5), Some(-1), "screen-hw"),
+        ];
+        let ivs3 = build_wlock_intervals(&recs3, Some(T0 + 10 * m), true, &[], None);
+        assert_eq!(ivs3.len(), 1);
+        assert!(
+            !ivs3[0].eligible,
             "negative pool_uid excluded from attribution"
         );
     }
@@ -5685,5 +6101,141 @@ mod tests {
             Some(12_000)
         );
         assert_eq!(dcpu.total_lines, 2);
+    }
+
+    #[test]
+    fn model_coverage_underestimate_326pct_triggers_warning() {
+        // N-4 反例：S3 模型比实测少 1128 mAh（-32.6%）→ 必须告警。
+        let cov = model_coverage_view(Some(3460.0), Some(2332.0)).unwrap();
+        assert!(cov.underestimated);
+        assert!((cov.coverage_ratio - 2332.0 / 3460.0).abs() < 1e-12);
+        assert!((cov.uncovered_mah - 1128.0).abs() < 1e-9);
+        let warning = cov.warning_zh.as_ref().unwrap();
+        assert!(warning.contains("67.4%"), "{warning}");
+        assert!(warning.contains("不在"), "{warning}");
+        let html = model_coverage_warning_html(&cov).unwrap();
+        assert!(html.contains("model-coverage-warning"));
+        assert!(html.contains("67.4%"));
+    }
+
+    #[test]
+    fn model_coverage_normal_over_or_missing_no_false_alarm() {
+        // 正例：覆盖充足（差 5%）不告警。
+        let ok = model_coverage_view(Some(1000.0), Some(950.0)).unwrap();
+        assert!(!ok.underestimated);
+        assert!(ok.warning_zh.is_none());
+        assert!(model_coverage_warning_html(&ok).is_none());
+        assert!(ok.notice_zh.contains("未达显著低估判据"));
+        // 模型大于实测：不 clamp、不告警。
+        let over = model_coverage_view(Some(1000.0), Some(1200.0)).unwrap();
+        assert!(!over.underestimated);
+        assert!((over.coverage_ratio - 1.2).abs() < 1e-12);
+        assert_eq!(over.uncovered_mah, 0.0);
+        // 小样本噪声：相对差大但绝对差 <50 mAh 不告警。
+        let small = model_coverage_view(Some(100.0), Some(60.0)).unwrap();
+        assert!(!small.underestimated);
+        // 缺失 → None（不补假 0）。
+        assert!(model_coverage_view(None, Some(100.0)).is_none());
+        assert!(model_coverage_view(Some(100.0), None).is_none());
+        assert!(model_coverage_view(Some(0.0), Some(0.0)).is_none());
+        assert!(model_coverage_view(Some(f64::NAN), Some(100.0)).is_none());
+    }
+
+    fn vendor_series_for_test(metric: &str, unit: &str, values: &[(i64, i64)]) -> VendorSeries {
+        VendorSeries {
+            metric_name: metric.to_string(),
+            entity_ref: "hardware:battery".to_string(),
+            unit: unit.to_string(),
+            clock: VendorClock::WallClock,
+            epoch: bh_vendor::VendorEpoch::UnixUs,
+            valid_from: 0,
+            valid_to: 3_600_000_000,
+            samples: values
+                .iter()
+                .map(|(t, v)| bh_vendor::VendorSample { t: *t, value: *v })
+                .collect(),
+            gaps: Vec::new(),
+            reason_code: "VENDOR_EXTENSION".to_string(),
+        }
+    }
+
+    fn vendor_ingest_for_test(series: Vec<VendorSeries>) -> VendorIngest {
+        VendorIngest {
+            document: bh_vendor::VendorExtension {
+                format: bh_vendor::VENDOR_EXTENSION_SCHEMA_VERSION.to_string(),
+                schema_fingerprint: "test".to_string(),
+                vendor_id: "xiaomi".to_string(),
+                adapter_version: "1".to_string(),
+                provenance: bh_vendor::VendorProvenance {
+                    source_form: bh_vendor::SourceForm::SidecarFile,
+                    sample_origin: "synthetic".to_string(),
+                    collected_at: "2026-01-01T00:00:00Z".to_string(),
+                    section_name: None,
+                },
+                nature: bh_vendor::VendorNature::VendorReported,
+                calibrated: false,
+                series,
+            },
+            source_id: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn vendor_canonical_derived_positive_and_missing() {
+        // R09 正例：有 vendor 数据 → 正确值/单位/来源标识。
+        let ingest = vendor_ingest_for_test(vec![
+            vendor_series_for_test("mca.csv.battery_soh", "percent", &[(0, 92)]),
+            vendor_series_for_test("mca.csv.bms_chg_full", "mAh", &[(0, 4400)]),
+            vendor_series_for_test("mca.csv.bms_cycle_count", "count", &[(0, 123)]),
+            vendor_series_for_test(
+                bh_vendor::VENDOR_CURRENT_CHARGING_NEGATIVE_METRIC,
+                "mA",
+                &[(0, 100), (60, -300)],
+            ),
+        ]);
+        let d = vendor_canonical_derived(Some(&ingest)).unwrap();
+        assert_eq!(d.source, "vendor");
+        assert_eq!(d.vendor_id, "xiaomi");
+        assert_eq!(d.soh_percent, Some(92.0));
+        assert_eq!(d.full_charge_mah, Some(4400.0));
+        assert_eq!(d.cycle_count, Some(123));
+        assert_eq!(d.current_mean_ma, Some(-100.0));
+        assert_eq!(d.source_metrics["full_charge_mah"], "mca.csv.bms_chg_full");
+        // uAh 折算。
+        let uah = vendor_ingest_for_test(vec![vendor_series_for_test(
+            "mca.csv.bms_chg_full",
+            "uAh",
+            &[(0, 4_400_000)],
+        )]);
+        assert_eq!(
+            vendor_canonical_derived(Some(&uah))
+                .unwrap()
+                .full_charge_mah,
+            Some(4400.0)
+        );
+        // 反例：无 ingest / 字段缺失 / 单位未登记 → None，不补 0。
+        assert!(vendor_canonical_derived(None).is_none());
+        let empty = vendor_ingest_for_test(vec![vendor_series_for_test(
+            "mca.csv.battery_soh",
+            "percent",
+            &[],
+        )]);
+        assert!(vendor_canonical_derived(Some(&empty)).is_none());
+        let bad_unit = vendor_ingest_for_test(vec![vendor_series_for_test(
+            "mca.csv.bms_chg_full",
+            "furlong",
+            &[(0, 4400)],
+        )]);
+        assert!(vendor_canonical_derived(Some(&bad_unit)).is_none());
+        let partial = vendor_ingest_for_test(vec![vendor_series_for_test(
+            "mca.csv.battery_soh",
+            "percent",
+            &[(0, 88)],
+        )]);
+        let p = vendor_canonical_derived(Some(&partial)).unwrap();
+        assert_eq!(p.soh_percent, Some(88.0));
+        assert_eq!(p.full_charge_mah, None);
+        assert_eq!(p.cycle_count, None);
+        assert_eq!(p.current_mean_ma, None);
     }
 }

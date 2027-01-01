@@ -118,6 +118,17 @@ pub struct LineSeries {
     pub dashed: bool,
 }
 
+/// 折线图加性选项：默认值保持既有 `line_chart_svg` 行为（Y 轴范围公式不变）。
+#[derive(Debug, Clone, Default)]
+pub struct LineChartOpts {
+    /// Y 轴下限钳制（如循环次数传 `Some(0.0)` 防负刻度）；在原有 pad 之后生效。
+    pub min_y_floor: Option<f64>,
+    /// 根 `<svg>` 内联 `min-width`（CSS px），防外层容器把字号等比压缩到不可读。
+    pub min_pixel_width: Option<i32>,
+    /// 刻度/图例字号提到 ≥12px（默认 false 时刻度保持 10px，图例统一 11px）。
+    pub large_font: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GapSpan {
     pub from_us: i64,
@@ -262,7 +273,40 @@ pub fn line_chart_svg(
     height: i32,
 ) -> String {
     line_chart_impl(
-        id, title, y_unit, series, from_us, to_us, gaps, bands, None, tf, width, height,
+        id,
+        title,
+        y_unit,
+        series,
+        from_us,
+        to_us,
+        gaps,
+        bands,
+        None,
+        tf,
+        width,
+        height,
+        &LineChartOpts::default(),
+    )
+}
+
+/// 与 `line_chart_svg` 相同参数＋加性选项（Y 下限钳制 / min-width / 大字号）。
+#[allow(clippy::too_many_arguments)]
+pub fn line_chart_svg_opts(
+    id: &str,
+    title: &str,
+    y_unit: &str,
+    series: &[LineSeries],
+    from_us: i64,
+    to_us: i64,
+    gaps: &[GapSpan],
+    bands: &[TimeBand],
+    tf: &TimeFormatter,
+    width: i32,
+    height: i32,
+    opts: &LineChartOpts,
+) -> String {
+    line_chart_impl(
+        id, title, y_unit, series, from_us, to_us, gaps, bands, None, tf, width, height, opts,
     )
 }
 
@@ -294,6 +338,7 @@ pub fn line_chart_svg_with_state_line(
         tf,
         width,
         height,
+        &LineChartOpts::default(),
     )
 }
 
@@ -311,6 +356,7 @@ fn line_chart_impl(
     tf: &TimeFormatter,
     width: i32,
     height: i32,
+    opts: &LineChartOpts,
 ) -> String {
     let width = width.clamp(320, 1800);
     let height = height.clamp(120, 640);
@@ -363,6 +409,7 @@ fn line_chart_impl(
         ymin = 0.0;
         ymax = 1.0;
     }
+    let raw_ymax = ymax;
     if (ymax - ymin).abs() < 1e-9 {
         let pad = (ymax.abs() * 0.1).max(1.0);
         ymin -= pad;
@@ -372,13 +419,116 @@ fn line_chart_impl(
         ymin -= pad;
         ymax += pad;
     }
+    if let Some(f) = opts.min_y_floor {
+        if ymin < f {
+            ymin = f;
+        }
+        if ymin >= ymax {
+            ymax = ymin + raw_ymax.max(1.0);
+        }
+    }
     let x_of = |t: i64| -> f64 { left + (((t - lo_t) as f64 / span).clamp(0.0, 1.0)) * plot_w };
     let y_of =
         |v: f64| -> f64 { top + (1.0 - ((v - ymin) / (ymax - ymin)).clamp(0.0, 1.0)) * plot_h };
 
+    // 预计算各序列包络折线段与原始/绘制点数（根标签 data-* 抽稀口径需要）。
+    let mut series_runs: Vec<Vec<Vec<(i64, f64)>>> = Vec::with_capacity(series.len());
+    let mut raw_points = 0usize;
+    let mut rendered_points = 0usize;
+    for s in series {
+        let runs = envelope_runs(
+            &s.points,
+            lo_t,
+            hi_t,
+            gaps,
+            (width as usize / 2).clamp(80, 900),
+        );
+        raw_points += s
+            .points
+            .iter()
+            .filter(|(t, v)| v.is_finite() && *t >= lo_t && *t <= hi_t)
+            .count();
+        rendered_points += runs.iter().map(|r| r.len()).sum::<usize>();
+        series_runs.push(runs);
+    }
+    let downsample = if rendered_points < raw_points {
+        "envelope"
+    } else {
+        "none"
+    };
+
+    // 图例换行布局：按真实估算宽度排布，放不下的换行；底部预留独立区域，不与 x 轴标签重叠。
+    let legend_font: f64 = if opts.large_font { 12.0 } else { 11.0 };
+    let mut entries: Vec<(String, String, Option<String>)> = Vec::new();
+    let max_legend = 24usize;
+    for s in series.iter().take(max_legend) {
+        let label = trunc_chars(&s.label, 48);
+        let full = if label != s.label {
+            Some(s.label.clone())
+        } else {
+            None
+        };
+        entries.push((s.color.clone(), label, full));
+    }
+    if series.len() > max_legend {
+        entries.push((
+            "#94a3b8".to_string(),
+            format!("+{} 项", series.len() - max_legend),
+            None,
+        ));
+    }
+    if state_on.is_some() {
+        entries.push((
+            "#dc2626".to_string(),
+            "红条=亮屏 · 无色=灭屏".to_string(),
+            None,
+        ));
+    }
+    let legend_max_x = width as f64 - right;
+    let row_avail = (legend_max_x - left - 13.0).max(20.0);
+    for e in entries.iter_mut() {
+        if est_text_px(&e.1, legend_font) > row_avail {
+            let full = e.1.clone();
+            e.1 = fit_title_px(&full, row_avail, legend_font);
+            if e.2.is_none() {
+                e.2 = Some(full);
+            }
+        }
+    }
+    let mut positions: Vec<(f64, usize)> = Vec::new();
+    let mut lx = left;
+    let mut row = 0usize;
+    for e in &entries {
+        let w = 13.0 + est_text_px(&e.1, legend_font) + 16.0;
+        if lx + w > legend_max_x && lx > left {
+            row += 1;
+            lx = left;
+        }
+        positions.push((lx, row));
+        lx += w;
+    }
+    let legend_rows = if entries.is_empty() { 0 } else { row + 1 };
+    let extra_h = if legend_rows > 0 {
+        legend_rows as i32 * 15 + 4
+    } else {
+        0
+    };
+    let total_h = height + extra_h;
+
     let hatch = safe_dom_id("hatch", &format!("{id}|{title}"));
     let clip = safe_dom_id("clip", &format!("{id}|{title}"));
-    let mut out = svg_open(width, height, title);
+    let mut style = String::from(
+        "display:block;height:auto;max-height:640px;background:#ffffff;border:1px solid #e2e8f0;border-radius:6px",
+    );
+    if let Some(w) = opts.min_pixel_width {
+        if w > 0 {
+            style.push_str(&format!(";min-width:{w}px"));
+        }
+    }
+    let mut out = format!(
+        "<svg viewBox=\"0 0 {width} {total_h}\" width=\"100%\" role=\"img\" aria-label=\"{}\" style=\"{style}\" data-downsample=\"{downsample}\" data-raw-points=\"{raw_points}\" data-rendered-points=\"{rendered_points}\">",
+        html_escape(title)
+    );
     out.push_str(&format!(
         "<defs><pattern id=\"{hatch}\" width=\"8\" height=\"8\" patternUnits=\"userSpaceOnUse\" patternTransform=\"rotate(45)\"><rect width=\"8\" height=\"8\" fill=\"#f1f5f9\"/><line x1=\"0\" y1=\"0\" x2=\"0\" y2=\"8\" stroke=\"#cbd5e1\" stroke-width=\"2\"/></pattern><clipPath id=\"{clip}\"><rect x=\"{left}\" y=\"{top}\" width=\"{plot_w}\" height=\"{plot_h}\"/></clipPath></defs>"
     ));
@@ -390,8 +540,9 @@ fn line_chart_impl(
         "<text x=\"{left}\" y=\"20\" font-size=\"12\" font-weight=\"600\" fill=\"#1e293b\">{}</text>",
         html_escape(&title_fit)
     ));
+    let unit_font = if opts.large_font { 12 } else { 11 };
     out.push_str(&format!(
-        "<text x=\"{}\" y=\"20\" font-size=\"11\" text-anchor=\"end\" fill=\"#475569\">单位：{}</text>",
+        "<text x=\"{}\" y=\"20\" font-size=\"{unit_font}\" text-anchor=\"end\" fill=\"#475569\">单位：{}</text>",
         px(width as f64 - right),
         html_escape(y_unit)
     ));
@@ -437,11 +588,12 @@ fn line_chart_impl(
         ));
     }
 
+    let tick_font = if opts.large_font { 12 } else { 10 };
     for i in 0..=4 {
         let yv = ymin + (ymax - ymin) * (i as f64) / 4.0;
         let y = y_of(yv);
         out.push_str(&format!(
-            "<line x1=\"{left}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#e2e8f0\" stroke-width=\"1\"/><text x=\"{}\" y=\"{}\" font-size=\"10\" text-anchor=\"end\" fill=\"#64748b\">{}</text>",
+            "<line x1=\"{left}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#e2e8f0\" stroke-width=\"1\"/><text x=\"{}\" y=\"{}\" font-size=\"{tick_font}\" text-anchor=\"end\" fill=\"#64748b\">{}</text>",
             px(y), px(left + plot_w), px(y), px(left - 5.0), px(y + 3.0), html_escape(&format_grouped_dec(yv, 2, 0))
         ));
     }
@@ -449,25 +601,18 @@ fn line_chart_impl(
         let tv = lo_t + ((hi_t - lo_t) as i128 * i as i128 / 5) as i64;
         let x = x_of(tv);
         out.push_str(&format!(
-            "<line x1=\"{x}\" y1=\"{top}\" x2=\"{x}\" y2=\"{}\" stroke=\"#f1f5f9\" stroke-width=\"1\"/><text x=\"{x}\" y=\"{}\" font-size=\"10\" text-anchor=\"middle\" fill=\"#64748b\">{}</text>",
+            "<line x1=\"{x}\" y1=\"{top}\" x2=\"{x}\" y2=\"{}\" stroke=\"#f1f5f9\" stroke-width=\"1\"/><text x=\"{x}\" y=\"{}\" font-size=\"{tick_font}\" text-anchor=\"middle\" fill=\"#64748b\">{}</text>",
             px(top + plot_h), px(height as f64 - 14.0), html_escape(&tf.format_axis_tick(tv, hi_t - lo_t))
         ));
     }
 
     out.push_str(&format!("<g clip-path=\"url(#{clip})\">"));
-    for s in series {
-        let runs = envelope_runs(
-            &s.points,
-            lo_t,
-            hi_t,
-            gaps,
-            (width as usize / 2).clamp(80, 900),
-        );
+    for (s, runs) in series.iter().zip(&series_runs) {
         if runs.is_empty() {
             continue;
         }
         let mut d = String::new();
-        for run in &runs {
+        for run in runs {
             for (idx, (t, v)) in run.iter().enumerate() {
                 if idx == 0 {
                     d.push_str(&format!("M{} {}", px(x_of(*t)), px(y_of(*v))));
@@ -530,24 +675,18 @@ fn line_chart_impl(
     }
     out.push_str("</g>");
 
-    // Legend
-    let mut lx = left;
-    let ly = height as f64 - 1.0;
-    for s in series.iter().take(8) {
-        let label = trunc_chars(&s.label, 22);
+    // Legend：画在原底部之下的预留区（viewBox 已扩展 extra_h），与 x 轴标签 y 区间不相交。
+    let legend_top = height as f64 + 2.0;
+    for (e, &(x, r)) in entries.iter().zip(&positions) {
+        let baseline = legend_top + 11.0 + r as f64 * 15.0;
+        let hover = match &e.2 {
+            Some(full) => format!("<title>{}</title>", html_escape(full)),
+            None => String::new(),
+        };
         out.push_str(&format!(
-            "<rect x=\"{lx}\" y=\"{}\" width=\"10\" height=\"4\" fill=\"{}\"/><text x=\"{}\" y=\"{ly}\" font-size=\"10\" fill=\"#334155\">{}</text>",
-            px(ly - 4.0), html_escape(&s.color), px(lx + 13.0), html_escape(&label)
-        ));
-        lx += 22.0 + est_text_px(&label, 10.0) * 2.0;
-        if lx > width as f64 - 120.0 {
-            break;
-        }
-    }
-    if state_on.is_some() && lx <= width as f64 - 180.0 {
-        out.push_str(&format!(
-            "<rect x=\"{lx}\" y=\"{}\" width=\"12\" height=\"6\" fill=\"#dc2626\"/><text x=\"{}\" y=\"{ly}\" font-size=\"10\" fill=\"#334155\">红条=亮屏 · 无色=灭屏</text>",
-            px(ly - 5.0), px(lx + 16.0)
+            "<rect x=\"{}\" y=\"{}\" width=\"10\" height=\"4\" fill=\"{}\"/><text x=\"{}\" y=\"{}\" font-size=\"{legend_font}\" fill=\"#334155\">{}{}</text>",
+            px(x), px(baseline - 4.0), html_escape(&e.0), px(x + 13.0), px(baseline),
+            html_escape(&e.1), hover
         ));
     }
     out.push_str("</svg>");
@@ -1739,6 +1878,272 @@ mod tests {
         let all: Vec<f64> = runs.iter().flatten().map(|p| p.1).collect();
         assert!(all.contains(&9000.0), "spike max preserved");
         assert!(all.contains(&50.0), "dip min preserved");
+    }
+
+    fn text_elems(svg: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut rest = svg;
+        while let Some(p) = rest.find("<text ") {
+            rest = &rest[p + 6..];
+            let end = rest.find('>').unwrap();
+            let attrs = rest[..end].to_string();
+            rest = &rest[end + 1..];
+            let close = rest.find("</text>").unwrap();
+            out.push((attrs, rest[..close].to_string()));
+            rest = &rest[close + 7..];
+        }
+        out
+    }
+
+    fn attr_f64(attrs: &str, name: &str) -> f64 {
+        let key = format!("{name}=\"");
+        let p = attrs.find(&key).unwrap() + key.len();
+        let e = attrs[p..].find('"').unwrap() + p;
+        attrs[p..e].parse().unwrap()
+    }
+
+    fn cycle_series(vals: &[f64]) -> Vec<LineSeries> {
+        let t0 = 1_700_000_000_000_000i64;
+        vec![LineSeries {
+            label: "循环次数".into(),
+            points: vals
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (t0 + i as i64 * 60_000_000, *v))
+                .collect(),
+            color: "#8b5cf6".into(),
+            dashed: false,
+        }]
+    }
+
+    #[test]
+    fn opts_min_y_floor_removes_negative_ticks_and_default_formula_unchanged() {
+        let t0 = 1_700_000_000_000_000i64;
+        let to = t0 + 6 * 60_000_000;
+        let s = cycle_series(&[3.0, 4.0, 5.0, 0.0, 6.0, 7.0]);
+        // 反例：默认路径（min_y_floor=None）pad 公式不变，min=0 仍产生负刻度。
+        let default_svg = line_chart_svg("c", "循环", "次", &s, t0, to, &[], &[], &tf(), 500, 185);
+        let neg_default = text_elems(&default_svg)
+            .iter()
+            .filter(|(a, _)| a.contains("text-anchor=\"end\""))
+            .any(|(_, c)| c.trim_start().starts_with('-'));
+        assert!(neg_default, "default pad formula must stay unchanged");
+        // 修复路径：floor=0 后所有 Y 刻度非负，且 min-width 内联生效。
+        let svg = line_chart_svg_opts(
+            "c",
+            "循环",
+            "次",
+            &s,
+            t0,
+            to,
+            &[],
+            &[],
+            &tf(),
+            500,
+            185,
+            &LineChartOpts {
+                min_y_floor: Some(0.0),
+                min_pixel_width: Some(500),
+                ..Default::default()
+            },
+        );
+        for (a, c) in text_elems(&svg) {
+            if a.contains("text-anchor=\"end\"") {
+                assert!(!c.trim_start().starts_with('-'), "negative tick: {c}");
+            }
+        }
+        assert!(svg.contains("min-width:500px"));
+        assert_eq!(svg.matches("style=\"").count(), 1, "single style attr");
+        assert!(svg.contains("viewBox=\"0 0 500 "));
+        // 全 0 序列：floor 后仍不退化（无除零/NaN）。
+        let zeros = cycle_series(&[0.0, 0.0, 0.0]);
+        let svg0 = line_chart_svg_opts(
+            "c0",
+            "循环",
+            "次",
+            &zeros,
+            t0,
+            t0 + 3 * 60_000_000,
+            &[],
+            &[],
+            &tf(),
+            500,
+            185,
+            &LineChartOpts {
+                min_y_floor: Some(0.0),
+                ..Default::default()
+            },
+        );
+        assert!(!svg0.contains("NaN"));
+        for (a, c) in text_elems(&svg0) {
+            if a.contains("text-anchor=\"end\"") {
+                assert!(!c.trim_start().starts_with('-'), "negative tick: {c}");
+            }
+        }
+    }
+
+    #[test]
+    fn legend_wraps_all_long_labels_below_x_axis_labels() {
+        let t0 = 1_700_000_000_000_000i64;
+        let mut series = Vec::new();
+        let mut labels = Vec::new();
+        for i in 0..7 {
+            let label = if i == 0 {
+                "long_ascii_series_label_0001_tail_unique".to_string()
+            } else {
+                format!("厂商曲线超长标签序列{i}完整名称不截断")
+            };
+            labels.push(label.clone());
+            series.push(LineSeries {
+                label,
+                points: vec![(t0, 10.0 + i as f64), (t0 + 60_000_000, 12.0 + i as f64)],
+                color: color_at(i).to_string(),
+                dashed: false,
+            });
+        }
+        let svg = line_chart_svg(
+            "lg",
+            "多图例",
+            "次",
+            &series,
+            t0,
+            t0 + 60_000_000,
+            &[],
+            &[],
+            &tf(),
+            500,
+            185,
+        );
+        let elems = text_elems(&svg);
+        let legend: Vec<&(String, String)> = elems
+            .iter()
+            .filter(|(a, _)| a.contains("fill=\"#334155\""))
+            .collect();
+        assert_eq!(legend.len(), 7, "no legend entry dropped");
+        for l in &labels {
+            assert!(
+                legend.iter().any(|(_, c)| c == l),
+                "label missing/truncated: {l}"
+            );
+        }
+        let axis_max_y = elems
+            .iter()
+            .filter(|(a, _)| a.contains("text-anchor=\"middle\""))
+            .map(|(a, _)| attr_f64(a, "y"))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let legend_min_y = legend
+            .iter()
+            .map(|(a, _)| attr_f64(a, "y"))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            legend_min_y > axis_max_y,
+            "legend must sit below x-axis labels: {legend_min_y} vs {axis_max_y}"
+        );
+        let vb_h: f64 = svg
+            .split("viewBox=\"0 0 500 ")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(vb_h > 185.0, "extra legend height reserved");
+    }
+
+    #[test]
+    fn downsample_metadata_reports_raw_and_rendered_points() {
+        let t0 = 1_700_000_000_000_000i64;
+        let small = cycle_series(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        let svg = line_chart_svg(
+            "ds",
+            "小图",
+            "次",
+            &small,
+            t0,
+            t0 + 5 * 60_000_000,
+            &[],
+            &[],
+            &tf(),
+            500,
+            185,
+        );
+        assert!(svg.contains("data-downsample=\"none\""));
+        assert!(svg.contains("data-raw-points=\"5\""));
+        assert!(svg.contains("data-rendered-points=\"5\""));
+        let mut pts = Vec::new();
+        for i in 0..10_000i64 {
+            pts.push((t0 + i * 1_000_000, 1000.0 + (i % 7) as f64));
+        }
+        let big = vec![LineSeries {
+            label: "密集".into(),
+            points: pts,
+            color: "#8b5cf6".into(),
+            dashed: false,
+        }];
+        let svg = line_chart_svg(
+            "ds2",
+            "大图",
+            "次",
+            &big,
+            t0,
+            t0 + 10_000_000_000,
+            &[],
+            &[],
+            &tf(),
+            800,
+            220,
+        );
+        assert!(svg.contains("data-downsample=\"envelope\""));
+        assert!(svg.contains("data-raw-points=\"10000\""));
+        let rendered: usize = svg
+            .split("data-rendered-points=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(rendered < 10_000 && rendered > 0, "rendered={rendered}");
+    }
+
+    #[test]
+    fn large_font_raises_tick_and_legend_font_to_12() {
+        let t0 = 1_700_000_000_000_000i64;
+        let s = cycle_series(&[3.0, 5.0, 7.0]);
+        let svg = line_chart_svg_opts(
+            "lf",
+            "大字号",
+            "次",
+            &s,
+            t0,
+            t0 + 3 * 60_000_000,
+            &[],
+            &[],
+            &tf(),
+            500,
+            185,
+            &LineChartOpts {
+                large_font: true,
+                ..Default::default()
+            },
+        );
+        for (a, _) in text_elems(&svg) {
+            if a.contains("text-anchor=\"end\"")
+                || a.contains("text-anchor=\"middle\"")
+                || a.contains("fill=\"#334155\"")
+            {
+                assert!(attr_f64(&a, "font-size") >= 12.0, "small font: {a}");
+            }
+        }
+        let default_svg =
+            line_chart_svg("lf0", "默认", "次", &s, t0, t0 + 3 * 60_000_000, &[], &[], &tf(), 500, 185);
+        for (a, _) in text_elems(&default_svg) {
+            if a.contains("fill=\"#334155\"") {
+                assert!(attr_f64(&a, "font-size") >= 11.0, "legend font: {a}");
+            }
+        }
     }
 
     #[test]

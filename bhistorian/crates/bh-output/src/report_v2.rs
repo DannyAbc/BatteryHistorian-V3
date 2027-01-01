@@ -109,6 +109,11 @@ pub const V2_CSS: &str = r#"
 .pv2-root .pv2-sub-note { font-size: 11px; color: #64748b; line-height: 1.45; margin: 3px 0; }
 .pv2-root svg [data-ov-item]:focus rect[data-ov-bar] { stroke-width: 2.5px; }
 .pv2-root[hidden] { display: none; }
+.pv2-root .pv2-model-cov-warn { border-left: 4px solid #d97706; background: #fffbeb; }
+.pv2-root .pv2-model-cov-warn > div { color: #b45309; font-weight: 600; font-size: 12px; line-height: 1.5; }
+.pv2-root .pv2-current-dialog { border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px 16px; max-width: 96vw; width: 1160px; box-sizing: border-box; }
+.pv2-root .pv2-current-dialog::backdrop { background: rgba(15, 23, 42, .45); }
+.pv2-root .pv2-current-dialog .pv2-toolbar { margin-top: 6px; }
 "#;
 
 const V2_TIMELINE_CALIBRATION_CSS: &str = r#"

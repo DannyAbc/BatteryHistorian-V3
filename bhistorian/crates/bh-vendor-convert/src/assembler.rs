@@ -93,10 +93,11 @@ pub fn assemble(bundle: &IrBundle, prov: &ProvenanceSpec) -> Result<Assembled, C
         calibrated: false,
         series,
     };
+    // 先按契约体量与 sidecar 预算降采样，再自检：超体量不拒写（N-2）。
+    let (document, sampled) = fit_document_budget(document)?;
     document
         .validate()
         .map_err(|e| ConvertError::self_check(format!("契约自检失败: {e}")))?;
-    let (document, sampled) = fit_document_budget(document)?;
     let collected_at = document.provenance.collected_at.clone();
     Ok(Assembled {
         document,
@@ -119,14 +120,21 @@ fn fit_document_budget(
             })
             .map_err(|e| ConvertError::self_check(format!("sidecar 序列化失败: {e}")))
     };
-    if encoded(&document)?.len() as u64 <= bh_vendor::VENDOR_MAX_FILE_BYTES {
-        return Ok((document, false));
+    // 契约采样数上限（单 series / 总量）：超限先按时间桶降采样，首末值保留，绝不拒写。
+    let mut sampled = false;
+    for series in &mut document.series {
+        if series.samples.len() > bh_vendor::VENDOR_MAX_SAMPLES_PER_SERIES {
+            series.samples = downsample_time_buckets(
+                &series.samples,
+                bh_vendor::VENDOR_MAX_SAMPLES_PER_SERIES,
+            );
+            series.reason_code = "PARTIAL_DATA".to_string();
+            sampled = true;
+        }
     }
-    let original = document.clone();
-    let mut scale = 0.5f64;
-    for _ in 0..24 {
-        document = original.clone();
-        let mut sampled = false;
+    let mut total: usize = document.series.iter().map(|s| s.samples.len()).sum();
+    if total > bh_vendor::VENDOR_MAX_TOTAL_SAMPLES {
+        let scale = bh_vendor::VENDOR_MAX_TOTAL_SAMPLES as f64 / total as f64;
         for series in &mut document.series {
             let target = ((series.samples.len() as f64 * scale).floor() as usize).max(2);
             if target < series.samples.len() {
@@ -135,13 +143,56 @@ fn fit_document_budget(
                 sampled = true;
             }
         }
-        if sampled && encoded(&document)?.len() as u64 <= bh_vendor::VENDOR_MAX_FILE_BYTES {
-            document
-                .validate()
-                .map_err(|e| ConvertError::self_check(format!("降采样契约自检失败: {e}")))?;
+        total = document.series.iter().map(|s| s.samples.len()).sum();
+        if total > bh_vendor::VENDOR_MAX_TOTAL_SAMPLES && !document.series.is_empty() {
+            let per = (bh_vendor::VENDOR_MAX_TOTAL_SAMPLES / document.series.len()).max(2);
+            for series in &mut document.series {
+                if series.samples.len() > per {
+                    series.samples = downsample_time_buckets(&series.samples, per);
+                    series.reason_code = "PARTIAL_DATA".to_string();
+                    sampled = true;
+                }
+            }
+        }
+    }
+    if encoded(&document)?.len() as u64 <= bh_vendor::VENDOR_MAX_FILE_BYTES {
+        return Ok((document, sampled));
+    }
+    let original = document.clone();
+    let mut scale = 0.5f64;
+    for _ in 0..24 {
+        document = original.clone();
+        let mut reduced = false;
+        for series in &mut document.series {
+            let target = ((series.samples.len() as f64 * scale).floor() as usize).max(2);
+            if target < series.samples.len() {
+                series.samples = downsample_time_buckets(&series.samples, target);
+                series.reason_code = "PARTIAL_DATA".to_string();
+                reduced = true;
+            }
+        }
+        if (reduced || sampled)
+            && encoded(&document)?.len() as u64 <= bh_vendor::VENDOR_MAX_FILE_BYTES
+        {
             return Ok((document, true));
         }
         scale *= 0.5;
+    }
+    // 兜底：全部 series 只保留首末采样（SOH / 循环次数等汇总统计的首末值仍在），
+    // 缺口按降采样后的样本重算；绝不因「降采样后仍超」而丢弃整份 sidecar。
+    let mut last_resort = original;
+    for series in &mut last_resort.series {
+        if series.samples.len() > 2 {
+            series.samples = vec![series.samples[0], series.samples[series.samples.len() - 1]];
+            series.reason_code = "PARTIAL_DATA".to_string();
+        }
+        series.gaps = compute_gaps(&series.samples, MAX_GAP_THRESHOLD_S);
+    }
+    if encoded(&last_resort)?.len() as u64 <= bh_vendor::VENDOR_MAX_FILE_BYTES {
+        last_resort
+            .validate()
+            .map_err(|e| ConvertError::self_check(format!("降采样契约自检失败: {e}")))?;
+        return Ok((last_resort, true));
     }
     Err(ConvertError::self_check(format!(
         "sidecar 元数据超过 {} 字节，无法通过时间桶降采样满足预算",
@@ -364,6 +415,24 @@ mod tests {
             assert_eq!(series.samples.first().unwrap().t, base());
             assert_eq!(series.samples.last().unwrap().t, base() + 89_999_000_000);
         }
+    }
+
+    #[test]
+    fn per_series_sample_cap_is_downsampled_not_rejected() {
+        // N-2：单 series 超过契约采样数上限时降采样并标记，而不是契约自检拒写。
+        let mut bundle = IrBundle::new("xiaomi.mca");
+        let mut s = series("m.x", 1, 60, &[]);
+        for i in 0..120_000i64 {
+            s.push(base() + i * 1_000_000, i % 101 - 50);
+        }
+        bundle.series.push(s);
+        let assembled = assemble(&bundle, &prov()).unwrap();
+        assert!(assembled.sampled);
+        let built = &assembled.document.series[0];
+        assert!(built.samples.len() <= bh_vendor::VENDOR_MAX_SAMPLES_PER_SERIES);
+        assert_eq!(built.reason_code, "PARTIAL_DATA");
+        assert_eq!(built.samples.first().unwrap().t, base());
+        assert_eq!(built.samples.last().unwrap().t, base() + 119_999_000_000);
     }
 
     #[test]

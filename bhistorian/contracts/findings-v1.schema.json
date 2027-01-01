@@ -144,7 +144,7 @@
       ],
       "properties": {
         "dimensions": {
-          "description": "非数值语义维度（来源、归因范围、严重度等）。",
+          "description": "非数值语义维度（来源、归因范围等；severity 兼容保留，标准字段见顶层 severity）。",
           "type": [
             "object",
             "null"
@@ -190,6 +190,13 @@
         "rule_id": {
           "description": "规则 ID（登记常量）。",
           "type": "string"
+        },
+        "severity": {
+          "description": "严重度档位（standard/mild；顶层标准字段，N-3）。由 dimensions[\"severity\"] 经 normalize_finding_severity 提升；未分档规则为 None（不瞎填）。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "threshold": {
           "description": "applied 阈值。",

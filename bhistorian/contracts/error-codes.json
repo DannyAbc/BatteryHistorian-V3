@@ -4,6 +4,7 @@
   "description": "设计文档 §11 的 V1 稳定错误码登记。错误级别、capabilities、退出码和 JSON Schema 同步维护；业务代码不得发明未登记的自由文本错误码。定稿口径（D4=1，2026-11-04）：INPUT_IO 与 AMBIGUOUS_MAIN_ENTRY 已完成 registry／schema／Rust 映射／CLI 错误出口／一致性测试同步（bh-source error.rs 一致性测试 + bh-cli tests/cli_errors.rs 真实 CLI 出口测试），视为已定稿；两码退出码按 exit_codes 约定（INPUT_IO=2，AMBIGUOUS_MAIN_ENTRY=2）。",
   "schema_version": 1,
   "codes": [
+    { "code": "USAGE", "severity": "error", "meaning": "命令行参数或用法错误（缺必填参数、未知选项、参数值非法），退出码 64" },
     { "code": "INPUT_CORRUPT", "severity": "error", "meaning": "容器或内容损坏" },
     { "code": "INPUT_LIMIT", "severity": "error", "meaning": "超出文件、条目、行或解压预算" },
     { "code": "INPUT_IO", "severity": "error", "meaning": "输入读取等 I/O 失败" },

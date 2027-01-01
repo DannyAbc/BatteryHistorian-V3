@@ -975,7 +975,9 @@ fields:
     bh_reference: checkinparse/checkin_parse.go:1779-1882（parseAppWakelock wTot，>=21 分支行 1814-1821）
     notes: "非分摊（actual）总时长：与 window_time_msec（分摊时间）不同列保留（checkin_parse.go:1796）；-1 = 未跟踪，保留 Int(-1) 不补 0。"
 
-  # gble（GLOBAL_BLUETOOTH_DATA，旧 BH parseGlobalBluetooth / parseControllerData
+  # P2-3（2027-01-01 修复）：gble idle_time_msec/rx_time_msec/tx_0_time_msec/power_mah 在 v22+ proto 废弃，
+# bh-engine DEPRECATED_GBLE_FIELDS + core_field_status 对 v22+ 仅此废弃源导致的 Partial 做整体状态豁免（版本 <22 不豁免），单字段 skipped 事实保留。
+# gble（GLOBAL_BLUETOOTH_DATA，旧 BH parseGlobalBluetooth / parseControllerData
   # gble 分支，专用分派）4 个登记字段：idle/rx/power + tx 级别序列（tx_0…，变长）。
   # 列序随版本窗口变化（v11..16 idle,rx,tx_0,power / v17..21 idle,rx,power,tx…），
   # v17 另有布局歧义判定（整文件 gwfcd（位置不限）+ tx 数，既定决策），机器可读
@@ -2675,7 +2677,7 @@ record_layouts:
     metric: "checkin.jbc"
     implemented_report_versions: "35..36"
     version_selection: "name＋变长 K 计数布局；K＝JobParameters.getJobStopReasonCodes().length 跨版不同（12=11/13=12/14=14/17DP 观测 16）→raw 无期望列数全保留（gcf 先例）；列序 = checkin dumpLine jobCompletionArgs name/counts（android-12 :4451-4456／android-13 :4812-4817）；proto UidProto.JobCompletion.NAME/REASON_COUNT（android-12 :7528-7534／android-13 :7956-7962）；索引→码映射版本依赖（jbc_diagnostics.code_tables 码表登记）"
-    unimplemented: "v11..21 冻结车道 raw 可解析不投影（投影门排除，既有 golden 零漂移）；v22..34 未登记（restricted 语义不变）；停止原因码名解释不在 raw/records 层（消费方 jbc-diagnostics 按 K_obs 查 jbc_diagnostics.code_tables，已登记 K=11/12/14/15/16，未登记 K 保持 unresolved）；jb/jbc 配对联接已由 P71 闭合、P74/P84 可选 read-time 呈现；job 名 package 解析/命名空间形拆解属消费方（entity 沿 uid_children）"
+    unimplemented: "v11..21 冻结车道 raw 可解析不投影（投影门排除，既有 golden 零漂移）；v22..34 未登记（restricted 语义不变）；停止原因码名解释不在 raw/records 层（消费方 jbc-diagnostics 按 K_obs 查 jbc_diagnostics.code_tables，已登记 K=11/12/14/15/16，未登记 K 保持 unresolved；no_table_for_k 时 table_id/code 刻意为 null（N/A，不得当 0 或猜码名，含无公开 AOSP 标准数组的中间 flag K=13；已核实 android-34/android-35 公开源码 JOB_STOP_REASON_CODES 均为 14 项即 K=14/T21））；jb/jbc 配对联接已由 P71 闭合、P74/P84 可选 read-time 呈现；job 名 package 解析/命名空间形拆解属消费方（entity 沿 uid_children）"
     raw_version_gate: "raw 对 jbc 无版本门（P34/P67/P68 先例）：无有效 vers/任意 vers 均按变长布局产 raw；版本边界只在 records/v1 投影"
     min_columns: 1
     missing_columns: "name 缺失/空 token → MalformedLine 不产记录（无 job 身份，保守边界）；计数列无期望数（K 跨版不同）→ 无 MissingColumns；仅 name 无计数列→仅 name 键（wire 保真）"
@@ -4081,20 +4083,23 @@ history_projection:
 # owner 2026-11-25 晚批内批复 D1=甲2/D2=B/D3=4 规则全量（docs/owner-decisions-2026-11-25-pm.md）；
 # V3 前置＝P66（target/p66-v3-two-holders/evidence.md：two-holders 根因＝负 delta 行丢弃致 -w 释放丢失）。
 history_findings:
+  # N-5（2027-01-01）：SourceBudget 默认总解压/单条目/纯文本上限与 GUI --max-uncompressed-mb 8192 对齐为 8192 MiB（CLI analyze/report/serve 默认一致，ZIP 压缩比 200 防护不变）。
+  # P2-4/P2-5/P2-6/R04（2027-01-01）：OutputError::Usage 独立错误码 USAGE（exit 64，见 error-codes.json）；history-parse 支持 --max-uncompressed-mb 且用法错误/预算超限走 ErrorObject JSON（默认输入错误保留 Go 兼容纯文本面）；export manifest 新增 output_file_sha256、html 下旧 ndjson_sha256 置 null；app.process_cpu entity_key 为 package|<display_name>|<uid>|<process_name>（与 values.name 同源，多进程不再共用 key；该实体变更会使对应 record_id 与含容器注记/entry_name 的 records_sha256 改变属预期）；Job/WorkManager/ComponentName tag 由共享 bh-domain::is_job_component_or_tag 豁免 ScrubPII（hsp service 与 checkin 复用同一函数），真实邮箱仍脱敏；A-KWL-LONG/B-KWL-MAX observed duration_msec 改填真实单次锁时长并加 lock_hold_duration_msec/window_realtime_msec/lock_name（dimensions），skip 原因改为 partial_max_duration_msec missing in input records。
   contract: findings/v1
   cli: "bhistorian history-findings --input <bugreport|checkin.txt>（输入/版本门/source_id 与 history-events/records 同口径；stdout 仅 findings/v1 JSON；stderr 结构化摘要＝history-records 先例＋证据门/边界计数）"
-  lane: "独立加性车道（P61/P62 哲学＋P65 D7 教训）：不入共享 derive_findings/seal/extract-records/HTML/ai-context；既有 findings 车道字节零漂移；findings/v1 schema 复用零改动（B2 规则不入共享 rule_decls）"
+  lane: "独立加性车道（P61/P62 哲学＋P65 D7 教训）：不入共享 derive_findings/seal/extract-records/HTML/ai-context；既有 findings 车道字节零漂移；findings/v1 schema 共享（N-3 起 Finding 含顶层 severity 字段，B2 不入共享 rule_decls）"
   version_gate: "35..=36（P61 build 门复用；门外 UNSUPPORTED_VERSION exit 3；零新错误码）"
   rules:
-    B-SCREEN-OFF-DRAIN: "灭屏会话（-S→+S，重复同态忽略）Bl 首末掉幅/realtime 时长→%/h；触发＝率≥3.0%/h ∧ 会话≥600000ms ∧ 掉幅≥2.0pct（候选常量，真机预演校准）；entity 空；右删失会话 censored=1"
-    B-KWL-SESSION: "per-uid wakelock 连续持有≥1800000ms（KWL_MIN_WAKELOCK_MSEC 先例）；D2=B 区间重建（见下）；归因白名单＝pool_uid Int≥0（uid 0 系统/root 保留；负 uid＝screen 仪表 wakelock AOSP Impl:6009 排除；未解析池哨兵/缺值排除＋PARTIAL_DATA 登记——预演裁定：Mi10 screen 70h 伪影）；observed hold_msec/transition_artifact_count/censored"
-    B-DOZE-INTRUSION: "doze 会话（+Sd→-Sd）内 w 区间重叠持有≥60000ms（候选常量）→per-uid finding；同 KWL 归因白名单；observed intrusion_hold_msec/doze_session_msec"
+    B-SCREEN-OFF-DRAIN: "N-3 起 Bl 与窗口 mAh 双口径独立判档且最终 severity 取更严者（顶层 Finding.severity 标准字段输出 standard/mild，不再把高 mAh 速率弱化为 mild）：Bl 会话（-S→+S，重复同态忽略）整数 %/h 原口径；窗口 mAh 口径取与 Summary 同源 PowerFacts（battery.time.screen_off_realtime_msec + battery.discharge.total_mah_screen_off + battery_capacity_mah），mAh 连续测量不适用 Bl min_drop 噪声门；observed 含 drain_rate_mah_per_hour/drain_rate_pct_per_hour_mah_basis/window_screen_off_msec/screen_off_discharge_mah，dimensions 含 severity_bl_basis/severity_mah_basis/mah_basis_scope，mAh/满充缺失时 mah_basis 标 unavailable 不造假折算并保留可用 Bl 口径；窗口 mAh 档严于已有 Bl finding 时补出窗级 finding（证据指向输入 battery.time/battery.discharge 记录）；entity 空；右删失 censored=1"
+    B-KWL-SESSION: "默认 enabled=0 跳过（reason_code=RULE_PENDING_VALIDATION）；rules-config enabled=1 显式开启后仅用共享 HistoryLockFacts.ewl_closed_intervals（Ewl 显式 +/- 闭合、按事件时刻 uid+锁名配对、同一锁不重叠、未闭合不外推）且 ≥kwl_min_hold（默认 1800000ms），先过流一致性门与 checkin app.wakelock 对账门（单次 max/total/count 必要上界），任一失败整规则原子 skip 零 finding；observed hold_msec/pool_index/censored/checkin_max_duration_msec"
+    B-DOZE-INTRUSION: "默认 enabled=0 跳过（reason_code=RULE_PENDING_VALIDATION）；enabled=1 后取 Sd 与 di Doze 会话不相交并集 × Ewl 闭合锁会话重叠 ≥min_intrusion_hold_msec（默认 60000ms），同一锁 intrusion 子区间互不重叠；底层锁会话须过同一 Ewl 流一致性与 checkin 对账门（不用 w 全局位做单锁归因，不因未闭合锁生成满段 Doze intrusion）"
     B-WAKEUP-STORM: "wr/Ewa 事件贪心极大不重叠滑窗（窗 600000ms）计数≥100→聚簇 finding（真机预演校准：cheetah standby 最大簇 40/mate40p-d0 最大 39→100 待机零误报；Mi10 重度多日 55 极端簇保留无截断）；entity＝簇内 top uid（并列字典序最小）；observed count/window_msec/top_uid_share"
-  wakelock_policy_D2: "B＝AOSP 语义重建（android-13 主源 BatteryStatsImpl:5178/5187-5198/5254＋BatteryStats:6679-6724）：+w 持中（pool_index 在场）＝隐式释放＋取得（holder 转移闭旧开新同时间戳）＋transition_artifact_count 注解；证据门＝P61 counts.skipped_history_lines>0（行级解析跳过含负 delta/畸形/溢出，V4 根因口径——广义门登记）；零跳过文件该形态→保守丢弃歧义区间＋PARTIAL_DATA 登记；裸 w=val（tr 空）＝合法 tag 更新→holder 替换无注解不受门；-w 无 held→skip 登记（起点不可知不猜）；+w 空值（无 pool_index）＝汇总态报告不建区间"
-  boundaries: "RESET/START 清态时刻＋首个 OVERFLOW 停止点自 P61 事件流提取（投影无锚点记录）；区间/会话不跨清态边界（边界闭旧右删失）；OVERFLOW 后事件不入流（冻结 AnalyzeHistory 停止口径）；有效窗末＝overflow-1µs 或记录窗末"
-  identity: "case.records_sha256＝records/v1 信封 JSON（Envelope.to_json，无尾换行）SHA-256；record_count＝投影记录数；finding_id＝<rule_id>-<NNN>（稳定序 rule_id/entity_key/metric_name/首证据，findings.rs 先例）；MAX_FINDINGS=64 截断 truncated"
-  time: "time_us 同域比较（P36 红线）；未锚定记录不入流＋4 规则 PARTIAL_DATA；window＝summary_window(全记录)（仅上下文）；事件序＝(time_us, record_id hex)"
-  missing_semantics: "token 缺失→INSUFFICIENT_SAMPLES 显式 skip（S/Sd/w/wr+Ewa 点名）；Bl 会话内<2 条→该会话不报（不猜）；缺失不填 0（ADR-D7）"
+  lock_state_policy: "v36 wire 语义（BatteryStatsImpl:5178-5199/5254＋BatteryStats:6684-6734）：w＝mWakeLockNesting>0 系统全局布尔位；printBitDescriptions 在 !didWake && wakelockTag!=null 时于任意行打裸 w=<idx> → 裸 w 只是 tag 观察，不开/闭/重启区间；w 不按 tag 归属单锁。Ewl（wake_lock_in）仅 mRecordAllHistory 开启时发 +/-，裸 Ewl=<idx>（tr 空）为汇总起始 active-event 快照（起点未知非 acquire）；身份取事件时刻解析的 (pool_uid, pool_string) 而非 pool_idx（hsp 可重定义）；快照在持期间 - 释放不产区间也不计 orphan，快照期间出现不重启 Held 起点；未闭合一律不投影到窗末/OVERFLOW 前。SSOT：B2 规则、Power Top5/应用榜 tag 分段、Timeline 外置口径面板同源消费 CLI 单次构建的 HistoryLockFacts（禁止视图层重解析原始文本）"
+  skip_reason_codes: "RULE_PENDING_VALIDATION（默认停用，未过一致性验证前不进异常信号）；LOCK_STATE_INCONSISTENT（skipped_history_lines>0、重复 acquire、无法解释的孤儿释放、+/- 池/uid/锁名未解析、同锁区间重叠）；RECONCILIATION_UNAVAILABLE（checkin app.wakelock 或对应锁 partial_max_duration_msec 缺失）；RECONCILIATION_MISMATCH（会话 hold>partial_max_duration_msec+容差、超物理窗口跨度、非重叠候选子集时长和>可信 partial_total_duration_msec+容差、候选会话数>partial_count、无同名同 uid checkin 记录、同锁 intrusion 重叠）；容差=max(1000ms, base_ms×2%)，partial_total_duration_msec 仅在 >0 且 ≥partial_max_duration_msec 时作非分摊实际上界（0/-1 常为未跟踪）；RULE_DISABLED（rules config 设 enabled=0 显式熔断：B2 六条与 case A/B 六条均支持独立 enabled 开关，非锁规则默认 enabled=1，禁用只关目标规则且明确 skipped）"
+  boundaries: "RESET/START 清态时刻＋首个 OVERFLOW 停止点自 P61 事件流提取（投影无锚点记录）；区间/会话不跨清态边界（清态时未闭合 Ewl 只计 ewl_boundary_censored_count 不进闭合区间，w 全局位边界段 censored=true）；OVERFLOW 后事件不入流；未闭合会话一律不外推到 overflow-1 或窗末"
+  identity: "case.records_sha256＝records/v1 信封 JSON（Envelope.to_json，无尾换行）SHA-256；record_count＝投影记录数；finding_id＝<rule_id>-<NNN>（稳定序 rule_id/entity_key/metric_name/首证据，findings.rs 先例）；MAX_FINDINGS=64 截断 truncated（封顶时按严重度优先并保证各命中规则至少一条配额，KPI 区分 matched_count/emitted_count）；stderr 摘要加性含 output_truncated（=truncated 输出条数截断）与 scan_stopped（=overflow_stopped 扫描因 OVERFLOW 中止），旧键保留；Finding 顶层 severity 标准字段（N-3）与 dimensions 保留兼容"
+  time: "time_us 同域比较（P36 红线）；未锚定记录不入流（默认开启规则未锚定时 PARTIAL_DATA，默认停用锁规则仍报 RULE_PENDING_VALIDATION）；window＝summary_window(全记录)（仅上下文）；事件序＝(time_us, source_event_seq, token_index, record_id hex)"
+  missing_semantics: "非锁规则 token 缺失→INSUFFICIENT_SAMPLES 显式 skip；默认停用的 KWL/DOZE 仅报 RULE_PENDING_VALIDATION（不叠加 token 缺失噪声）；开启后无 Ewl 或无 Doze token→INSUFFICIENT_SAMPLES；Bl 会话内<2 条→该会话不报（不猜）；缺失不填 0（ADR-D7）"
   golden_lane: "探针车道（P62 先例）：合成 trigger/artifact/gate0/notokens fixture＋gate Python 独立重算＋三设备只读冒烟（双跑字节一致＋standby 零误报校准）；真机全量报告落 target/ 永不入仓；不新建 committed golden 目录"
   evidence: "target/p63-b2-history-findings/（预演＋冒烟＋gate 日志）；单元 18＋CLI 10；P66 V3 证据包（evidence-pack-sources.sha256）"
 
@@ -4169,7 +4174,7 @@ history_findings_presentation:
   cli: "bhistorian export --case <case> --format html --out <dir> [--history-input <bugreport|checkin.txt|ZIP>]；bhistorian ai-context --case <case> --format json [--max-bytes <N>] [--history-input <...>]；ndjson+旗标 exit64；重复/缺值 exit64；版本门外 exit3；输入/身份 exit2；序列化 exit5；零新错误码"
   lane: "read-time 可选呈现车道：唯一 derive_history_findings_view（read_history_input→build_history_events→project_history_events→Envelope/records_sha256→derive_history_findings）供 history-findings/HTML/AI 三面共用；禁复制四规则/排序/数值舍入；原 history-findings stdout/stderr 字节与错误出口不变；不写新 case 文件、不改原 records hash/身份；默认 export/ai-context 逐字节不变"
   identity_bind: "输出层同构 P74 谓词：case checkin.meta 的 order_key.source_id 须恰为 1 且等于输入 source_id；无/多/不匹配 InputCorrupt exit2；HTML 在创建输出目录/写文件前校验（无部分输出）；AI stdout 空；两旗标可并存且各自独立校验"
-  view: "face=findings/v1、source_mode=read-time、source_id、report_version（history header i64；缺 header/末行非 summary 由既有源码回退 0）、case{record_count,records_sha256}（history 投影 envelope）、window/rules/findings/skipped/truncated（既有 FindingsReport 原样；canonical 序≤64，不重排/不二次舍入）；不新增 severity/rank/confidence/device/自由诊断文案"
+  view: "face=findings/v1、source_mode=read-time、source_id、report_version（history header i64；缺 header/末行非 summary 由既有源码回退 0）、case{record_count,records_sha256}（history 投影 envelope）、window/rules/findings/skipped/truncated（既有 FindingsReport 原样；canonical 序≤64，不重排/不二次舍入）；finding 行镜像 Finding 顶层 severity（N-3），不新增 rank/confidence/device/自由诊断文案"
   html: "Some 新增 data-tab=history-findings tab/section（read-time 注记 B2_NOTE_READ_TIME 原样经 html_escape、状态行 B2_STATE_FINDINGS/NO_SIGNAL、部分证据标题、规则声明、canonical 全量行 data-finding、skipped data-skipped、truncated 说明）；evidence_record_ids 全量（≤8）不再二次截断；文本/属性 html_escape、脚本 JSON json_for_script；失败固定 stderr 行＋exit2 零部分输出"
   ai_context: "AiContext.history_findings Option（None serde 省略、默认 JSON 字节不变）；Some 含 face/source_mode/source_id/report_version/record_count/records_sha256/findings_total/selected_count/omitted_count/rules/rows/skipped/truncated；rows＝canonical 前缀≤8、每行键恰为 finding_id/rule_id/entity_key/metric_name/observed/threshold/evidence_record_ids（不输出 nature/reason_code 等）、每行证据＝同 finding 前 3、observed/threshold 逐值原样；selected+omitted=findings_total（≤64）；对象内 truncated 仅表 B2 64 上限，顶层 truncated 仅表 AI 预算裁剪"
   budget: "history_findings.rows 8→4→0 最先（先于 job_pairs 与既有 findings→series→findings detail→continue ids）；每步 refresh_counts 并置顶层 truncated=true；rows=0 保留总体摘要与 omitted=total；仍超限 ResourceLimit exit2"
@@ -4247,6 +4252,13 @@ fgs_wmct_presentation:
 # ── P103 history-timeline BH 对齐基线登记（history-timeline/v1；export html --history-input）──
 # 决策：read-time，不持久化；同一 history 文本派生 B2/events、totalTime CSV（scrub=true）、
 # Event/Broadcast 成功结果与 app 映射；失败来源只记 unavailable，不消费部分 CSV。
+# Summary/功耗呈现（UI-1/UI-2/N-4/N-6/原则5）补充：v2 电池状态摘要、循环次数 BMS 首末卡、整行厂商长周期覆盖图、整行可交互电流卡（近1h/24h/本次放电/全周期、放电放大、envelope 包络抽稀标注）与模型覆盖率告警均为 v2 呈现层视图字段（PowerInsightsView 新增原始电流点等字段带 #[serde(skip_serializing)]，不进任何 JSON 序列化与 schema）；B2/case 规则独立 enabled 熔断（reason_code=RULE_DISABLED）与 Summary KPI『命中 N · 展示 M』（matched_count/emitted_count）已在源码落实。
+# 2027-01-01 Timeline 泳道/图例/汇总修复口径（UI-4/UI-5/UI-6/UI-7/UI-8）：
+# - UI-6：扩展泳道 wl_in（Userspace wakelock (all)，Ewl assign 含起始快照且受 mRecordAllHistory 门控）default_vis=false 且移出强制默认勾选，避免与原版 userspace_wl（Partial wakelock）同屏矛盾；保留 lane 可手动勾选，未删数据。
+# - UI-4：BHTL.laneLegendFor value 图例范围统一乘 lane.value_scale（温度走 tempCelsiusText 显示如 28.3 °C – 41.0 °C），悬停/overlay 既有格式不变；TimelineCurve 加性增加 value_divisor（=scale，除数）与 value_unit，原 scale（除数）/unit 保留兼容，与 lanes[].value_scale（乘数）方向区分自解释。
+# - UI-7：Event log / Broadcast 段解析输入由 CHECKIN 段切片更正为同一 SourceBudget 读取的完整主报告全文（read_main_entry_bytes），仅 parse_activity_sections(EVENT LOG) 与 parse_broadcasts_detailed 消费全文，history/uid-map 仍用 CHECKIN 切片；真缺 EVENT LOG 仍显式进 unavailable_sources/warnings，不伪造锚点。GC 泳道按真实 EVENT LOG 行存在性统计（无 GC 行样本为 0 属真实缺源）。
+# - UI-5：System Stats 表补整数 % 掉电率 vs mAh 速率舍入注记、灭屏 CPU 清醒时长 vs 灭屏总时长（power_facts.screen_off_realtime_msec 同源补行）、闹钟明细与汇总口径注记、Doze 字段语义注记（不硬编码单样本数值）。
+# - UI-8：v2 一级 Summary 新增 #pv2-classic-bh-summary（同源 c.timeline_view.bh_report_data 渲染，核心 Summary 分节默认展开、其余 <details> 折叠，App Stats 全量列横向滚动），与精简概览并列、不拼装备用裸 JSON 表；不改 #tab-timeline inner。
 history_timeline_presentation:
   contract: "history-timeline/v1（HTML-only 互动时间轴主视图；非 records/envelope/golden）＋ export-manifest/v1（manifest 仍记录原 case records hash/count）"
   cli: "bhistorian export --case <case> --format html --out <dir> --history-input <bugreport|checkin.txt|ZIP>；同输入单次派生（read_history_input→build_history_events→B2＋totalTime CSV 回读/dto）；totalTime CSV 错误 exit2；身份/版本/ndjson 旗标出口不变"

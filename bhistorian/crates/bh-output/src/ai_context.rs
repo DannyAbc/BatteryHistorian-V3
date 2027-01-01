@@ -115,6 +115,13 @@ pub struct AiVendorCurrentWindow {
     pub discharge_median_ma: Option<f64>,
     pub charging_mean_ma: Option<f64>,
     pub charging_median_ma: Option<f64>,
+    /// N-6：充电均值电流绝对值别名（与 charging_mean_ma 同值；原始充电电流为负，
+    /// 本面取绝对值输出正数，见 CURRENT_SIGN_NOTE_ZH）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charging_mean_abs_ma: Option<f64>,
+    /// N-6：充电中位数电流绝对值别名（同 charging_median_ma）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charging_median_abs_ma: Option<f64>,
     pub min_discharge_ma: Option<f64>,
     pub max_discharge_ma: Option<f64>,
 }
@@ -128,6 +135,7 @@ pub struct AiVendorCurrentAudit {
     pub discharge_sample_count: u64,
     pub coverage_ratio: Option<f64>,
     pub median_ma: Option<f64>,
+    /// 主窗口放电侧电流均值（mA；含短时亮屏/负载尖峰；典型底电流见 median_ma）。
     pub mean_ma: Option<f64>,
     pub model_average_ma: Option<f64>,
     pub vendor_to_model_ratio: Option<f64>,
@@ -143,9 +151,30 @@ pub struct AiVendorCurrentAudit {
     pub charging_mean_ma: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charging_median_ma: Option<f64>,
+    /// N-6：充电均值电流绝对值别名（原始充电为负；见 CURRENT_SIGN_NOTE_ZH）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charging_mean_abs_ma: Option<f64>,
+    /// N-6：mean/median 统计口径说明（mean 含尖峰；median 代表典型底电流）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats_note_zh: Option<String>,
+    /// N-6：峰值窗口空列表原因（样本数/时间覆盖率门槛未达；不硬推 2 点假峰值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_windows_note: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peak_windows: Vec<AiVendorCurrentWindow>,
 }
+
+/// N-6：电流符号口径固定注记（充电电流取绝对值，原始充电为负）。
+pub const CURRENT_SIGN_NOTE_ZH: &str =
+    "充电电流取绝对值（原始充电电流为负）；放电电流为正。charging_*_ma 与 charging_*_abs_ma 同值。";
+/// N-6：主窗口 mean/median 口径注记。
+pub const CURRENT_STATS_NOTE_ZH: &str =
+    "mean 含短时亮屏/负载尖峰；median 代表窗口典型底电流；均为放电侧样本（充电为负，另计绝对值口径）。";
+/// N-6：峰值放电窗口最小放电样本数（2 点只代表首末端点差，不代表过程）。
+pub const PEAK_WINDOW_MIN_DISCHARGE_SAMPLES: u64 = 8;
+/// N-6：峰值放电窗口最小时间覆盖率（首尾放电样本跨度/窗口跨度；
+/// 取 0.5 以保留稀疏但真实的长待机序列，同时排除仅贴窗口边缘的少量点）。
+pub const PEAK_WINDOW_MIN_TIME_COVERAGE: f64 = 0.5;
 
 pub type PowerFacts = AiPowerFacts;
 
@@ -169,7 +198,27 @@ pub struct AiPowerFacts {
     pub screen_off_drain_rate_pct_per_hour: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor_current_audit: Option<AiVendorCurrentAudit>,
+    /// N-4：模型总 mAh 显著低于实测放电 mAh 时的覆盖摘要（仅 underestimated=true
+    /// 时出现；覆盖充足/缺失不序列化，默认 ai-context 字节不变）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_coverage: Option<AiModelCoverage>,
     pub warnings: Vec<String>,
+}
+
+/// N-4：AI-context 模型低估覆盖摘要（与 power_insights::ModelCoverageView 同判据）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiModelCoverage {
+    /// 实测放电 mAh（checkin.dc total_mah）。
+    pub measured_mah: f64,
+    /// 模型总 mAh（computed_power_mah）。
+    pub model_mah: f64,
+    /// 覆盖率＝model/measured（不 clamp）。
+    pub coverage_ratio: f64,
+    /// 未覆盖 mAh＝max(measured−model, 0)。
+    pub uncovered_mah: f64,
+    /// 告警文案（含覆盖率与「不在 per-app 排名中」提示）。
+    pub warning_zh: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -323,6 +372,8 @@ fn current_stats(
         discharge_median_ma,
         charging_mean_ma,
         charging_median_ma,
+        charging_mean_abs_ma: charging_mean_ma,
+        charging_median_abs_ma: charging_median_ma,
         min_discharge_ma: min_discharge,
         max_discharge_ma: max_discharge,
     }
@@ -350,7 +401,18 @@ fn peak_current_windows(series: &bh_vendor::VendorSeries) -> Vec<AiVendorCurrent
             from,
             to,
         );
-        if stats.discharge_sample_count >= 2 {
+        // N-6：最小样本数＋时间覆盖率门槛——2 点 1h 窗口只代表首末端点差，
+        // 不代表过程放电，不得进入峰值推荐前列。
+        let slice = &samples[start..=end];
+        let d_first = slice.iter().find(|sample| sample.value > 0);
+        let d_last = slice.iter().rev().find(|sample| sample.value > 0);
+        let span_ok = match (d_first, d_last) {
+            (Some(a), Some(b)) => {
+                (b.t - a.t) as f64 >= PEAK_WINDOW_MIN_TIME_COVERAGE * SPAN_US as f64
+            }
+            _ => false,
+        };
+        if stats.discharge_sample_count >= PEAK_WINDOW_MIN_DISCHARGE_SAMPLES && span_ok {
             candidates.push(stats);
         }
     }
@@ -493,6 +555,16 @@ pub fn vendor_current_audit(
     } else {
         None
     };
+    let peak_windows = peak_current_windows(series);
+    let peak_windows_note = if peak_windows.is_empty() && !series.samples.is_empty() {
+        Some(format!(
+            "无满足最小放电样本数（≥{}）与时间覆盖率（首尾放电样本跨度 ≥ 窗口的 {:.0}%）的峰值窗口；不以 2 点端点差冒充过程峰值",
+            PEAK_WINDOW_MIN_DISCHARGE_SAMPLES,
+            PEAK_WINDOW_MIN_TIME_COVERAGE * 100.0
+        ))
+    } else {
+        None
+    };
     let mut audit = AiVendorCurrentAudit {
         metric_name: series.metric_name.clone(),
         status: "window_unavailable".to_string(),
@@ -503,7 +575,8 @@ pub fn vendor_current_audit(
         mean_ma: None,
         model_average_ma,
         vendor_to_model_ratio: None,
-        peak_windows: peak_current_windows(series),
+        peak_windows,
+        peak_windows_note,
         ..Default::default()
     };
     if series.clock != bh_vendor::VendorClock::WallClock
@@ -559,8 +632,10 @@ pub fn vendor_current_audit(
     audit.charging_sample_count = Some(stats.charging_sample_count);
     audit.charging_mean_ma = stats.charging_mean_ma;
     audit.charging_median_ma = stats.charging_median_ma;
+    audit.charging_mean_abs_ma = stats.charging_mean_ma;
     audit.median_ma = stats.discharge_median_ma;
     audit.mean_ma = stats.discharge_mean_ma;
+    audit.stats_note_zh = Some(CURRENT_STATS_NOTE_ZH.to_string());
     audit.window_selection = Some(stats.selection);
     audit.window_start_us = Some(from);
     audit.window_end_us = Some(to);
@@ -907,9 +982,23 @@ pub fn derive_power_facts(
                 .map(|capacity| rate * 100.0 / capacity)
         })
     };
+    // N-4：模型 vs 实测放电低估摘要（与 power_insights 同判据；仅低估时出现）。
+    let model_coverage =
+        crate::power_insights::model_coverage_view(discharge_total_mah, model_total_mah)
+            .filter(|c| c.underestimated)
+            .map(|c| AiModelCoverage {
+                measured_mah: c.measured_mah,
+                model_mah: c.model_mah,
+                coverage_ratio: c.coverage_ratio,
+                uncovered_mah: c.uncovered_mah,
+                warning_zh: c.warning_zh.unwrap_or_default(),
+            });
     let mut warnings = Vec::new();
     if coverage_ratio.is_some_and(|ratio| ratio < 0.3) {
         warnings.push("POWER_MODEL_LOW_COVERAGE".to_string());
+    }
+    if model_coverage.is_some() {
+        warnings.push("POWER_MODEL_UNDERESTIMATE".to_string());
     }
     for rec in records
         .iter()
@@ -939,6 +1028,7 @@ pub fn derive_power_facts(
         screen_on_drain_rate_pct_per_hour: pct_rate(screen_on_rate),
         screen_off_drain_rate_pct_per_hour: pct_rate(screen_off_rate),
         vendor_current_audit: None,
+        model_coverage,
         warnings,
     }
 }
@@ -1626,10 +1716,71 @@ mod tests {
         assert_eq!(audit.discharge_sample_count, 2);
         assert_eq!(audit.charging_sample_count, Some(1));
         assert_eq!(audit.charging_mean_ma, Some(10.0));
+        assert_eq!(audit.charging_mean_abs_ma, Some(10.0), "绝对值别名同值");
         assert_eq!(audit.window_selection.as_deref(), Some("custom"));
-        let peak = &audit.peak_windows[0];
-        assert_eq!(peak.discharge_mean_ma, Some(1100.0));
-        assert_eq!(peak.charging_mean_ma, Some(100.0));
+        // N-6 反例：1h 窗口内仅 2 个放电采样（跨度≈0）→ 不得进峰值推荐。
+        assert!(audit.peak_windows.is_empty());
+        assert!(audit
+            .peak_windows_note
+            .as_deref()
+            .unwrap()
+            .contains("峰值窗口"));
+    }
+
+    #[test]
+    fn peak_window_dense_high_drain_still_recommended() {
+        // N-6 正例：足够密集（13 点/1h）且真实高放电的窗口仍正确推荐。
+        let mut series = current_series(bh_vendor::VENDOR_CURRENT_CHARGING_NEGATIVE_METRIC);
+        series.samples = (0..20)
+            .map(|k| bh_vendor::VendorSample {
+                t: k * 300_000_000,
+                value: 500,
+            })
+            .collect();
+        series.valid_to = 19 * 300_000_000;
+        let ingest = ingest_with_series(series);
+        let window = SummaryWindow {
+            from: Some(0),
+            to: Some(19 * 300_000_000),
+            axis: Some("wall_clock".into()),
+        };
+        let audit = vendor_current_audit(Some(&ingest), &window, None, None, None).unwrap();
+        assert!(!audit.peak_windows.is_empty());
+        assert!(audit.peak_windows_note.is_none());
+        assert_eq!(audit.peak_windows[0].discharge_mean_ma, Some(500.0));
+        assert!(audit.peak_windows[0].discharge_sample_count >= 8);
+    }
+
+    #[test]
+    fn current_mean_includes_spikes_median_stable_and_charging_abs() {
+        // N-6：尖峰拉高 mean，median 稳定（54 mA 底电流场景）；充电取绝对值。
+        let mut samples: Vec<bh_vendor::VendorSample> = (0..9)
+            .map(|k| bh_vendor::VendorSample {
+                t: k * 60_000_000,
+                value: 54,
+            })
+            .collect();
+        samples.push(bh_vendor::VendorSample {
+            t: 9 * 60_000_000,
+            value: 4000,
+        });
+        samples.push(bh_vendor::VendorSample {
+            t: 10 * 60_000_000,
+            value: 5000,
+        });
+        samples.push(bh_vendor::VendorSample {
+            t: 11 * 60_000_000,
+            value: -300,
+        });
+        let stats = current_stats(&samples, 1.0, "test", 0, 12 * 60_000_000);
+        assert_eq!(stats.discharge_median_ma, Some(54.0));
+        assert!(
+            stats.discharge_mean_ma.unwrap() > 800.0,
+            "mean 应被尖峰拉高"
+        );
+        assert_eq!(stats.charging_mean_ma, Some(300.0));
+        assert_eq!(stats.charging_mean_abs_ma, Some(300.0));
+        assert_eq!(stats.charging_median_abs_ma, Some(300.0));
     }
 
     fn metric_record(
@@ -1707,5 +1858,43 @@ mod tests {
             build_ai_context(&dir, AI_CONTEXT_MAX_BYTES + 1),
             Err(OutputError::Usage(_))
         ));
+    }
+
+    #[test]
+    fn power_facts_model_underestimate_summary() {
+        let window = SummaryWindow {
+            from: None,
+            to: None,
+            axis: None,
+        };
+        let records = vec![
+            metric_record("power.summary", None, &[("computed_power_mah", 2332.0)]),
+            metric_record("battery.discharge", None, &[("total_mah", 3460.0)]),
+        ];
+        let facts = derive_power_facts(&records, &window);
+        let cov = facts.model_coverage.as_ref().unwrap();
+        assert!((cov.coverage_ratio - 2332.0 / 3460.0).abs() < 1e-12);
+        assert!(cov.warning_zh.contains("67.4%"), "{}", cov.warning_zh);
+        assert!(facts
+            .warnings
+            .iter()
+            .any(|w| w == "POWER_MODEL_UNDERESTIMATE"));
+        // 正例：覆盖充足 → None 且无告警（默认字节不变）。
+        let ok_records = vec![
+            metric_record("power.summary", None, &[("computed_power_mah", 950.0)]),
+            metric_record("battery.discharge", None, &[("total_mah", 1000.0)]),
+        ];
+        let ok = derive_power_facts(&ok_records, &window);
+        assert!(ok.model_coverage.is_none());
+        assert!(!ok.warnings.iter().any(|w| w == "POWER_MODEL_UNDERESTIMATE"));
+        // 缺失实测 → None（不补假 0）。
+        let missing = vec![metric_record(
+            "power.summary",
+            None,
+            &[("computed_power_mah", 100.0)],
+        )];
+        assert!(derive_power_facts(&missing, &window)
+            .model_coverage
+            .is_none());
     }
 }

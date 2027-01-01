@@ -33,7 +33,9 @@ pub struct PowerModeBlock {
 pub struct PowerUidPowerRow {
     pub uid: i64,
     pub uid_raw: String,
-    pub total_mah: f64,
+    /// P2-2：UID 行首估算总 mAh（原文直读）；行首无数值 → None（前端 N/A，
+    /// 绝不填假 0；分量/桶仍按原文保真）。
+    pub total_mah: Option<f64>,
     pub buckets: Vec<(String, f64)>,
     pub components: Vec<PowerComponentMah>,
     pub by_mode: Vec<PowerModeBlock>,
@@ -428,7 +430,7 @@ fn parse_one_section(
             let after_trim = after_colon.trim_start();
             let mut tokens = after_trim.split_whitespace();
             let first_tok = tokens.next();
-            let total_mah = first_tok.and_then(parse_num).unwrap_or(0.0);
+            let total_mah = first_tok.and_then(parse_num);
             let after_total_str = first_tok.map_or("", |ft| after_trim[ft.len()..].trim_start());
             let mut buckets: Vec<(String, f64)> = Vec::new();
             let rem_tokens: Vec<&str> = tokens.collect();
@@ -686,7 +688,7 @@ mod tests {
         assert_eq!(r.skipped_uid_rows, 1);
         let u0 = &s.uid_rows[0];
         assert_eq!(u0.uid, 10147);
-        assert!((u0.total_mah - 35.7).abs() < 1e-9);
+        assert!((u0.total_mah.unwrap() - 35.7).abs() < 1e-9);
         let u0_cpu = u0.components.iter().find(|c| c.key == "cpu").unwrap();
         assert!(
             (u0_cpu.mah - 2.63).abs() < 1e-9,
@@ -722,7 +724,7 @@ mod tests {
         assert_eq!(s.uid_rows.len(), 2);
         let u0 = &s.uid_rows[0];
         assert_eq!(u0.uid, 10411);
-        assert!((u0.total_mah - 929.0).abs() < 1e-9);
+        assert!((u0.total_mah.unwrap() - 929.0).abs() < 1e-9);
         assert_eq!(u0.components.len(), 5);
         let scr = u0.components.iter().find(|c| c.key == "screen").unwrap();
         assert!((scr.mah - 236.0).abs() < 1e-9);
@@ -752,5 +754,19 @@ mod tests {
         assert!((e.0 - 5.69).abs() < 1e-9);
         assert!((e.1 - 2.2).abs() < 1e-9);
         assert_eq!(e.2, 2);
+    }
+
+    /// P2-2：UID 行首无数值 → total_mah=None（N/A，绝不假 0）；有数值 → 真实值。
+    #[test]
+    fn uid_total_mah_missing_is_none_not_zero() {
+        let text = "  DUMP OF SERVICE batterystats:\n  Estimated power use (mAh):\n    Capacity: 4000, Computed drain: 10.0, actual drain: 10.0\n  UID u0a147: n/a\n      cpu=2.63 screen=0.5\n  UID u0a148: 4.42 fg: 4.0\n";
+        let r = parse_estimated_power_use(text);
+        assert!(r.found, "{}", r.note);
+        let s = r.section.unwrap();
+        let no_total = s.uid_rows.iter().find(|u| u.uid_raw == "u0a147").unwrap();
+        assert_eq!(no_total.total_mah, None, "无法拆分不输出假 0");
+        assert!(!no_total.components.is_empty(), "分量仍保真");
+        let with_total = s.uid_rows.iter().find(|u| u.uid_raw == "u0a148").unwrap();
+        assert_eq!(with_total.total_mah, Some(4.42));
     }
 }

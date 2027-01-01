@@ -36,6 +36,10 @@ pub struct InputReport {
     pub files: usize,
     pub bytes: u64,
     pub sha256: String,
+    /// 本次装载的目标 section 读取预算（字节）。
+    pub section_budget_bytes: u64,
+    /// 因预算不足被跳过的目标成员（显式截断声明）。
+    pub truncated: Vec<crate::input::TruncatedMember>,
 }
 
 impl InputReport {
@@ -46,6 +50,8 @@ impl InputReport {
             files: bundle.files.len(),
             bytes: bundle.total_bytes,
             sha256: bundle.sha256.clone(),
+            section_budget_bytes: bundle.budget.max_section_bytes,
+            truncated: bundle.truncated.clone(),
         }
     }
 }

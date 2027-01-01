@@ -156,6 +156,31 @@ pub fn lookup(key: &str) -> Option<&'static TokenSpec> {
         .map(|i| &TABLE[i])
 }
 
+/// P2-1：v36 token 注册表统一判定（SSOT）。解析投影与「未识别 token」警告校验
+/// 共用本函数，消除两套 match 表（原则1）。
+pub fn is_known_token(key: &str) -> bool {
+    lookup(key).is_some()
+}
+
+/// P2-1：判断一条 history 解析错误是否**纯**为「unknown key X」且 X 全部已在
+/// v36 注册表登记（冻结 GO 解析器无语义分支但投影面已识别的 token，如 Sd/Ud/
+/// Mrc/Wrc 等）。此类警告应豁免；真正未登记 token 或其他错误仍保留告警。
+/// 错误串格式＝analyze.rs error_buffer：`** Error in {line} with {part} : unknown key {key}`。
+pub fn is_known_token_only_error(err: &str) -> bool {
+    let mut any = false;
+    for seg in err.split("** Error in ").skip(1) {
+        let Some(tail) = seg.rsplit("unknown key ").next() else {
+            return false;
+        };
+        let key = tail.trim();
+        if key.is_empty() || !is_known_token(key) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 /// 登记 key 数（测试/探针用）。
 pub fn registered_count() -> usize {
     TABLE.len()
@@ -209,5 +234,36 @@ mod tests {
         assert!(lookup("Ev99").is_none());
         assert!(lookup("ZZZ").is_none());
         assert!(lookup("").is_none());
+    }
+
+    /// P2-1 反例：冻结 GO 解析器报 unknown key、但 v36 注册表已登记的 token
+    /// 逐个判定为已知，且其纯 unknown-key 警告可豁免。
+    #[test]
+    fn frozen_parser_unknown_keys_are_v36_known() {
+        for key in [
+            "Chtp", "Eds", "Empty", "Esc", "Gss", "Mrc", "Sd", "Ud", "Wrc", "nrs",
+        ] {
+            assert!(is_known_token(key), "{key} 应为 v36 已知 token");
+            let err = format!("** Error in h line with {key}=1 : unknown key {key}");
+            assert!(is_known_token_only_error(&err), "{key} 警告应豁免");
+        }
+        // 多段纯已知 token 错误 likewise 豁免。
+        let multi = "** Error in h1 with Sd=1 : unknown key Sd\n** Error in h2 with Mrc=0.5 : unknown key Mrc";
+        assert!(is_known_token_only_error(multi));
+    }
+
+    /// P2-1 正例：真正未登记 token 仍告警（防全豁免装死）；混合/其他错误不豁免。
+    #[test]
+    fn truly_unknown_token_warning_kept() {
+        assert!(!is_known_token("Zzz9"));
+        assert!(!is_known_token(""));
+        let err = "** Error in h line with Zzz9=1 : unknown key Zzz9";
+        assert!(!is_known_token_only_error(err));
+        let mixed = "** Error in h1 with Sd=1 : unknown key Sd\n** Error in h2 with Zzz9=1 : unknown key Zzz9";
+        assert!(!is_known_token_only_error(mixed));
+        let other = "** Error in h line with Bs=x : unknown status = \"x\"";
+        assert!(!is_known_token_only_error(other));
+        assert!(!is_known_token_only_error("unknown format: garbage"));
+        assert!(!is_known_token_only_error(""));
     }
 }

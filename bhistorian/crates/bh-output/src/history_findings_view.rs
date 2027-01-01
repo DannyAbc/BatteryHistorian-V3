@@ -4,8 +4,8 @@
 //! 不重算六规则／不重排 findings／不二次舍入），形成只读呈现视图：
 //! - `face="findings/v1"`、`source_mode="read-time"`、`source_id`、`report_version: i64`；
 //! - `case{record_count,records_sha256}` 与 `window/rules/findings/skipped/truncated`
-//!   字段口径逐字沿用既有 `FindingsReport`（不新增 severity/rank/confidence/device
-//!   等无来源字段）；
+//!   字段口径逐字沿用既有 `FindingsReport`（severity 镜像 Finding 顶层标准字段；
+//!   不新增 rank/confidence/device 等无来源字段）；
 //! - HTML 与 AI 共用同一行／摘要类型，避免两套数值分别实现。
 //!
 //! `report_version` 直接保留 history header 的 i64：缺 header／末行非 summary 由
@@ -105,6 +105,9 @@ pub struct HistoryFindingRow {
     pub evidence_record_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<BTreeMap<String, String>>,
+    /// 严重度档位（顶层标准字段，镜像 Finding.severity；N-3）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
 }
 
 /// AI-context 加性可选 history_findings（有界行＋total/selected/omitted 计数）。
@@ -222,6 +225,7 @@ pub fn select_ai(view: &HistoryFindingsView) -> AiContextHistoryFindings {
                 .cloned()
                 .collect(),
             dimensions: f.dimensions.clone(),
+            severity: f.severity.clone(),
         })
         .collect();
     let mut dto = AiContextHistoryFindings {
@@ -273,6 +277,7 @@ mod tests {
             evidence_record_ids: (0..ev).map(|i| format!("ev{n}-{i}")).collect(),
             reason_code: "DERIVED_COMPUTATION".to_string(),
             dimensions: None,
+            severity: None,
         }
     }
 

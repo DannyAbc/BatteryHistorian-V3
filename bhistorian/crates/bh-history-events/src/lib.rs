@@ -32,7 +32,7 @@ pub use model::{
     PoolEntry, PoolInline, PoolRef, StepCpu, StepCpuApp, StepPower, Summary, Token, VersionGate,
 };
 pub use projection::{project_history_events, HistoryProjection};
-pub use tokens::{lookup, TokenCat};
+pub use tokens::{is_known_token, is_known_token_only_error, lookup, TokenCat};
 
 /// 面契约标识。
 pub const CONTRACT: &str = "history-events/v1";

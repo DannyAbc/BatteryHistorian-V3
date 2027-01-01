@@ -522,6 +522,9 @@ const DICT_JSON_RAW: &str = r###"{
 "唤醒原因 wr Top5（全机上下文 · 完整字符串换行显示，悬停整行提示）": "Top 5 wakeup reasons (wr, device-wide · full text wrapped, hover row for details)",
 "唤醒锁": "Wakelock",
 "唤醒锁名 Top5（按窗内持有总时长，锁名完整显示，悬停整行看时长）": "Top 5 wakelock names (by total hold time in window, full names, hover row for duration)",
+"唤醒锁名 Top5（history w 位 tag 观察分段窗内累计 · 非独占单锁持有）": "Top 5 wakelock names (history w-flag tag-observation segments in window · non-exclusive per-lock holds)",
+"口径说明：此处按 history w 全局位的闭合 tag 观察分段累计窗内重叠（未闭合不外推），不等于 checkin partial_time_msec（分摊时间）或 partial_total_duration_msec（非分摊实际总时长，since-reset 累计），也不等于 w 全局位总时长（并发合并）。单锁权威累计见 Timeline 内 Userspace Wakelocks checkin 表。": "Scope note: sums window overlap over closed history w-flag tag-observation segments (unclosed not projected). Differs from checkin partial_time_msec (apportioned time) and partial_total_duration_msec (non-pooled actual total, since-reset), and from total w-flag held time (concurrency merged). For authoritative per-lock totals see the Userspace Wakelocks checkin table in Timeline.",
+"窗内无 ≥1 秒的已闭合 w 位 tag 观察分段": "No closed w-flag tag-observation segments ≥1 s in this window",
 "唤醒锁连续长持有会话": "Long continuous wakelock session",
 "唤醒锁长持有": "Long wakelock hold",
 "唤醒锁（WakeLock）会阻止 CPU 进入深度休眠（suspend）。其中后台持锁时长（bg_time_msec）最值得关注：亮屏持锁有时属于正常使用，灭屏/后台仍长时间持锁则会直接拉长 CPU 唤醒时间、增加耗电。可拿这里的 uid/包名去 Timeline 的 Userspace wakelock 泳道找具体发生时刻。": "WakeLocks prevent deep CPU suspend. Background hold time (bg_time_msec) matters most: screen-on locks can be normal, whereas long background/screen-off holds extend CPU awake time and drain battery. Use the uid/package here to find exact occurrences in Timeline's Userspace wakelock lane.",
@@ -534,6 +537,10 @@ const DICT_JSON_RAW: &str = r###"{
 "均率 —": "Avg rate —",
 "基于 Android Bugreport 的耗电与后台行为分析": "Battery drain & background behavior analysis from Android bugreport",
 "基于 batterystats 历史事件流（history projection）重建状态区间后评估的 4 类时序规则：B-DOZE-INTRUSION（Doze 休眠期内持有唤醒锁）、B-KWL-SESSION（单个唤醒锁连续持有超阈值）、B-SCREEN-OFF-DRAIN（灭屏时段掉电速率达阈值）、B-WAKEUP-STORM（滑动窗口内唤醒事件密集聚簇）。": "Four time-sequence rules evaluated after reconstructing state intervals from the batterystats history stream (history projection): B-DOZE-INTRUSION (wakelock held in Doze), B-KWL-SESSION (single wakelock session over threshold), B-SCREEN-OFF-DRAIN (screen-off drain rate at threshold), B-WAKEUP-STORM (dense wakeup cluster in sliding window).",
+"基于 batterystats 历史投影声明 6 条时序规则：默认评估 B-CHG-ANOMALY、B-DSG-RAPID、B-SCREEN-OFF-DRAIN（灭屏掉电速率）、B-WAKEUP-STORM（唤醒聚簇）；B-KWL-SESSION 与 B-DOZE-INTRUSION 两条锁区间规则默认跳过（RULE_PENDING_VALIDATION），显式开启 enabled=1 后也须通过 Ewl 流一致性门与 checkin app.wakelock 对账门。": "Six history sequence rules are declared: B-CHG-ANOMALY, B-DSG-RAPID, B-SCREEN-OFF-DRAIN and B-WAKEUP-STORM run by default; B-KWL-SESSION and B-DOZE-INTRUSION are skipped by default (RULE_PENDING_VALIDATION), and even when explicitly enabled with enabled=1 must pass the Ewl stream consistency gate and checkin app.wakelock reconciliation gate.",
+"长锁与 Doze 侵入结论不再直接采信 history w/Ewl 事件流配对：w 是系统全局嵌套位（裸 w= 只是 tag 观察），Ewl 裸值为起始快照且 +/- 受 mRecordAllHistory 门控。排查单锁长持有时请优先看 checkin Userspace Wakelocks 聚合表（partial_max_duration_msec / partial_total_duration_msec）与 Timeline 锁泳道对照。": "Long-lock and Doze intrusion claims no longer trust raw w/Ewl event pairing: w is a global nesting flag (bare w= is tag observation), and bare Ewl values are start snapshots while +/- transitions are gated by mRecordAllHistory. For per-lock holds prefer the checkin Userspace Wakelocks table (partial_max_duration_msec / partial_total_duration_msec) and cross-check Timeline lanes.",
+"规则结果属于“启发式阈值下的事实比较”，不是因果判决；默认跳过的锁规则在下方「跳过规则与原因」及上方提示中给出明确 reason_code。开启的锁规则若出现跳行、重复 acquire、孤儿释放、池身份未解析或与 checkin 单次最长/累计矛盾，会整规则 skip 而不输出部分区间（未闭合会话绝不外推到窗末）。": "Rule results are heuristic factual comparisons, not causal verdicts. Default-skipped lock rules show explicit reason_code values above and in Skipped Rules. Enabled lock rules skip atomically (zero partial intervals) on parse skips, duplicate acquires, orphan releases, unresolved pool identities, or checkin max/total mismatches; unclosed sessions are never projected to window end.",
+"异常信号为启发式规则的事实比较（非因果断言）；部分 legacy 规则在现代 checkin 版本因缺少对应输入指标而跳过；B2 的 B-KWL-SESSION 与 B-DOZE-INTRUSION 两条 history 锁区间规则因 v36 锁状态语义未过一致性/对账门而默认跳过（reason_code=RULE_PENDING_VALIDATION，见 B2 模块跳过原因，不计入上方 B2 条数），长锁请以 checkin Userspace Wakelocks 聚合表为准。合计 0 条不等于「设备无异常」。case 规则与 B2 history 规则明细分别见对应页签。": "Signals are heuristic factual comparisons (non-causal). Some legacy rules skip on modern checkin versions lacking input metrics. The two B2 history lock-interval rules (B-KWL-SESSION and B-DOZE-INTRUSION) are skipped by default pending lock-state consistency and checkin reconciliation (reason_code=RULE_PENDING_VALIDATION, see B2 module skip reasons; excluded from the B2 count above), so use the checkin Userspace Wakelocks aggregate table for long locks. A total of 0 does not mean no device issues. Case and B2 history details are in their respective tabs.",
 "基于 case 中的 checkin 聚合记录（records/v1）运行的固定阈值规则扫描（findings/v1，A/B 类规则）：例如“唤醒锁长持有”“Doze 期间唤醒占比偏高”“单次唤醒锁持有超长”等。": "Fixed-threshold rule scan over case checkin aggregate records (records/v1, findings/v1 A/B rules), such as long wakelock holds, high Doze wakeup share, or overly long single wakelock holds.",
 "基带 (Radio)": "Baseband (Radio)",
 "多快照差分 per-app mAh（精确时窗差分 · Estimated）": "Multi-snapshot per-app mAh (exact window delta · Estimated)",
@@ -820,6 +827,8 @@ const DICT_JSON_RAW: &str = r###"{
 "窗内 mAh delta（Estimated）": "In-window mAh delta (Estimated)",
 "窗内净充入曲线": "In-window net charge curve",
 "窗内唤醒锁累计持有时长（— 表示未持锁，该行因 Job/白名单活动入榜）": "Cumulative wakelock hold in window (— = no lock held; row listed due to job/whitelist activity)",
+"窗内 tag 分段持锁时长（history w 位 tag 观察分段累计，非独占单锁、非 checkin 累计）": "Window tag-segment hold duration (history w-flag tag-observation segments, non-exclusive and not a checkin cumulative total)",
+"该 UID 窗内 tag 分段合并覆盖时长 ÷ 窗口时长": "Merged tag-segment coverage duration in window for this UID divided by window duration",
 "窗内库仑计样本": "In-window coulomb samples",
 "窗内应用活动排名（实测行为指标 · 非 mAh）": "In-window app activity ranking (measured behavior metrics · not mAh)",
 "窗内掉电曲线": "In-window drain curve",
@@ -953,7 +962,7 @@ const DICT_JSON_RAW: &str = r###"{
 "隐藏系统提示 UID": "Hide system-hint UIDs",
 "需要核对「这台设备的 CPU 支持哪些频率档位」或把上方驻留统计里的频率编号换算成 MHz 的人。": "For anyone checking which frequency levels this CPU supports or translating frequency indices in CTF residency into MHz.",
 "需要确认“图上这条线是实测的还是估算的/厂商自报的”的分析者；普通看结论的用户一般不需要逐行阅读。": "For analysts checking whether a curve is measured, model-estimated or vendor-reported; casual readers usually don't need row-by-row detail.",
-"非充电主导放电时段掉电（标准档前 8 个 · 起止均含完整日期与秒）": "Non-charge-dominant drain windows (top 8 at standard tier · full timestamps)",
+
 "非零持锁明细（同序 Top 10）": "Non-zero hold details (same-order Top 10)",
 "音频": "Audio",
 "项数占比 %": "Item share %",
@@ -977,10 +986,87 @@ const DICT_JSON_RAW: &str = r###"{
 "，原始未命名/子项桶）": ", raw unnamed/sub-item bucket)",
 "：无可比较数值（显式空集）": ": no comparable values (explicit empty set)",
 "：无可绘制数据（空集显式展示，不补 0）": ": no plottable data (shown explicitly as empty, not zero-filled)",
-"：无覆盖数据": ": no coverage data"
+"：无覆盖数据": ": no coverage data",
+"经典 BH 汇总表（System Stats / App Stats · 同源 canonical）": "Classic BH summary tables (System Stats / App Stats · same canonical source)",
+"未加载经典 BH 汇总数据源（无 history/Timeline 输入）；不拼装备用裸 JSON 表。": "Classic BH summary source not loaded (no history/Timeline input); no fallback raw-JSON table is assembled.",
+"与 Timeline 底部经典面板同源（BhReportData，零重复解析原始文本）；核心 Aggregated Checkin Stats 默认展开，其余分节、Battery History 与 App Stats 默认折叠。": "Same source as the classic panel at the bottom of Timeline (BhReportData, zero re-parsing of raw text); the core Aggregated Checkin Stats is expanded by default, other sections, Battery History and App Stats are collapsed by default.",
+"该分节无数据行（不伪造空表）。": "This section has no data rows (no fake empty table).",
+"无 App Stats 数据行。": "No App Stats data rows.",
+"数据源中无核心 Summary 分节（不伪造空表）。": "The source has no core Summary section (no fake empty table).",
+"补充口径行（非经典原表）": "Supplementary scope row (not part of the classic table)",
+"灭屏总时长（battery.time.screen_off_realtime_msec）": "Total screen-off time (battery.time.screen_off_realtime_msec)",
+"Screen Off Uptime（灭屏期间 CPU 清醒时长，非灭屏总时长）": "Screen Off Uptime (CPU awake time while screen off, not total screen-off time)",
+"数据源注记：": "Source notes:",
+"口径注记：① Screen On/Off Discharge Rate 以 checkin 整数百分比 ÷ 对应亮/灭屏时长，短窗口受整数舍入影响大（亮屏极短时 0% 即显示 0.00%/hr）；上方「亮屏 / 灭屏实测放电速率」按库仑计 mAh 折算，口径与统计窗口不同，两者不可直接互推。② App Wakeup Alarms 汇总自各应用 checkin apk.wakeups 字段；按闹钟名明细（App Wakeup Alarms 分节）另含 *job.deadline* 等 JobScheduler 到期闹钟，两口径合计可能不一致。③ Device Idle Mode Enabled Time 读 misc.device_idle_mode_enabled_time_msec，部分 ROM 该字段恒 0；Device Idling Time 读 device_idling_time_msec（Idling 汇总）；前者为 0 不代表未进入 Doze，Doze 时长以 Idling 行为准。": "Scope notes: (1) Screen On/Off Discharge Rate uses the checkin integer percentage divided by the corresponding screen-on/off duration; short windows are heavily affected by integer rounding (a very short screen-on window with 0% shows 0.00%/hr). The 'Screen on/off measured discharge rate' above is derived from coulomb-counter mAh, with a different scope and window, so the two cannot be directly inter-converted. (2) App Wakeup Alarms aggregates each app's checkin apk.wakeups field; the per-alarm-name detail (App Wakeup Alarms section) additionally includes JobScheduler deadline alarms such as *job.deadline*, so the two totals may differ. (3) Device Idle Mode Enabled Time reads misc.device_idle_mode_enabled_time_msec, which is always 0 on some ROMs; Device Idling Time reads device_idling_time_msec (Idling aggregate). A 0 in the former does not mean Doze was never entered; use the Idling row for Doze duration.",
+"电池循环次数（BMS）": "Battery cycle count (BMS)",
+"电池循环次数（BMS）（次）": "Battery cycle count (BMS) (cycles)",
+"BMS 满充容量（mAh）": "BMS full charge capacity (mAh)",
+"BMS 满充容量": "BMS full charge capacity",
+"电池健康度 SOH（%）": "Battery state of health SOH (%)",
+"剩余电量 SOC（%）": "Remaining charge SOC (%)",
+"电池状态摘要（窗口读数与健康）": "Battery status summary (window readings & health)",
+"窗口首/末 SOC（%）": "Window start/end SOC (%)",
+"实测掉电（mAh）": "Measured drain (mAh)",
+"灭屏掉电速率": "Screen-off drain rate",
+"亮屏掉电速率": "Screen-on drain rate",
+"电池温度（°C）": "Battery temperature (°C)",
+"电池电压（mV）": "Battery voltage (mV)",
+"电池电流末值（mA）": "Battery current, last value (mA)",
+"插拔/充电状态": "Plug/charge state",
+"项目": "Item",
+"读数": "Reading",
+"口径与来源": "Scope & source",
+"设备与系统信息（固定信息在前，电池/内存等状态读数在后）": "Device & system info (fixed info first, battery/memory state readings after)",
+"设备与系统信息（固定信息在前，电池/存储等状态读数在后）": "Device & system info (fixed info first, battery/storage state readings after)",
+"设备与系统信息（固定信息在前，电池状态与健康读数在后）": "Device & system info (fixed info first, battery state & health readings after)",
+"窗口内 checkin 库仑计有效观测覆盖（短窗补充）": "In-window checkin coulomb-counter effective coverage (short-window supplement)",
+"厂商长周期电流与 SOC 覆盖图（全周期）": "Vendor long-period current & SOC coverage (full period)",
+"展开大图": "Expand large view",
+"近 1h": "Last 1h",
+"近 24h": "Last 24h",
+"本次放电": "This discharge",
+"全周期": "Full period",
+"放电电流放大": "Discharge current zoom",
+"关闭": "Close",
+"范围：": "Range:",
+"电池电流曲线（mA）· 大图": "Battery current curve (mA) · large view",
+"大图已展开，关闭后返回此处。": "Large view is open; it returns here when closed.",
+"无点序列可交互（展示预渲染静态图）；范围切换与放电放大不可用。": "No point series for interaction (showing pre-rendered static chart); range switching and discharge zoom are unavailable.",
+"N/A（未获取厂商长周期序列）——本卡不拿 checkin 短窗冒充长周期厂商图。": "N/A (no vendor long-period series obtained) — this card does not pass off the checkin short window as a vendor long-period chart.",
+"本图为窗口内 checkin 库仑计短窗覆盖（补充性质）；厂商长周期全周期覆盖见下方独立整行卡。": "This chart is the in-window checkin coulomb-counter short-window coverage (supplementary); vendor full-period coverage is in the standalone full-width card below.",
+"读数来自已解析厂商 sidecar（vendor_reported，未独立校准）与 canonical 库仑计；缺失项显式 N/A 并注明原因，不补假 0。电流符号约定：放电正/充电负。": "Readings come from the parsed vendor sidecar (vendor_reported, not independently calibrated) and the canonical coulomb counter; missing items show explicit N/A with a reason, never zero-filled. Current sign convention: discharge positive / charge negative.",
+"充电电流取绝对值（原始充电电流为负）；放电电流为正。charging_*_ma 与 charging_*_abs_ma 同值。": "Charging current is shown as absolute value (raw charging current is negative); discharge current is positive. charging_*_ma equals charging_*_abs_ma.",
+"mean 含短时亮屏/负载尖峰；median 代表窗口典型底电流；均为放电侧样本（充电为负，另计绝对值口径）。": "mean includes brief screen-on / load spikes; median represents the window's typical baseline current; both are discharge-side samples (charging is negative, with a separate absolute-value scope).",
+"N/A（未获取厂商循环序列）": "N/A (no vendor cycle series obtained)",
+"厂商 BMS 序列 · 首末值": "Vendor BMS series · first/last",
+"Y 轴：自动": "Y axis: auto"
 }"###;
 
 const RULES_JSON_RAW: &str = r###"[
+[
+"^非充电主导放电时段掉电（标准档筛选，当前\\ ([\\s\\S]+?)\\ 条\\ ·\\ 起止均含完整日期与秒）$",
+"Non-charge-dominant drain windows (standard-tier filter, currently \u00011\u0001 · full timestamps)"
+],
+[
+"^命中\\ ([\\s\\S]+?)\\ ·\\ 展示\\ ([\\s\\S]+?)$",
+"Matched \u00011\u0001 · shown \u00012\u0001"
+],
+[
+"^case：命中\\ ([\\s\\S]+?)\\ 展示\\ ([\\s\\S]+?)\\ ·\\ B2：命中\\ ([\\s\\S]+?)\\ 展示\\ ([\\s\\S]+?)（默认跳过锁规则不计入）$",
+"case: matched \u00011\u0001 shown \u00012\u0001 · B2: matched \u00013\u0001 shown \u00014\u0001 (default-skipped lock rules excluded)"
+],
+[
+"^厂商\\ BMS\\ 序列\\ ·\\ 首末值（剔除单点\\ 0\\ 毛刺\\ ([\\s\\S]+?)\\ 处）$",
+"Vendor BMS series · first/last (removed \u00011\u0001 single-point 0 glitches)"
+],
+[
+"^([0-9,\\.]+)\\ →\\ ([0-9,\\.]+)\\ 次$",
+"\u00011\u0001 → \u00012\u0001 cycles"
+],
+[
+"^电流均值/中位数口径：([\\s\\S]+?)$",
+"Current mean/median scope: \u00011\u0001"
+],
 [
 "^容量与电池字段来源：标称/设计容量取\\ power_profile（checkin\\ pws\\ battery_capacity_mah）；厂商\\ SOH\\ 提示取\\ getprop\\ 的\\ vendor\\.smc\\.sohUxTitle（厂商智能充电上报，未经独立校准）；当前电荷计数取\\ dumpsys\\ battery\\ 的\\ Charge\\ counter（原始单位\\ µAh\\ 换算为\\ mAh）；模型算耗与放电区间取\\ checkin\\ pws（computed_power_mah\\ /\\ min_drained_power_mah–max_drained_power_mah）。([\\s\\S]+?)\\ ([\\s\\S]+?)其余来源：bootconfig、/proc/meminfo、dumpsys\\ meminfo、df\\ 与\\ canonical\\ records。$",
 "Capacity & battery field sources: rated/design capacity from power_profile (checkin pws battery_capacity_mah); vendor SOH hint from getprop vendor.smc.sohUxTitle (vendor smart-charging report, not independently calibrated); charge counter from dumpsys battery Charge counter (raw µAh converted to mAh); model drain and discharge range from checkin pws (computed_power_mah / min_drained_power_mah–max_drained_power_mah). \u00011\u0001 \u00012\u0001Other sources: bootconfig, /proc/meminfo, dumpsys meminfo, df and canonical records."

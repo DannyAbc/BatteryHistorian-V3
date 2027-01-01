@@ -2371,20 +2371,10 @@ pub(crate) fn scrub_pii(input: &str) -> String {
 }
 
 pub fn scrub_job_name(input: &str) -> String {
-    let trimmed = input.trim();
-    if let Some(separator) = trimmed.find("#@") {
-        let tag = &trimmed[1..separator];
-        let target = &trimmed[separator + 2..];
-        if trimmed.starts_with('#')
-            && !tag.is_empty()
-            && tag
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
-            && !target.is_empty()
-            && !trimmed.bytes().any(|b| b.is_ascii_whitespace())
-        {
-            return trimmed.to_string();
-        }
+    // P2-5b：复用 bh-domain 唯一 Job/ComponentName/tag 判定（SSOT），
+    // 覆盖 #tag@target 与命名空间形 @ns@pkg/svc；真实邮箱仍走 scrub_pii。
+    if bh_domain::is_job_component_or_tag(input) {
+        return input.trim().to_string();
     }
     scrub_pii(input)
 }
@@ -6404,6 +6394,11 @@ mod keyed_raw {
     fn job_scrub_preserves_workmanager_tags_and_redacts_emails() {
         let tag = "#DailyWorker#@com.android.providers.media.module/com.example.DailyWorker";
         assert_eq!(scrub_job_name(tag), tag);
+        // P2-5b：命名空间形 ComponentName 亦保留（共享 bh-domain 判定）。
+        let ns = "@android@com.android.providers.media.module/androidx.work.impl.SystemJobService";
+        assert_eq!(scrub_job_name(ns), ns);
+        let ns2 = "android@com.example.pkg/com.example.pkg.Svc";
+        assert_eq!(scrub_job_name(ns2), ns2);
         assert_eq!(scrub_job_name("person@example.com"), "XXX@example.com");
         assert_eq!(scrub_job_name(" #bad tag#@example.com "), "XXX@example.com");
     }

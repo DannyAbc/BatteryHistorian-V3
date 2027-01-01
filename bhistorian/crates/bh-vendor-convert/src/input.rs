@@ -1,8 +1,14 @@
 //! 输入装载：bugreport zip / `charge_logger.tar` / 解包目录 → 内存成员集合。
 //!
-//! 归档视为不可信数据：成员只驻内存、不按成员路径落盘、带 `..` 的成员名被跳过，
-//! 单成员与合计大小都有上限。tar 用自写的最小 ustar 读取器（512 字节头、`0`/`5`
-//! 类型、GNU `L` 长文件名、跳过 pax `x`/`g`；不校验 checksum），不引入新 crate。
+//! 归档视为不可信数据：成员只驻内存、不按成员路径落盘、带 `..` 的成员名被跳过。
+//! 预算只计「实际读取的目标 section 字节」（`charge_logger_a*.csv`、
+//! `charge_log_*.log` / `mca_log_*.log`、MIUI power 资产，以及嵌套 zip 内的目标成员）；
+//! 无关大成员直接流式跳过，不计预算、不读入内存。CSV 主 section 始终优先读取，
+//! 其余目标成员在预算不足时跳过并显式登记（见 [`LoadBudget`] 与 [`InputBundle::truncated`]）。
+//! 单成员与原始容器仍有硬性防爆上限。tar 用自写的最小 ustar 读取器（512 字节头、
+//! `0`/`5` 类型、GNU `L` 长文件名、跳过 pax `x`/`g`；不校验 checksum）；嵌套 zip 按
+//! 流式局部头逐条展开、只读取目标 entry，仅在流式不支持（如数据描述符）时回退整包
+//! 展开。不引入新 crate。
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -16,14 +22,100 @@ use crate::error::ConvertError;
 
 /// bugreport 内的厂商私有产物名。
 pub const TAR_MEMBER: &str = "charge_logger.tar";
-/// 单个成员上限（字节）。
+/// 单个成员硬上限（字节，防爆保护，与 section 预算无关）。
 pub const MAX_MEMBER_BYTES: u64 = 512 * 1024 * 1024;
-/// 全部有效成员合计上限（字节）。
-pub const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
-/// 原始 tar / zip 内 tar 容器上限（先流式筛选有效成员，再应用成员预算）。
+/// 目标 section 读取总预算默认值（字节）；CLI `--max-uncompressed-mb` 可调。
+pub const DEFAULT_MAX_SECTION_BYTES: u64 = 8192 * 1024 * 1024;
+/// 原始 tar / zip 内 tar 容器硬上限（先流式筛选有效成员，再应用 section 预算）。
 pub const MAX_CONTAINER_BYTES: u64 = 512 * 1024 * 1024;
+/// CLI `--max-uncompressed-mb` 的取值上限（MiB），与 bhistorian 主 CLI 一致。
+pub const MAX_UNCOMPRESSED_MB_CEILING: u64 = 8192;
 
 const BLOCK: usize = 512;
+
+/// 装载预算。`max_section_bytes` 是软预算：只统计实际读取的目标 section 字节，
+/// CSV 主 section（`charge_logger_a*.csv`）始终读取，其余目标成员在预算不足时
+/// 跳过并登记到 [`InputBundle::truncated`]；超预算不拒绝装载。
+/// `max_member_bytes` / `max_container_bytes` 是硬性防爆上限，超过即报错（退出码 2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadBudget {
+    /// 目标 section 读取总预算（字节）。
+    pub max_section_bytes: u64,
+    /// 单成员硬上限（字节）。
+    pub max_member_bytes: u64,
+    /// 原始容器硬上限（字节）。
+    pub max_container_bytes: u64,
+}
+
+impl Default for LoadBudget {
+    fn default() -> Self {
+        Self {
+            max_section_bytes: DEFAULT_MAX_SECTION_BYTES,
+            max_member_bytes: MAX_MEMBER_BYTES,
+            max_container_bytes: MAX_CONTAINER_BYTES,
+        }
+    }
+}
+
+impl LoadBudget {
+    /// CLI `--max-uncompressed-mb <N>`：只调整目标 section 总预算，防爆硬上限不变。
+    pub fn from_uncompressed_mb(mb: u64) -> Self {
+        Self {
+            max_section_bytes: mb * 1024 * 1024,
+            ..Self::default()
+        }
+    }
+}
+
+/// 因 section 预算不足被跳过的目标成员（显式截断登记，进报告）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TruncatedMember {
+    pub name: String,
+    pub declared_bytes: u64,
+}
+
+/// 装载过程中的预算记账。
+struct Loader {
+    budget: LoadBudget,
+    /// 实际读取的目标 section 字节（含之后可能被去重丢弃的成员）。
+    read: u64,
+    truncated: Vec<TruncatedMember>,
+}
+
+impl Loader {
+    fn new(budget: LoadBudget) -> Self {
+        Self {
+            budget,
+            read: 0,
+            truncated: Vec::new(),
+        }
+    }
+
+    /// CSV 主 section：SOH / 满充 / 设计容量 / 循环次数等汇总统计的来源，始终优先读取。
+    fn is_primary_csv(name: &str) -> bool {
+        let base = name.rsplit('/').next().unwrap_or(name);
+        base.starts_with("charge_logger_a") && base.ends_with(".csv")
+    }
+
+    fn wants(&self, name: &str, size: u64) -> bool {
+        Self::is_primary_csv(name)
+            || size <= self.budget.max_section_bytes.saturating_sub(self.read)
+    }
+
+    fn skip_budget<R: Read>(
+        &mut self,
+        reader: &mut R,
+        name: &str,
+        size: u64,
+    ) -> Result<(), ConvertError> {
+        skip_exact(reader, size)?;
+        self.truncated.push(TruncatedMember {
+            name: name.to_string(),
+            declared_bytes: size,
+        });
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputKind {
@@ -67,15 +159,25 @@ pub struct InputBundle {
     pub label: String,
     /// 按成员名排序，无重名。
     pub files: Vec<SourceFile>,
+    /// 实际装载（去重后）的目标 section 字节合计。
     pub total_bytes: u64,
     /// 内容身份：按成员名排序后对「成员名 + 长度 + 字节」串联取 SHA-256，
     /// 与归档元数据（mtime/uid）无关。
     pub sha256: String,
+    /// 本次装载使用的预算。
+    pub budget: LoadBudget,
+    /// 因预算不足被跳过的目标成员（截断声明）。
+    pub truncated: Vec<TruncatedMember>,
 }
 
 impl InputBundle {
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
+    }
+
+    /// 目标 section 读取字节是否超过预算（CSV 优先读取可能导致超出；不视为错误）。
+    pub fn over_budget(&self) -> bool {
+        self.total_bytes > self.budget.max_section_bytes
     }
 
     /// 目录内给定目录下的文件（成员名以 `<dir>/` 开头），保持排序。
@@ -87,8 +189,16 @@ impl InputBundle {
     }
 }
 
-/// 装载输入路径（zip / tar / 目录）。
+/// 装载输入路径（zip / tar / 目录），使用默认预算。
 pub fn load_input(path: &Path) -> Result<InputBundle, ConvertError> {
+    load_input_with_budget(path, LoadBudget::default())
+}
+
+/// 装载输入路径（zip / tar / 目录），使用给定预算。
+pub fn load_input_with_budget(
+    path: &Path,
+    budget: LoadBudget,
+) -> Result<InputBundle, ConvertError> {
     if !path.exists() {
         return Err(ConvertError::usage(format!(
             "输入不存在: {}",
@@ -100,19 +210,19 @@ pub fn load_input(path: &Path) -> Result<InputBundle, ConvertError> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
     if path.is_dir() {
-        return load_directory(path, &label);
+        return load_directory(path, &label, budget);
     }
     let mut head = [0u8; 4];
     let mut file = File::open(path)?;
     let n = file.read(&mut head)?;
     if n == 0 {
-        return Ok(empty_bundle(InputKind::ChargeLoggerTar, &label));
+        return Ok(empty_bundle(InputKind::ChargeLoggerTar, &label, budget));
     }
     if &head == b"PK\x03\x04" {
-        return load_zip(path, &label);
+        return load_zip(path, &label, budget);
     }
     if n < 4 || head == [0u8; 4] || path.extension().is_some_and(|e| *e == *"tar") {
-        return load_tar_file(path, InputKind::ChargeLoggerTar, &label);
+        return load_tar_file(path, InputKind::ChargeLoggerTar, &label, budget);
     }
     Err(ConvertError::usage(format!(
         "无法识别的输入 {}: 支持 bugreport zip、{TAR_MEMBER} 或解包目录",
@@ -120,18 +230,20 @@ pub fn load_input(path: &Path) -> Result<InputBundle, ConvertError> {
     )))
 }
 
-fn read_capped(path: &Path) -> Result<Vec<u8>, ConvertError> {
+fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, ConvertError> {
     let len = fs::metadata(path)?.len();
-    if len > MAX_CONTAINER_BYTES {
+    if len > limit {
         return Err(ConvertError::usage(format!(
-            "输入超过上限: {len} 字节 > {MAX_CONTAINER_BYTES}（{}）",
+            "输入超过上限: {len} 字节 > {limit}（{}）",
             path.display()
         )));
     }
     let mut buf = Vec::with_capacity(len as usize);
     File::open(path)?.read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_CONTAINER_BYTES {
-        return Err(ConvertError::usage("读取中输入超过大小上限".to_string()));
+    if buf.len() as u64 > limit {
+        return Err(ConvertError::usage(format!(
+            "读取中输入超过大小上限 {limit}"
+        )));
     }
     Ok(buf)
 }
@@ -158,10 +270,12 @@ fn is_vendor_payload(name: &str) -> bool {
         || is_miui_power_asset(name)
 }
 
+/// 按中央目录展开 zip 内目标成员（顶层 bugreport zip 与嵌套 zip 回退路径共用）。
 fn append_zip_payload<R: Read + std::io::Seek>(
     archive: &mut zip::ZipArchive<R>,
     prefix: &str,
     out: &mut Vec<SourceFile>,
+    loader: &mut Loader,
 ) -> Result<(), ConvertError> {
     for index in 0..archive.len() {
         let entry = archive
@@ -170,33 +284,44 @@ fn append_zip_payload<R: Read + std::io::Seek>(
         if entry.is_dir() || !is_vendor_payload(entry.name()) {
             continue;
         }
-        if entry.size() > MAX_MEMBER_BYTES {
-            return Err(ConvertError::usage(format!(
-                "zip 成员 {} 超过大小上限",
-                entry.name()
-            )));
-        }
         let Some(name) = normalize_name(entry.name()) else {
             continue;
         };
-        let mut bytes = Vec::new();
-        entry.take(MAX_MEMBER_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_MEMBER_BYTES {
-            return Err(ConvertError::usage("zip 成员读取超过大小上限"));
+        let full = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let size = entry.size();
+        if size > loader.budget.max_member_bytes {
+            return Err(ConvertError::usage(format!(
+                "zip 成员 {} 大小 {size} 超过上限 {}",
+                entry.name(),
+                loader.budget.max_member_bytes
+            )));
         }
-        out.push(SourceFile {
-            name: if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}/{name}")
-            },
-            bytes,
-        });
+        if !loader.wants(&full, size) {
+            loader.truncated.push(TruncatedMember {
+                name: full,
+                declared_bytes: size,
+            });
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry
+            .take(loader.budget.max_member_bytes + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > loader.budget.max_member_bytes {
+            return Err(ConvertError::usage("zip 成员读取超过大小上限".to_string()));
+        }
+        loader.read += bytes.len() as u64;
+        out.push(SourceFile { name: full, bytes });
     }
     Ok(())
 }
 
-fn load_zip(path: &Path, label: &str) -> Result<InputBundle, ConvertError> {
+fn load_zip(path: &Path, label: &str, budget: LoadBudget) -> Result<InputBundle, ConvertError> {
+    let mut loader = Loader::new(budget);
     let file = File::open(path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| ConvertError::usage(format!("zip 打开失败: {e}")))?;
@@ -217,23 +342,24 @@ fn load_zip(path: &Path, label: &str) -> Result<InputBundle, ConvertError> {
     hits.sort();
     let Some((name, size)) = hits.into_iter().next() else {
         let mut files = Vec::new();
-        append_zip_payload(&mut archive, "", &mut files)?;
-        return finish(InputKind::BugreportZip, label, files);
+        append_zip_payload(&mut archive, "", &mut files, &mut loader)?;
+        return finish(InputKind::BugreportZip, label, files, loader);
     };
-    if size > MAX_CONTAINER_BYTES {
+    if size > loader.budget.max_container_bytes {
         return Err(ConvertError::usage(format!(
-            "zip 成员 {name} 声明大小 {size} 超过上限 {MAX_CONTAINER_BYTES}"
+            "zip 成员 {name} 声明大小 {size} 超过容器上限 {}",
+            loader.budget.max_container_bytes
         )));
     }
     let parsed = {
         let zf = archive
             .by_name(&name)
             .map_err(|e| ConvertError::usage(format!("zip 成员 {name} 读取失败: {e}")))?;
-        parse_tar_reader(zf, true)?
+        parse_tar_reader(zf, true, &mut loader)?
     };
-    let mut files = finish_tar_payload(parsed)?;
-    append_zip_payload(&mut archive, "bugreport", &mut files)?;
-    finish(InputKind::BugreportZip, label, files)
+    let mut files = finish_tar_payload(parsed, &mut loader)?;
+    append_zip_payload(&mut archive, "bugreport", &mut files, &mut loader)?;
+    finish(InputKind::BugreportZip, label, files, loader)
 }
 
 fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, ConvertError> {
@@ -252,6 +378,7 @@ fn collect_miui_assets(
     dir: &Path,
     depth: usize,
     out: &mut Vec<SourceFile>,
+    loader: &mut Loader,
 ) -> Result<(), ConvertError> {
     if depth > 16 {
         return Ok(());
@@ -262,7 +389,7 @@ fn collect_miui_assets(
             continue;
         }
         if metadata.is_dir() {
-            collect_miui_assets(root, &path, depth + 1, out)?;
+            collect_miui_assets(root, &path, depth + 1, out, loader)?;
             continue;
         }
         if !metadata.is_file() {
@@ -274,16 +401,31 @@ fn collect_miui_assets(
             .to_string_lossy()
             .replace('\\', "/");
         if is_miui_power_asset(&relative) {
-            out.push(SourceFile {
-                name: relative,
-                bytes: read_capped(&path)?,
-            });
+            let size = metadata.len();
+            if loader.wants(&relative, size) {
+                let bytes = read_capped(&path, loader.budget.max_member_bytes)?;
+                loader.read += bytes.len() as u64;
+                out.push(SourceFile {
+                    name: relative,
+                    bytes,
+                });
+            } else {
+                loader.truncated.push(TruncatedMember {
+                    name: relative,
+                    declared_bytes: size,
+                });
+            }
         }
     }
     Ok(())
 }
 
-fn load_directory(dir: &Path, label: &str) -> Result<InputBundle, ConvertError> {
+fn load_directory(
+    dir: &Path,
+    label: &str,
+    budget: LoadBudget,
+) -> Result<InputBundle, ConvertError> {
+    let mut loader = Loader::new(budget);
     let mut tar: Option<PathBuf> = None;
     let mut csv: Vec<PathBuf> = Vec::new();
     for p in sorted_entries(dir)? {
@@ -298,20 +440,21 @@ fn load_directory(dir: &Path, label: &str) -> Result<InputBundle, ConvertError> 
         }
     }
     if let Some(tar) = tar {
-        let bundle = load_tar_file(&tar, InputKind::ChargeLoggerTar, label)?;
-        let mut files = bundle.files;
-        collect_miui_assets(dir, dir, 0, &mut files)?;
-        return finish(InputKind::ChargeLoggerTar, label, files);
+        let (mut files, mut loader) = parse_tar_file(&tar, budget)?;
+        collect_miui_assets(dir, dir, 0, &mut files, &mut loader)?;
+        return finish(InputKind::ChargeLoggerTar, label, files, loader);
     }
     let mut files = Vec::new();
     if !csv.is_empty() {
         for p in csv {
+            let bytes = read_capped(&p, loader.budget.max_member_bytes)?;
+            loader.read += bytes.len() as u64;
             files.push(SourceFile {
                 name: p
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default(),
-                bytes: read_capped(&p)?,
+                bytes,
             });
         }
         for sub in ["charge_log", "mca_log"] {
@@ -320,31 +463,41 @@ fn load_directory(dir: &Path, label: &str) -> Result<InputBundle, ConvertError> 
                 continue;
             }
             for p in sorted_entries(&subdir)? {
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+                let fname = p.file_name().map(|n| n.to_string_lossy().into_owned());
                 if p.is_file()
-                    && name
+                    && fname
                         .as_deref()
                         .is_some_and(|n| n.starts_with(&format!("{sub}_")) && n.ends_with(".log"))
                 {
-                    files.push(SourceFile {
-                        name: format!("{sub}/{}", name.unwrap_or_default()),
-                        bytes: read_capped(&p)?,
-                    });
+                    let name = format!("{sub}/{}", fname.unwrap_or_default());
+                    let size = fs::metadata(&p)?.len();
+                    if loader.wants(&name, size) {
+                        let bytes = read_capped(&p, loader.budget.max_member_bytes)?;
+                        loader.read += bytes.len() as u64;
+                        files.push(SourceFile { name, bytes });
+                    } else {
+                        loader.truncated.push(TruncatedMember {
+                            name,
+                            declared_bytes: size,
+                        });
+                    }
                 }
             }
         }
     }
-    collect_miui_assets(dir, dir, 0, &mut files)?;
-    finish(InputKind::Directory, label, files)
+    collect_miui_assets(dir, dir, 0, &mut files, &mut loader)?;
+    finish(InputKind::Directory, label, files, loader)
 }
 
-fn empty_bundle(kind: InputKind, label: &str) -> InputBundle {
+fn empty_bundle(kind: InputKind, label: &str, budget: LoadBudget) -> InputBundle {
     InputBundle {
         kind,
         label: label.to_string(),
         files: Vec::new(),
         total_bytes: 0,
         sha256: sha256_hex(&[]),
+        budget,
+        truncated: Vec::new(),
     }
 }
 
@@ -352,17 +505,19 @@ fn finish(
     kind: InputKind,
     label: &str,
     mut files: Vec<SourceFile>,
+    loader: Loader,
 ) -> Result<InputBundle, ConvertError> {
     files.sort_by(|a, b| a.name.cmp(&b.name));
     files.dedup_by(|a, b| a.name == b.name);
     let mut total: u64 = 0;
     let mut hasher = Sha256::new();
     for f in &files {
-        if f.bytes.len() as u64 > MAX_MEMBER_BYTES {
+        if f.bytes.len() as u64 > loader.budget.max_member_bytes {
             return Err(ConvertError::usage(format!(
-                "成员 {} 大小 {} 超过上限 {MAX_MEMBER_BYTES}",
+                "成员 {} 大小 {} 超过上限 {}",
                 f.name,
-                f.bytes.len()
+                f.bytes.len(),
+                loader.budget.max_member_bytes
             )));
         }
         total += f.bytes.len() as u64;
@@ -371,32 +526,44 @@ fn finish(
         hasher.update((f.bytes.len() as u64).to_be_bytes());
         hasher.update(&f.bytes);
     }
-    if total > MAX_TOTAL_BYTES {
-        return Err(ConvertError::usage(format!(
-            "成员合计 {total} 字节超过上限 {MAX_TOTAL_BYTES}"
-        )));
-    }
+    // section 预算是软预算：超预算不拒绝装载（CSV 优先读取），截断与超预算在报告中显式声明。
     Ok(InputBundle {
         kind,
         label: label.to_string(),
         files,
         total_bytes: total,
         sha256: format!("{:x}", hasher.finalize()),
+        budget: loader.budget,
+        truncated: loader.truncated,
     })
 }
 
-fn load_tar_file(path: &Path, kind: InputKind, label: &str) -> Result<InputBundle, ConvertError> {
-    let parsed = parse_tar_reader(File::open(path)?, true)?;
-    let files = finish_tar_payload(parsed)?;
-    finish(kind, label, files)
+fn parse_tar_file(path: &Path, budget: LoadBudget) -> Result<(Vec<SourceFile>, Loader), ConvertError> {
+    let mut loader = Loader::new(budget);
+    let parsed = parse_tar_reader(File::open(path)?, true, &mut loader)?;
+    let files = finish_tar_payload(parsed, &mut loader)?;
+    Ok((files, loader))
 }
 
-fn finish_tar_payload(parsed: Vec<SourceFile>) -> Result<Vec<SourceFile>, ConvertError> {
+fn load_tar_file(
+    path: &Path,
+    kind: InputKind,
+    label: &str,
+    budget: LoadBudget,
+) -> Result<InputBundle, ConvertError> {
+    let (files, loader) = parse_tar_file(path, budget)?;
+    finish(kind, label, files, loader)
+}
+
+fn finish_tar_payload(
+    parsed: Vec<SourceFile>,
+    loader: &mut Loader,
+) -> Result<Vec<SourceFile>, ConvertError> {
     let mut files = Vec::new();
     for file in parsed {
-        if file.bytes.starts_with(b"PK") {
+        if file.bytes.starts_with(b"PK\x03\x04") {
             if let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(&file.bytes)) {
-                append_zip_payload(&mut archive, &file.name, &mut files)?;
+                append_zip_payload(&mut archive, &file.name, &mut files, loader)?;
             }
         } else {
             files.push(file);
@@ -405,15 +572,26 @@ fn finish_tar_payload(parsed: Vec<SourceFile>) -> Result<Vec<SourceFile>, Conver
     Ok(files)
 }
 
-/// 由 tar 字节构建输入（成员已在内存中）。
+/// 由 tar 字节构建输入（成员已在内存中），使用默认预算。
 pub fn bundle_from_tar(
     bytes: &[u8],
     kind: InputKind,
     label: &str,
 ) -> Result<InputBundle, ConvertError> {
-    let parsed = parse_tar_reader(std::io::Cursor::new(bytes), true)?;
-    let files = finish_tar_payload(parsed)?;
-    finish(kind, label, files)
+    bundle_from_tar_with_budget(bytes, kind, label, LoadBudget::default())
+}
+
+/// 由 tar 字节构建输入（成员已在内存中），使用给定预算。
+pub fn bundle_from_tar_with_budget(
+    bytes: &[u8],
+    kind: InputKind,
+    label: &str,
+    budget: LoadBudget,
+) -> Result<InputBundle, ConvertError> {
+    let mut loader = Loader::new(budget);
+    let parsed = parse_tar_reader(std::io::Cursor::new(bytes), true, &mut loader)?;
+    let files = finish_tar_payload(parsed, &mut loader)?;
+    finish(kind, label, files, loader)
 }
 
 fn bad_archive(msg: &str) -> ConvertError {
@@ -480,10 +658,115 @@ fn read_payload<R: Read>(reader: &mut R, len: u64, limit: u64) -> Result<Vec<u8>
     Ok(bytes)
 }
 
+/// 流式读取时记录已消费字节，供不支持的 zip 布局回退整包展开。
+struct RecordingTake<R: Read> {
+    inner: R,
+    spool: Vec<u8>,
+}
+
+impl<R: Read> Read for RecordingTake<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.spool.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// 流式展开 tar 内的嵌套 zip：按局部头逐条读取，只把目标 entry 读入内存，
+/// 非目标 entry 直接跳过压缩字节（不解压、不计预算）。遇到流式不支持的布局
+/// （如数据描述符）时，用已记录字节加剩余字节回退到中央目录展开。
+/// 调用前已保证 `size <= max_member_bytes`；`magic` 是已读出的前缀字节。
+fn expand_nested_zip<R: Read>(
+    reader: &mut R,
+    zip_name: &str,
+    size: u64,
+    magic: Vec<u8>,
+    out: &mut Vec<SourceFile>,
+    loader: &mut Loader,
+) -> Result<(), ConvertError> {
+    let prefix_len = magic.len() as u64;
+    // 局部头魔数已作为探测前缀读出，回放给流式读取器。
+    let mut stream = RecordingTake {
+        inner: std::io::Cursor::new(magic).chain(reader.take(size - prefix_len)),
+        spool: Vec::new(),
+    };
+    let mut fallback = false;
+    loop {
+        match zip::read::read_zipfile_from_stream(&mut stream) {
+            Ok(None) => break,
+            Ok(Some(mut entry)) => {
+                let raw = entry.name().to_string();
+                let declared = entry.size();
+                let wanted = !entry.is_dir() && is_vendor_payload(&raw);
+                let Some(norm) = normalize_name(&raw) else {
+                    continue;
+                };
+                let name = format!("{zip_name}/{norm}");
+                if !wanted {
+                    continue;
+                }
+                if declared > loader.budget.max_member_bytes {
+                    return Err(ConvertError::usage(format!(
+                        "zip 成员 {name} 大小 {declared} 超过上限 {}",
+                        loader.budget.max_member_bytes
+                    )));
+                }
+                if !loader.wants(&name, declared) {
+                    loader.truncated.push(TruncatedMember {
+                        name,
+                        declared_bytes: declared,
+                    });
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                entry
+                    .by_ref()
+                    .take(loader.budget.max_member_bytes + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > loader.budget.max_member_bytes {
+                    return Err(ConvertError::usage("zip 成员读取超过大小上限".to_string()));
+                }
+                loader.read += bytes.len() as u64;
+                out.push(SourceFile { name, bytes });
+            }
+            // 流式 zip 可能没有中央目录：Take 耗尽即正常结束。
+            Err(zip::result::ZipError::Io(e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break
+            }
+            Err(zip::result::ZipError::UnsupportedArchive(_)) => {
+                fallback = true;
+                break;
+            }
+            Err(e) => {
+                return Err(ConvertError::usage(format!(
+                    "嵌套 zip {zip_name} 流式读取失败: {e}"
+                )))
+            }
+        }
+    }
+    if fallback {
+        let mut rest = Vec::new();
+        stream.inner.read_to_end(&mut rest)?;
+        stream.spool.extend_from_slice(&rest);
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(stream.spool))
+            .map_err(|e| ConvertError::usage(format!("嵌套 zip {zip_name} 展开失败: {e}")))?;
+        append_zip_payload(&mut archive, zip_name, out, loader)?;
+    } else {
+        let consumed = stream.spool.len() as u64;
+        stream.spool = Vec::new();
+        skip_exact(&mut stream.inner, size - consumed)?;
+    }
+    Ok(())
+}
+
 /// 最小流式 tar 读取器：只取普通文件成员；目录、pax 头与其它类型跳过。
+/// 非目标成员与超预算的非 CSV 目标成员直接跳过，不读入内存、不计 section 预算。
 fn parse_tar_reader<R: Read>(
     mut reader: R,
     vendor_only: bool,
+    loader: &mut Loader,
 ) -> Result<Vec<SourceFile>, ConvertError> {
     let mut files = Vec::new();
     let mut long_name: Option<String> = None;
@@ -526,7 +809,7 @@ fn parse_tar_reader<R: Read>(
                 let data = read_payload(&mut reader, size, 64 * 1024)?;
                 long_name = Some(
                     String::from_utf8_lossy(&data)
-                        .trim_end_matches(' ')
+                        .trim_end_matches('\0')
                         .to_string(),
                 );
             }
@@ -537,32 +820,37 @@ fn parse_tar_reader<R: Read>(
                     .as_deref()
                     .is_some_and(|name| !vendor_only || is_vendor_payload(name));
                 if wanted {
-                    let Some(name) = normalized else { continue };
-                    let bytes = read_payload(&mut reader, size, MAX_MEMBER_BYTES)?;
-                    files.push(SourceFile { name, bytes });
+                    let name = normalized.expect("wanted 成员名已规范化");
+                    if loader.wants(&name, size) {
+                        let bytes = read_payload(&mut reader, size, loader.budget.max_member_bytes)?;
+                        loader.read += bytes.len() as u64;
+                        files.push(SourceFile { name, bytes });
+                    } else {
+                        loader.skip_budget(&mut reader, &name, size)?;
+                    }
                 } else if vendor_only
                     && normalized
                         .as_deref()
                         .is_some_and(|name| name.ends_with(".zip"))
                 {
+                    let zip_name = normalized.expect("zip name was normalized");
                     let prefix_len = size.min(4);
                     let magic = read_payload(&mut reader, prefix_len, 4)?;
-                    if magic.starts_with(b"PK") {
-                        if size > MAX_MEMBER_BYTES {
+                    if magic.starts_with(b"PK\x03\x04") {
+                        if size > loader.budget.max_member_bytes {
                             return Err(ConvertError::usage(format!(
-                                "成员大小 {size} 超过上限 {MAX_MEMBER_BYTES}"
+                                "成员大小 {size} 超过上限 {}",
+                                loader.budget.max_member_bytes
                             )));
                         }
-                        let mut bytes = magic;
-                        bytes.extend(read_payload(
+                        expand_nested_zip(
                             &mut reader,
-                            size - prefix_len,
-                            MAX_MEMBER_BYTES - prefix_len,
-                        )?);
-                        files.push(SourceFile {
-                            name: normalized.expect("zip name was normalized"),
-                            bytes,
-                        });
+                            &zip_name,
+                            size,
+                            magic,
+                            &mut files,
+                            loader,
+                        )?;
                     } else {
                         skip_exact(&mut reader, size - prefix_len)?;
                     }
@@ -579,7 +867,11 @@ fn parse_tar_reader<R: Read>(
 
 #[cfg(test)]
 fn parse_tar_impl(bytes: &[u8], vendor_only: bool) -> Result<Vec<SourceFile>, ConvertError> {
-    parse_tar_reader(std::io::Cursor::new(bytes), vendor_only)
+    parse_tar_reader(
+        std::io::Cursor::new(bytes),
+        vendor_only,
+        &mut Loader::new(LoadBudget::default()),
+    )
 }
 
 #[cfg(test)]
@@ -637,6 +929,19 @@ mod tests {
 
     fn names(files: &[SourceFile]) -> Vec<&str> {
         files.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    fn small_budget() -> LoadBudget {
+        LoadBudget::from_uncompressed_mb(1)
+    }
+
+    fn tar_of(members: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for m in members {
+            bytes.extend_from_slice(m);
+        }
+        bytes.extend(tar_end());
+        bytes
     }
 
     #[test]
@@ -710,12 +1015,14 @@ mod tests {
             InputKind::Directory,
             "d",
             vec![mk("b", b"2"), mk("a", b"1")],
+            Loader::new(LoadBudget::default()),
         )
         .unwrap();
         let b = finish(
             InputKind::ChargeLoggerTar,
             "other",
             vec![mk("a", b"1"), mk("b", b"2")],
+            Loader::new(LoadBudget::default()),
         )
         .unwrap();
         assert_eq!(names(&a.files), ["a", "b"]);
@@ -724,6 +1031,7 @@ mod tests {
             InputKind::Directory,
             "d",
             vec![mk("a", b"1"), mk("a", b"999")],
+            Loader::new(LoadBudget::default()),
         )
         .unwrap();
         assert_eq!(dup.files.len(), 1);
@@ -778,7 +1086,7 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("unknown.xm"), b"unknown").unwrap();
         std::fs::write(root.join("unrelated.bin"), b"ignored").unwrap();
-        let bundle = load_directory(&root, "synthetic").unwrap();
+        let bundle = load_directory(&root, "synthetic", LoadBudget::default()).unwrap();
         assert_eq!(bundle.files.len(), 1);
         assert_eq!(
             bundle.files[0].name,
@@ -802,7 +1110,7 @@ mod tests {
         let e = bundle_from_tar(&bytes, InputKind::ChargeLoggerTar, "t").unwrap_err();
         assert_eq!(e.code, crate::exit_code::USAGE);
         assert!(MAX_MEMBER_BYTES > 64 * 1024 * 1024);
-        assert!(MAX_TOTAL_BYTES > 192 * 1024 * 1024);
+        assert!(DEFAULT_MAX_SECTION_BYTES >= 8192 * 1024 * 1024);
     }
 
     #[test]
@@ -815,13 +1123,261 @@ mod tests {
 ",
         ));
         bytes.extend(tar_end());
-        let files = parse_tar_reader(std::io::Cursor::new(bytes), true).unwrap();
+        let files = parse_tar_reader(
+            std::io::Cursor::new(bytes),
+            true,
+            &mut Loader::new(LoadBudget::default()),
+        )
+        .unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name, "charge_logger_a.csv");
         assert_eq!(
             files[0].bytes,
             b"date,time
 "
+        );
+    }
+
+    /// 反例（N-2 复现）：1 MiB 预算下，8 MiB 非目标成员不得吃掉预算，CSV 完整读出。
+    #[test]
+    fn non_target_members_do_not_consume_section_budget() {
+        let csv = b"date,time,capacity\n2026/01/02,09:00:00,50\n";
+        let tar = tar_of(&[
+            tar_member("unrelated/huge.log", b'0', &vec![7u8; 8 * 1024 * 1024]),
+            tar_member("charge_logger_a.csv", b'0', csv),
+        ]);
+        let bundle = bundle_from_tar_with_budget(
+            &tar,
+            InputKind::ChargeLoggerTar,
+            "charge_logger.tar",
+            small_budget(),
+        )
+        .unwrap();
+        assert_eq!(bundle.files.len(), 1);
+        assert_eq!(bundle.files[0].bytes, csv);
+        assert_eq!(bundle.total_bytes, csv.len() as u64);
+        assert!(bundle.truncated.is_empty(), "非目标成员不算截断");
+        assert!(!bundle.over_budget());
+    }
+
+    /// 反例（N-2 复现）：超预算的非 CSV 目标日志被跳过并登记，CSV 不受影响。
+    #[test]
+    fn budget_skips_secondary_logs_but_keeps_csv() {
+        let csv = b"date,time,capacity\n2026/01/02,09:00:00,50\n";
+        let tar = tar_of(&[
+            tar_member(
+                "charge_log/charge_log_260102_090000.log",
+                b'0',
+                &vec![b'x'; 2 * 1024 * 1024],
+            ),
+            tar_member("charge_logger_a.csv", b'0', csv),
+        ]);
+        let bundle = bundle_from_tar_with_budget(
+            &tar,
+            InputKind::ChargeLoggerTar,
+            "charge_logger.tar",
+            small_budget(),
+        )
+        .unwrap();
+        assert_eq!(names(&bundle.files), ["charge_logger_a.csv"]);
+        assert_eq!(bundle.files[0].bytes, csv);
+        assert_eq!(bundle.truncated.len(), 1);
+        assert_eq!(
+            bundle.truncated[0].name,
+            "charge_log/charge_log_260102_090000.log"
+        );
+        assert_eq!(bundle.truncated[0].declared_bytes, 2 * 1024 * 1024);
+        assert!(!bundle.over_budget());
+    }
+
+    /// CSV 主 section 优先：即使日志先读走大部分预算，CSV 仍完整读取（允许超预算）。
+    #[test]
+    fn csv_is_read_even_when_budget_is_exhausted() {
+        let csv = vec![b'c'; 600 * 1024];
+        let tar = tar_of(&[
+            tar_member(
+                "charge_log/charge_log_260102_090000.log",
+                b'0',
+                &vec![b'x'; 800 * 1024],
+            ),
+            tar_member("charge_logger_a.csv", b'0', &csv),
+        ]);
+        let bundle = bundle_from_tar_with_budget(
+            &tar,
+            InputKind::ChargeLoggerTar,
+            "charge_logger.tar",
+            small_budget(),
+        )
+        .unwrap();
+        assert_eq!(bundle.files.len(), 2);
+        assert!(
+            bundle
+                .files
+                .iter()
+                .any(|f| f.name == "charge_logger_a.csv" && f.bytes == csv),
+            "CSV 完整读出"
+        );
+        assert!(bundle.over_budget());
+        assert!(bundle.truncated.is_empty());
+
+        // 反向顺序：CSV 先读满预算后，日志被跳过并登记。
+        let tar = tar_of(&[
+            tar_member("charge_logger_a.csv", b'0', &csv),
+            tar_member(
+                "charge_log/charge_log_260102_090000.log",
+                b'0',
+                &vec![b'x'; 800 * 1024],
+            ),
+        ]);
+        let bundle = bundle_from_tar_with_budget(
+            &tar,
+            InputKind::ChargeLoggerTar,
+            "charge_logger.tar",
+            small_budget(),
+        )
+        .unwrap();
+        assert_eq!(names(&bundle.files), ["charge_logger_a.csv"]);
+        assert_eq!(bundle.truncated.len(), 1);
+        assert!(!bundle.over_budget(), "仅 CSV 600 KiB，未超 1 MiB 预算");
+    }
+
+    /// 嵌套 zip 流式展开：非目标大 entry 与超预算日志不计预算，目标 CSV 完整。
+    #[test]
+    fn nested_zip_streams_only_target_entries() {
+        use std::io::Write as _;
+        let csv = b"date,time,capacity\n2026/01/02,09:00:00,50\n";
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options: zip::write::SimpleFileOptions = Default::default();
+            writer.start_file("junk/huge.bin", options).unwrap();
+            writer.write_all(&vec![0u8; 4 * 1024 * 1024]).unwrap();
+            writer
+                .start_file("inner/mca_log/mca_log_00_test.log", options)
+                .unwrap();
+            writer.write_all(&vec![b'x'; 2 * 1024 * 1024]).unwrap();
+            writer
+                .start_file("inner/charge_logger_a.csv", options)
+                .unwrap();
+            writer.write_all(csv).unwrap();
+            writer.finish().unwrap();
+        }
+        let tar = tar_of(&[tar_member("nested.zip", b'0', cursor.get_ref())]);
+        let bundle = bundle_from_tar_with_budget(
+            &tar,
+            InputKind::ChargeLoggerTar,
+            "charge_logger.tar",
+            small_budget(),
+        )
+        .unwrap();
+        assert_eq!(
+            names(&bundle.files),
+            ["nested.zip/inner/charge_logger_a.csv"]
+        );
+        assert_eq!(bundle.files[0].bytes, csv);
+        assert_eq!(bundle.total_bytes, csv.len() as u64);
+        assert_eq!(bundle.truncated.len(), 1);
+        assert_eq!(
+            bundle.truncated[0].name,
+            "nested.zip/inner/mca_log/mca_log_00_test.log"
+        );
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// 手写单 entry STORED zip：局部头带数据描述符标志（尺寸留在描述符里），
+    /// 流式读取器不支持这种布局，用于验证回退路径。
+    fn zip_with_data_descriptor(name: &str, data: &[u8]) -> Vec<u8> {
+        let crc = crc32(data);
+        let n = name.len() as u16;
+        let sz = data.len() as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0008u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"PK\x07\x08");
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&sz.to_le_bytes());
+        out.extend_from_slice(&sz.to_le_bytes());
+        let cd_offset = out.len() as u32;
+        let mut cd = Vec::new();
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0x0008u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&sz.to_le_bytes());
+        cd.extend_from_slice(&sz.to_le_bytes());
+        cd.extend_from_slice(&n.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(name.as_bytes());
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// 数据描述符 zip（流式写入器产物）回退整包展开，目标成员不丢。
+    #[test]
+    fn nested_zip_with_data_descriptor_falls_back() {
+        let zip = zip_with_data_descriptor("inner/charge_logger_a.csv", b"date,time\n");
+        let tar = tar_of(&[tar_member("nested.zip", b'0', &zip)]);
+        let bundle =
+            bundle_from_tar(&tar, InputKind::ChargeLoggerTar, "charge_logger.tar").unwrap();
+        assert_eq!(bundle.files.len(), 1);
+        assert_eq!(bundle.files[0].name, "nested.zip/inner/charge_logger_a.csv");
+        assert_eq!(bundle.files[0].bytes, b"date,time\n");
+    }
+
+    /// 默认预算能容纳大目标 section（N-2：1.23 GB 目标字节不再被 1 GiB 硬顶拒绝）。
+    #[test]
+    fn default_budget_accepts_large_target_sections() {
+        assert!(DEFAULT_MAX_SECTION_BYTES > 1_237_912_185);
+        let budget = LoadBudget::default();
+        assert_eq!(budget.max_section_bytes, 8192 * 1024 * 1024);
+        assert_eq!(budget.max_member_bytes, MAX_MEMBER_BYTES);
+        assert_eq!(budget.max_container_bytes, MAX_CONTAINER_BYTES);
+        assert_eq!(
+            LoadBudget::from_uncompressed_mb(1).max_section_bytes,
+            1024 * 1024
         );
     }
 }

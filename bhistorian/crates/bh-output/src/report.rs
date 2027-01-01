@@ -981,8 +981,9 @@ fn wmct_panel(view: &crate::fgs_wmct::FgsWmctView) -> (String, String) {
 
 /// 导出自包含静态 HTML 报告＋export.json（format="html"）。
 ///
-/// export-manifest/v1 冻结：format 为自由字符串，ndjson_sha256 字段承载输出文件
-/// 内容 SHA（v1 字段名遗留，语义=output_file 的 sha256；P27 decision 登记）。
+/// export-manifest/v1：输出文件内容 SHA 由自描述字段 output_file_sha256 承载；
+/// 遗留 ndjson_sha256 在 html 导出为 null（P2-4④ 修正，不再误塞 HTML 哈希）。
+/// HTML 模板字节不受 manifest 字段调整影响（v1 默认 HTML 冻结保护）。
 pub fn export_html(case: &Path, out_dir: &Path) -> Result<ExportManifest, OutputError> {
     export_html_with_job_pairs(case, out_dir, None)
 }
@@ -1870,7 +1871,9 @@ if (filter) {{
         record_count: records.len() as u64,
         records_sha256: reader.records_sha256().to_string(),
         output_file: HTML_REPORT_FILE.to_string(),
-        ndjson_sha256: report_sha,
+        output_file_sha256: Some(report_sha),
+        // html 导出不再把 HTML 哈希塞入遗留 ndjson_sha256（置 null）。
+        ndjson_sha256: None,
         tables_file,
         tables_sha256,
     };
@@ -2183,6 +2186,7 @@ mod tests {
             evidence_record_ids: vec!["ev<script>".to_string()],
             reason_code: "DERIVED_COMPUTATION".to_string(),
             dimensions: None,
+            severity: None,
         }];
         view.skipped = vec![crate::findings::SkippedRule {
             rule_id: "B-KWL-SESSION".to_string(),

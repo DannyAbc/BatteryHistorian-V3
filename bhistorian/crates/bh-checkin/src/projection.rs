@@ -1704,7 +1704,9 @@ pub fn project_records(
             records.push(build_projected(
                 ctx,
                 RecordKind::Aggregate,
-                &format!("package|{pkg}|{uid}"),
+                // P2-5a：entity 追加进程名，与 values.name 同源（非空已守卫），
+                // 使同 (pkg,uid) 下多进程各自独立成键（对齐 app.wakelock 口径）。
+                &format!("package|{pkg}|{uid}|{name}"),
                 "app.process_cpu",
                 values,
                 &[
@@ -3725,10 +3727,26 @@ mod st_wl_projection {
     fn process_rows_project_user_system_and_identity() {
         let recs = project(
             "9,0,i,vers,36,200,X,Y\n\
+9,0,i,uid,10001,com.example.app\n\
 9,10001,l,pr,com.example.app:cognitionService,15.3,19.0,2.0,3,0,1\n\
-9,10001,l,pr,com.example.app:cognitionService,1.0,2.0,1.0,1,1,0\n",
+9,10001,l,pr,com.example.app:cognitionService,1.0,2.0,1.0,1,1,0\n\
+9,10001,l,pr,com.example.app:other,1.0,2.0,1.0,1,0,0\n",
         );
         let process = metric(&recs, "app.process_cpu");
+        // P2-5a：entity 追加进程名，同 (pkg,uid) 多进程各自独立成键。
+        assert_eq!(
+            process.order_key.entity_key.0,
+            "package|com.example.app|10001|com.example.app:cognitionService"
+        );
+        let procs: Vec<_> = recs
+            .iter()
+            .filter(|r| r.order_key.metric_name == "app.process_cpu")
+            .collect();
+        assert_eq!(procs.len(), 2, "两个进程名应产两条记录");
+        assert_ne!(
+            procs[0].order_key.entity_key, procs[1].order_key.entity_key,
+            "不同进程名 entity_key 必须不同"
+        );
         assert_eq!(
             process.values.get("name"),
             Some(&RecordValue::Str("com.example.app:cognitionService".into()))

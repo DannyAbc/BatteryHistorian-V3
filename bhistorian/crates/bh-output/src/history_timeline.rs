@@ -30,6 +30,7 @@ pub struct CurveSpec {
     pub name: &'static str,
     pub unit: &'static str,
     pub kind: CurveKind,
+    /// 除数 divisor：标准单位值 = 原始值 / scale（如 Bt scale=10：deci-°C / 10 = °C）。
     pub scale: i64,
 }
 
@@ -84,6 +85,7 @@ pub enum TruncateReason {
 pub struct TimelinePoint {
     pub seq: u64,
     pub t: i64,
+    /// 未缩放原始值（如温度 deci-°C）；标准单位值 = v / 所属 curve 的 value_divisor。
     pub v: Option<i64>,
     pub s: Option<String>,
 }
@@ -123,7 +125,15 @@ pub struct TimelineCurve {
     pub unit: String,
     #[serde(rename = "kind")]
     pub kind: CurveKind,
+    /// 除数 divisor：标准单位值 = 原始值 / scale（如 battery_temperature scale=10，
+    /// 原始 deci-°C / 10 = °C）；TimelinePoint.v 为未缩放原始值。
+    /// 注意与 lanes[].value_scale（乘数）方向相反：value_scale = 1 / scale。
+    /// 兼容保留；新消费方请读自解释字段 value_divisor / value_unit。
     pub scale: i64,
+    /// UI-4 加性自解释字段：与 scale 同值（除数）。标准单位值 = 原始值 / value_divisor。
+    pub value_divisor: i64,
+    /// UI-4 加性自解释字段：应用 value_divisor 后的标准单位（与 unit 同值，如 "°C"）。
+    pub value_unit: String,
     pub available: bool,
     pub total_points: u64,
     pub embedded_points: u64,
@@ -465,6 +475,8 @@ fn build_full_curves(events: &[&Event]) -> Vec<TimelineCurve> {
             unit: spec.unit.to_string(),
             kind: spec.kind,
             scale: spec.scale,
+            value_divisor: spec.scale,
+            value_unit: spec.unit.to_string(),
             available: false,
             total_points: 0,
             embedded_points: 0,
@@ -711,6 +723,8 @@ fn lane_specs() -> Vec<LaneSpec2> {
             default38: true,
             custom: Some("kernelOnly"),
         },
+        // UI-6: Ewl 口径含起始快照与 mRecordAllHistory 门控流，存在未闭合拉长区间，
+        // 与 +w/-w Partial wakelock（userspace_wl）未对账；默认关闭，仅作手动参考泳道。
         LaneSpec2 {
             id: "wl_in",
             label: "Userspace wakelock (all)",
@@ -719,7 +733,7 @@ fn lane_specs() -> Vec<LaneSpec2> {
             metric: "Wakelock_in",
             color: None,
             color_mode: Some("palette"),
-            default_vis: true,
+            default_vis: false,
             hidden: false,
             app_specific: true,
             extra: false,
@@ -1787,11 +1801,11 @@ fn lane_specs() -> Vec<LaneSpec2> {
         },
     ];
     // default_vis for BH slots that are not in the 38 but are visible by default.
+    // UI-6: wl_in（Ewl 口径）不在强制默认开启之列，保持 default_vis=false。
     for s in &mut v {
         if matches!(
             s.id,
-            "wl_in"
-                | "kernel_ws"
+            "kernel_ws"
                 | "significant_motion"
                 | "phone_call"
                 | "wifi_full_lock"
@@ -2053,6 +2067,8 @@ fn curve_with_point_cap(full: &TimelineCurve, cap: usize) -> TimelineCurve {
         unit: full.unit.clone(),
         kind: full.kind,
         scale: full.scale,
+        value_divisor: full.value_divisor,
+        value_unit: full.value_unit.clone(),
         available: full.available,
         total_points: full.total_points,
         embedded_points,
@@ -3922,7 +3938,7 @@ fn build_system_tables(
         title: "Aggregated Checkin Stats".to_string(),
         group: "system".to_string(),
         available: !agg_rows.is_empty(),
-        note: "Aggregated Checkin Stats（canonical records 原值；0 值默认隐藏）".to_string(),
+        note: "Aggregated Checkin Stats（canonical records 原值；0 值默认隐藏）。口径注记：battery.discharge 的 screen_on_pct/screen_off_pct 为整数百分比，短窗口受整数舍入影响大，与 Summary 按库仑计 mAh 折算的速率口径不同；battery.time.screen_off_uptime_msec 是灭屏期间 CPU 清醒时长，灭屏总时长看同记录 screen_off_realtime_msec。".to_string(),
         headers: vec!["Metric".to_string(), "Value".to_string()],
         rows: agg_rows,
         zero: agg_zero,
@@ -4891,10 +4907,12 @@ BHTL.buildStringMapping = function (metric, values) {
   }
   return { mapping: index, labels: base };
 };
+// UI-4: 简洁摄氏度文本（图例范围用）；悬停/overlay 仍由 valueFormatter 追加 °F，格式不变。
+BHTL.tempCelsiusText = function (v) { return Number(v).toFixed(1) + ' °C'; };
 BHTL.valueFormatter = function (metric, v, shortForm, optLabels) {
   if (metric === 'Temperature') {
     var n = Number(v);
-    return n.toFixed(1) + ' °C (' + (n * 9 / 5 + 32).toFixed(1) + ' °F)';
+    return BHTL.tempCelsiusText(n) + ' (' + (n * 9 / 5 + 32).toFixed(1) + ' °F)';
   }
   if (metric === 'Coulomb charge') return String(v) + ' mAh';
   if (typeof v === 'number' && (optLabels || BHTL.EXPECTED_STRINGS[metric])) {
@@ -5291,7 +5309,13 @@ BHTL.laneLegendFor = function (lane) {
     var vals = lane.items.map(function (x) { return Number(x.v); }).filter(isFinite);
     if (vals.length) {
       var mnV = Math.min.apply(null, vals), mxV = Math.max.apply(null, vals);
-      items.push({ color: BHTL.itemColor(lane, { v: (mnV + mxV) / 2 }), label: '数值色条 · 范围 ' + mnV + ' – ' + mxV });
+      // UI-4: items.v 为原始值，图例范围与色带/overlay 同口径乘 value_scale。
+      // 温度用简洁摄氏度 tempCelsiusText（不拖 °F 括号），其余走公共 itemValueText 带 value_unit；
+      // 悬停/overlay 的 °C/°F 格式不受影响，不另写舍入规则。
+      var sc = lane.value_scale || 1;
+      var isTemp = lane.id === 'temperature' || lane.label === 'Temperature';
+      var rangeText = function (v) { return isTemp ? BHTL.tempCelsiusText(v) : itemValueText(lane, v); };
+      items.push({ color: BHTL.itemColor(lane, { v: (mnV + mxV) / 2 }), label: '数值色条 · 范围 ' + rangeText(mnV * sc) + ' – ' + rangeText(mxV * sc) });
     } else items.push({ color: lane.color || '#64748b', label: '数值色条' });
   } else if (lane.kind === 'ticks' && lane.color_mode !== 'palette') {
     items.push({ color: lane.color || '#334155', label: '事件刻度（每个刻度代表一次事件）' });
@@ -7327,6 +7351,37 @@ mod tests {
     }
 
     #[test]
+    fn wl_in_default_off_but_usable_and_userspace_wl_default_on() {
+        // UI-6 反例：wl_in（Ewl 口径）默认不勾选，也不在强制默认开启列表里。
+        let specs = lane_specs();
+        let wl_in = specs.iter().find(|s| s.id == "wl_in").unwrap();
+        assert!(!wl_in.default_vis);
+        assert!(!wl_in.hidden);
+        assert_eq!(wl_in.metric, "Wakelock_in");
+        // UI-6 正例：原版可靠泳道 userspace_wl 仍默认开启。
+        let usl = specs.iter().find(|s| s.id == "userspace_wl").unwrap();
+        assert!(usl.default_vis);
+        assert_eq!(usl.metric, "Partial wakelock");
+
+        // 显式勾选可用：lane 定义与数据构建保留，available 但 default_visible=false。
+        let mut ctx = TimelineContext::default();
+        ctx.source_events = vec![
+            se("Wakelock_in", "service", 20, 120, "wl_a"),
+            se("Partial wakelock", "service", 30, 90, "wl_b"),
+        ];
+        let v = build_history_timeline_view_with_context(&[header()], "src", 35, &ctx);
+        let lane = v.lanes.iter().find(|l| l.id == "wl_in").unwrap();
+        assert!(lane.available);
+        assert!(!lane.default_visible);
+        assert_eq!(lane.items.len(), 1);
+        assert_eq!(lane.items[0].label, "wl_a");
+        assert_eq!((lane.items[0].s, lane.items[0].e), (20, 120));
+        let usl_lane = v.lanes.iter().find(|l| l.id == "userspace_wl").unwrap();
+        assert!(usl_lane.available && usl_lane.default_visible);
+        assert_eq!(usl_lane.items.len(), 1);
+    }
+
+    #[test]
     fn cpu_union_and_kernel_only_difference() {
         let mut ctx = TimelineContext::default();
         ctx.source_events = vec![
@@ -7957,6 +8012,40 @@ mod tests {
     }
 
     #[test]
+    fn agg_checkin_note_documents_rate_and_screen_off_scope() {
+        use bh_record::RecordValue::Int;
+        let mut ctx = TimelineContext::default();
+        ctx.raw_records = vec![
+            raw_rec(
+                "battery.discharge",
+                0,
+                &[("screen_on_pct", Int(0)), ("screen_off_pct", Int(27))],
+            ),
+            raw_rec(
+                "battery.time",
+                0,
+                &[
+                    ("screen_off_realtime_msec", Int(78_514_454)),
+                    ("screen_off_uptime_msec", Int(2_849_290)),
+                ],
+            ),
+        ];
+        let view = build_history_timeline_view_with_context(&[header()], "src", 35, &ctx);
+        let groups = build_stat_groups(&view.raw_records);
+        let tables = build_system_tables(&view, &groups, &[]);
+        let agg = tables.iter().find(|t| t.id == "agg-checkin").unwrap();
+        assert!(agg.note.contains("整数百分比"), "note={}", agg.note);
+        assert!(agg.note.contains("screen_off_realtime_msec"));
+        assert!(agg.note.contains("CPU 清醒时长"));
+        // 原有行数值不变：battery.time 行仍含两个原始字段值（未被口径注记改写）。
+        let bt = agg.rows.iter().find(|r| r[0] == "battery.time").unwrap();
+        assert!(bt[1].contains("78514454"), "row={}", bt[1]);
+        assert!(bt[1].contains("2849290"), "row={}", bt[1]);
+        let bd = agg.rows.iter().find(|r| r[0] == "battery.discharge").unwrap();
+        assert!(bd[1].contains("\"screen_on_pct\""));
+    }
+
+    #[test]
     fn table_analytics_reason_code_table_and_job_path() {
         assert_eq!(
             job_name_from_pair_path("app.job_pair[com.example/.JobA]"),
@@ -8140,6 +8229,109 @@ mod tests {
         assert!(TIMELINE_JS.contains("{ passive: false }"));
         assert!(TIMELINE_JS.contains("ev.ctrlKey ? 0.0022 : 0.0009"));
         assert!(!TIMELINE_JS.contains("(ev.deltaY || 0) > 0 ? 1 / 1.25 : 1.25"));
+    }
+
+    #[test]
+    fn legend_value_range_uses_scaled_item_value_text() {
+        // UI-4: 图例范围乘 value_scale；温度用简洁 tempCelsiusText，其余走公共 itemValueText。
+        assert!(TIMELINE_JS.contains(
+            "BHTL.tempCelsiusText = function (v) { return Number(v).toFixed(1) + ' °C'; };"
+        ));
+        assert!(TIMELINE_JS.contains(
+            "var rangeText = function (v) { return isTemp ? BHTL.tempCelsiusText(v) : itemValueText(lane, v); };"
+        ));
+        assert!(TIMELINE_JS.contains(
+            "label: '数值色条 · 范围 ' + rangeText(mnV * sc) + ' – ' + rangeText(mxV * sc)"
+        ));
+        assert!(TIMELINE_JS.contains("var sc = lane.value_scale || 1;"));
+        // 悬停/overlay 的 °C/°F 格式保留（valueFormatter 仍追加 °F）。
+        assert!(TIMELINE_JS.contains(
+            "return BHTL.tempCelsiusText(n) + ' (' + (n * 9 / 5 + 32).toFixed(1) + ' °F)';"
+        ));
+        // 旧原始值拼接已移除。
+        assert!(!TIMELINE_JS.contains("label: '数值色条 · 范围 ' + mnV + ' – ' + mxV"));
+    }
+
+    #[test]
+    fn legend_value_range_node_runtime_check() {
+        // UI-4 自动化实测：经 module.exports=BHTL 接缝在 node 里跑 TIMELINE_JS；
+        // node 不可用时跳过（字符串断言测试仍兜底）。
+        match std::process::Command::new("node").arg("--version").output() {
+            Ok(o) if o.status.success() => {}
+            _ => {
+                eprintln!("node unavailable; skipping legend runtime check");
+                return;
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("bh_tl_legend_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tl_path = dir.join("tl_script.js");
+        let harness_path = dir.join("legend_check.js");
+        std::fs::write(&tl_path, TIMELINE_JS).unwrap();
+        let harness = r#"
+const BHTL = require(process.argv[2]);
+function rangeLabel(lane) { return BHTL.laneLegendFor(lane).items[0].label; }
+const tempValueLane = { id: 'temp_value_probe', label: 'Temperature', kind: 'value', metric_names: ['Temperature'], value_scale: 0.1, value_unit: '°C', items: [{ v: 283 }, { v: 342 }, { v: 410 }] };
+const t = rangeLabel(tempValueLane);
+if (!t.includes('28.3 °C') || !t.includes('41.0 °C') || /283|410/.test(t) || t.includes('°F')) { console.error('FAIL temperature: ' + t); process.exit(1); }
+const hover = BHTL.valueFormatter('Temperature', 28.3, false);
+if (hover !== '28.3 °C (82.9 °F)') { console.error('FAIL hover °C/°F changed: ' + hover); process.exit(1); }
+const tempLane = { id: 'temperature', label: 'Temperature', kind: 'value', metric_names: ['Temperature'], value_scale: 0.1, value_unit: '°C', items: [{ v: 283 }, { v: 410 }] };
+const stops = BHTL.laneLegendFor(tempLane).items.map(function (x) { return x.label; }).join(' | ');
+if (!stops.includes('20.0 °C') || !stops.includes('100.0 °C')) { console.error('FAIL TEMP_STOPS: ' + stops); process.exit(1); }
+const coulombLane = { id: 'coulomb', label: 'Coulomb charge', kind: 'value', int_linear: true, metric_names: ['Coulomb charge'], value_scale: 1, value_unit: 'mAh', items: [{ v: 1234 }, { v: 5678 }] };
+const c = rangeLabel(coulombLane);
+if (!c.includes('1234 mAh') || !c.includes('5678 mAh')) { console.error('FAIL coulomb: ' + c); process.exit(1); }
+const voltLane = { id: 'voltage_row', label: 'Voltage', kind: 'value', metric_names: ['Voltage'], value_scale: 1, value_unit: 'mV', items: [{ v: 3700 }, { v: 4200 }] };
+const v = rangeLabel(voltLane);
+if (!v.includes('3700 mV') || !v.includes('4200 mV')) { console.error('FAIL voltage: ' + v); process.exit(1); }
+console.log('LEGEND_OK ' + t);
+"#;
+        std::fs::write(&harness_path, harness).unwrap();
+        let out = std::process::Command::new("node")
+            .arg(&harness_path)
+            .arg(&tl_path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "node legend check failed:\n{stdout}\n{stderr}"
+        );
+        assert!(stdout.contains("LEGEND_OK"), "unexpected stdout: {stdout}");
+        assert!(
+            stdout.contains("28.3 °C"),
+            "scaled temperature range missing: {stdout}"
+        );
+    }
+
+    #[test]
+    fn curve_value_divisor_and_unit_serialize_consistent() {
+        // UI-4: value_divisor/value_unit 为加性自解释字段，与兼容字段 scale/unit 同值；
+        // scale 是除数（标准单位值 = 原始值 / scale），点值 v 保持未缩放原始值。
+        let v = build(vec![ev(1, vec![tok("Bt", "d", None, Some(283))])]);
+        assert_eq!(v.curves.len(), CURVE_SPECS.len());
+        for c in &v.curves {
+            assert_eq!(c.value_divisor, c.scale, "value_divisor 必须等于兼容字段 scale");
+            assert_eq!(c.value_unit, c.unit, "value_unit 必须等于兼容字段 unit");
+        }
+        let bt = v
+            .curves
+            .iter()
+            .find(|c| c.name == "battery_temperature")
+            .unwrap();
+        assert_eq!(bt.scale, 10);
+        assert_eq!(bt.value_divisor, 10);
+        assert_eq!(bt.value_unit, "°C");
+        assert!(bt.available);
+        // 点值 v 为未缩放原始 deci-°C（283），不被 value_divisor 提前除成 28.3。
+        assert_eq!(bt.points.first().unwrap().v, Some(283));
+        let json = serde_json::to_string(&v.curves).unwrap();
+        assert!(json.contains("\"value_divisor\":10"));
+        assert!(json.contains("\"value_unit\":\"°C\""));
+        assert!(json.contains("\"scale\":10"));
     }
 
     #[test]

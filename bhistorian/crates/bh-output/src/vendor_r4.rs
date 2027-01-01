@@ -16,7 +16,9 @@ use crate::format_value::{
     vendor_metric_zh, vendor_state_text, TimeFormatter,
 };
 use crate::report::html_escape;
-use crate::svg_charts::{line_chart_svg, state_lanes_svg, LineSeries, StateSpan};
+use crate::svg_charts::{
+    line_chart_svg, line_chart_svg_opts, state_lanes_svg, LineChartOpts, LineSeries, StateSpan,
+};
 
 const VENDOR_R4_JS: &str = r#"
 (function () {
@@ -88,6 +90,34 @@ fn clock_tag(c: VendorClock) -> &'static str {
     }
 }
 
+/// 循环次数孤立单点 0 毛刺检测：仅当两端都有正常正邻居时判定（边界点不判，
+/// 避免误判真实清零）。返回 (毛刺处数, 剔除毛刺后的值序列)；原始样本不改。
+fn cycle_glitch_stats(vals: &[f64]) -> (usize, Vec<f64>) {
+    let mut glitch = vec![false; vals.len()];
+    let mut count = 0usize;
+    for i in 1..vals.len().saturating_sub(1) {
+        if vals[i] == 0.0 && vals[i - 1] > 0.0 && vals[i + 1] > 0.0 {
+            glitch[i] = true;
+            count += 1;
+        }
+    }
+    let kept: Vec<f64> = vals
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !glitch[*i])
+        .map(|(_, v)| *v)
+        .collect();
+    (count, kept)
+}
+
+fn fmt_cycle_val(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format_int_grouped(v.round() as i64)
+    } else {
+        format!("{v:.2}")
+    }
+}
+
 pub fn render_vendor_r4(
     v: &VendorIngest,
     report_timezone: Option<&str>,
@@ -127,6 +157,16 @@ pub fn render_vendor_r4(
                 format!("时长类（ms）· {}", family_of(&s.metric_name)),
             )
         } else {
+            let seg_match = |keys: &[&str]| {
+                keys.iter()
+                    .any(|k| m_lower == *k || m_lower.ends_with(&format!(".{k}")))
+            };
+            let is_cycle = seg_match(&["cycle", "bms_cycle_count"]);
+            let is_fcc = seg_match(&["fcc"]);
+            let is_soh = seg_match(&["soh"]);
+            let is_soc = seg_match(&[
+                "soc", "uisoc", "capacity", "ui_soc", "rsoc", "raw_soc", "mapped_soc",
+            ]);
             let kind = if unit_label == "mAh" {
                 if m_lower == "rm" || m_lower.ends_with(".rm") {
                     "rm"
@@ -153,6 +193,29 @@ pub fn render_vendor_r4(
                 "mah" => "电量（mAh）".to_string(),
                 _ if !unit_label.is_empty() => format!("物理量（{unit_label}）"),
                 _ => "数值".to_string(),
+            };
+            // 精确尾段优先：循环次数 / BMS 满充 FCC / SOH / SOC 各自独立分组，
+            // 避免循环次数落进「物理量（次）」、SOC 与 SOH 混称「电量/健康百分比」。
+            let (kind, label) = if is_cycle {
+                let t = if unit_label.is_empty() {
+                    "电池循环次数（BMS）".to_string()
+                } else {
+                    format!("电池循环次数（BMS）（{unit_label}）")
+                };
+                ("cycle", t)
+            } else if is_fcc {
+                let t = if unit_label.is_empty() {
+                    "BMS 满充容量".to_string()
+                } else {
+                    format!("BMS 满充容量（{unit_label}）")
+                };
+                ("fcc", t)
+            } else if unit_label == "%" && is_soh {
+                ("soh", "电池健康度 SOH（%）".to_string())
+            } else if unit_label == "%" && is_soc {
+                ("soc", "剩余电量 SOC（%）".to_string())
+            } else {
+                (kind, label)
             };
             let fam = family_of(&s.metric_name);
             (
@@ -388,6 +451,8 @@ pub fn render_vendor_r4(
             let span_us = (to_us - from_us).max(1);
 
             // 本组样本计数
+            let is_cycle_group = gkey.starts_with("cycle|");
+            let mut cycle_notes: Vec<String> = Vec::new();
             let mut total_in_scope = 0usize;
             let mut series_list: Vec<LineSeries> = Vec::new();
             let mut lanes: Vec<(String, Vec<StateSpan>)> = Vec::new();
@@ -442,6 +507,33 @@ pub fn render_vendor_r4(
                             (sm.t, val)
                         })
                         .collect();
+                    if is_cycle_group {
+                        let wvals: Vec<f64> = pts
+                            .iter()
+                            .filter(|(t, _)| *t >= from_us && *t <= to_us)
+                            .map(|(_, v)| *v)
+                            .collect();
+                        let (gc, kept) = cycle_glitch_stats(&wvals);
+                        if let (Some(&f), Some(&l)) = (kept.first(), kept.last()) {
+                            let mut note = if gc > 0 {
+                                format!(
+                                    "原始数据含异常 0 值回落 {gc} 处（前后相邻计数正常，原值保留未删改，坐标轴下限已钳制为 0） · 首末值：{} → {} 次（首末剔除单点 0 毛刺）",
+                                    fmt_cycle_val(f),
+                                    fmt_cycle_val(l)
+                                )
+                            } else {
+                                format!(
+                                    "首末值：{} → {} 次",
+                                    fmt_cycle_val(f),
+                                    fmt_cycle_val(l)
+                                )
+                            };
+                            if idxs.len() > 1 {
+                                note = format!("{}：{note}", info.metric_zh);
+                            }
+                            cycle_notes.push(note);
+                        }
+                    }
                     let label = if idxs.len() > 1 {
                         format!(
                             "{}（{}）",
@@ -488,6 +580,25 @@ pub fn render_vendor_r4(
                     &tf,
                     500,
                 )
+            } else if is_cycle_group {
+                line_chart_svg_opts(
+                    &format!("vp-{si}-{gkey}"),
+                    &format!("{gtitle} · {label}", label = sc.label),
+                    y_unit,
+                    &series_list,
+                    from_us,
+                    to_us,
+                    &gap_union,
+                    &[],
+                    &tf,
+                    500,
+                    185,
+                    &LineChartOpts {
+                        min_y_floor: Some(0.0),
+                        min_pixel_width: Some(500),
+                        large_font: true,
+                    },
+                )
             } else {
                 line_chart_svg(
                     &format!("vp-{si}-{gkey}"),
@@ -503,14 +614,25 @@ pub fn render_vendor_r4(
                     185,
                 )
             };
+            let svg = if is_cycle_group {
+                format!("<div style=\"overflow-x:auto\">{svg}</div>")
+            } else {
+                svg
+            };
+            let cycle_note = if cycle_notes.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", cycle_notes.join(" · "))
+            };
             let _ = span_us;
 
             h.push_str(&format!(
-                "<div class=\"pv2-card\"><h3>{title}</h3><p class=\"pv2-note\">窗口 {range}（{dur}） · 窗内样本 {cnt} 点 · nature=vendor_reported</p>{svg}</div>",
+                "<div class=\"pv2-card\"><h3>{title}</h3><p class=\"pv2-note\">窗口 {range}（{dur}） · 窗内样本 {cnt} 点 · nature=vendor_reported{cycle_note}</p>{svg}</div>",
                 title = html_escape(&gtitle),
                 range = html_escape(&tf.format_range(from_us, to_us)),
                 dur = html_escape(&format_duration_us(to_us - from_us)),
                 cnt = total_in_scope,
+                cycle_note = html_escape(&cycle_note),
                 svg = svg,
             ));
         }
@@ -546,11 +668,22 @@ pub fn render_vendor_r4(
         } else {
             f64::NAN
         };
-        let min_txt = if vmin.is_finite() {
+        let mut min_txt = if vmin.is_finite() {
             format_converted_display(&info.unit_label, vmin)
         } else {
             "—".to_string()
         };
+        if info.group_key.starts_with("cycle|") {
+            let (gc, kept) = cycle_glitch_stats(&info.converted_vals);
+            if gc > 0 {
+                if let Some(clean_min) = kept.iter().copied().reduce(f64::min) {
+                    min_txt = format!(
+                        "{min_txt}（含毛刺 0，剔除单点毛刺后最低 {}）",
+                        fmt_cycle_val(clean_min)
+                    );
+                }
+            }
+        }
         let max_txt = if vmax.is_finite() {
             format_converted_display(&info.unit_label, vmax)
         } else {
@@ -635,4 +768,135 @@ pub fn render_vendor_r4(
     h.push_str("</div>\n</section>");
     let script_block = format!("<script>{VENDOR_R4_JS}</script>");
     (nav, h, script_block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bh_vendor::{VendorEpoch, VendorSample};
+
+    fn series(metric: &str, unit: &str, vals: &[(i64, i64)]) -> VendorSeries {
+        let t0 = 1_700_000_000_000_000i64;
+        let samples: Vec<VendorSample> = vals
+            .iter()
+            .map(|&(i, v)| VendorSample {
+                t: t0 + i * 60_000_000,
+                value: v,
+            })
+            .collect();
+        VendorSeries {
+            metric_name: metric.to_string(),
+            entity_ref: "hardware:battery".to_string(),
+            unit: unit.to_string(),
+            clock: VendorClock::WallClock,
+            epoch: VendorEpoch::UnixUs,
+            valid_from: samples.first().unwrap().t,
+            valid_to: samples.last().unwrap().t,
+            samples,
+            gaps: vec![],
+            reason_code: "VENDOR_EXTENSION".to_string(),
+        }
+    }
+
+    fn ingest(series: Vec<VendorSeries>) -> VendorIngest {
+        VendorIngest {
+            document: bh_vendor::VendorExtension {
+                format: bh_vendor::VENDOR_EXTENSION_SCHEMA_VERSION.to_string(),
+                schema_fingerprint: "test".to_string(),
+                vendor_id: "xiaomi".to_string(),
+                adapter_version: "1".to_string(),
+                provenance: bh_vendor::VendorProvenance {
+                    source_form: bh_vendor::SourceForm::SidecarFile,
+                    sample_origin: "synthetic".to_string(),
+                    collected_at: "2026-01-01T00:00:00Z".to_string(),
+                    section_name: None,
+                },
+                nature: bh_vendor::VendorNature::VendorReported,
+                calibrated: false,
+                series,
+            },
+            source_id: "test".to_string(),
+        }
+    }
+
+    fn html(v: &VendorIngest) -> String {
+        let (_, h, _) = render_vendor_r4(v, Some("Asia/Shanghai"), &[]);
+        h
+    }
+
+    fn assert_no_negative_y_ticks(h: &str) {
+        let mut rest = h;
+        while let Some(p) = rest.find("<text ") {
+            rest = &rest[p + 6..];
+            let end = rest.find('>').unwrap();
+            let attrs = &rest[..end];
+            rest = &rest[end + 1..];
+            let close = rest.find("</text>").unwrap();
+            let content = &rest[..close];
+            rest = &rest[close + 7..];
+            if attrs.contains("text-anchor=\"end\"") {
+                assert!(
+                    !content.trim_start().starts_with('-'),
+                    "negative axis tick: {content}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cycle_glitch_annotated_with_first_last_and_nonnegative_axis() {
+        let v = ingest(vec![series(
+            "mca.csv.bms_cycle_count",
+            "count",
+            &[(0, 3), (1, 4), (2, 5), (3, 0), (4, 6), (5, 7)],
+        )]);
+        let h = html(&v);
+        assert!(!h.contains("物理量（次）"), "cycle must not fall into 物理量");
+        assert!(h.contains("电池循环次数（BMS）"));
+        assert!(h.contains("异常 0 值回落 1 处"));
+        assert!(h.contains("原值保留未删改"));
+        assert!(h.contains("首末值：3 → 7 次"));
+        assert!(h.contains("首末剔除单点 0 毛刺"));
+        assert!(h.contains("含毛刺 0"), "stats min must flag glitch 0");
+        assert!(h.contains("剔除单点毛刺后最低 3"));
+        assert_no_negative_y_ticks(&h);
+        assert!(h.contains("min-width:500px"));
+    }
+
+    #[test]
+    fn clean_cycle_has_first_last_without_glitch_warning() {
+        let v = ingest(vec![series(
+            "mca.csv.bms_cycle_count",
+            "count",
+            &[(0, 27), (1, 28), (2, 30)],
+        )]);
+        let h = html(&v);
+        assert!(h.contains("电池循环次数（BMS）"));
+        assert!(h.contains("首末值：27 → 30 次"));
+        assert!(!h.contains("异常 0 值"), "no false glitch warning");
+        assert!(!h.contains("含毛刺 0"));
+        assert_no_negative_y_ticks(&h);
+    }
+
+    #[test]
+    fn fcc_soh_soc_split_into_distinct_cards() {
+        let v = ingest(vec![
+            series("mca.csv.fcc", "mAh", &[(0, 4300), (1, 4350)]),
+            series("mca.csv.soh", "percent", &[(0, 92), (1, 91)]),
+            series("mca.csv.uisoc", "percent", &[(0, 80), (1, 75)]),
+        ]);
+        let h = html(&v);
+        assert!(h.contains("BMS 满充容量（mAh）"));
+        assert!(h.contains("电池健康度 SOH（%）"));
+        assert!(h.contains("剩余电量 SOC（%）"));
+        assert!(!h.contains("电量/健康百分比（%）"), "no mixed pct title");
+        for card in h.split("<div class=\"pv2-card\">").skip(1) {
+            if card.contains("电池健康度 SOH（%）") {
+                assert!(!card.contains("剩余电量 SOC（%）"), "SOH/SOC same card");
+            }
+            if card.contains("剩余电量 SOC（%）") {
+                assert!(!card.contains("电池健康度 SOH（%）"), "SOC/SOH same card");
+            }
+        }
+    }
 }

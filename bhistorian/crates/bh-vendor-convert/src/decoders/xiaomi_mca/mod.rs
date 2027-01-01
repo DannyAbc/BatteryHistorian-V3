@@ -298,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn fixture_directory_and_tar_probe_matched_and_decode_35_series() {
+    fn fixture_directory_and_tar_probe_matched_and_decode_36_series() {
         let dir = load_input(&fixture_dir()).unwrap();
         let tar = tar_bundle(&tar_bytes(None, &[]));
         assert_eq!(dir.kind, InputKind::Directory);
@@ -316,9 +316,9 @@ mod tests {
             let mut names: Vec<&str> = ir.with_samples().map(|s| s.metric_name.as_str()).collect();
             names.sort_unstable();
             assert_eq!(names, expected_names());
-            assert_eq!(ir.series.len(), 35, "不应有空的候选 series");
+            assert_eq!(ir.series.len(), 36, "不应有空的候选 series");
             let total: usize = ir.with_samples().map(|s| s.samples.len()).sum();
-            assert_eq!(total, 150);
+            assert_eq!(total, 156);
         }
     }
 
@@ -485,6 +485,8 @@ mod tests {
             files: vec![unrelated],
             total_bytes: 12,
             sha256: "0".repeat(64),
+            budget: crate::input::LoadBudget::default(),
+            truncated: Vec::new(),
         };
         assert_eq!(XiaomiMca.probe(&bundle).status, FamilyStatus::Absent);
         assert!(crate::registry::probe_all(&bundle).is_empty());
@@ -514,7 +516,7 @@ mod tests {
             .decode(&tar_bundle(&tar_bytes(None, &[])), Some(&zone()))
             .unwrap();
         let ir = XiaomiMca.decode(&tar, Some(&zone())).unwrap();
-        assert_eq!(ir.series.len(), 35, "多文件不得产生重名 series");
+        assert_eq!(ir.series.len(), 36, "多文件不得产生重名 series");
         let skips = |b: &IrBundle| {
             b.not_emitted
                 .iter()
@@ -524,7 +526,7 @@ mod tests {
         assert_eq!(skips(&ir), skips(&single), "静态不发射清单每个来源只记一次");
 
         let doc = assemble(&ir, &prov()).unwrap().document;
-        assert_eq!(doc.series.len(), 35);
+        assert_eq!(doc.series.len(), 36);
         let volt = doc
             .series
             .iter()

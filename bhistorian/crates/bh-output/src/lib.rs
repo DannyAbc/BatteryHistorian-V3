@@ -91,6 +91,7 @@ pub mod findings;
 pub mod format_value;
 pub mod history_findings;
 pub mod history_findings_view;
+pub mod history_lock_facts;
 pub mod history_timeline;
 pub mod jbc_diagnostics;
 pub mod jbc_diagnostics_view;
@@ -199,10 +200,10 @@ pub use report::{
 };
 pub use report_v2::HtmlV2Extra;
 
-/// 输出错误（复用已登记码，不新增）。
+/// 输出错误（复用 contracts/error-codes.json 登记码）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputError {
-    /// 命令行用法错误（exit 64）。
+    /// 命令行用法错误（USAGE，exit 64）。
     Usage(String),
     InputCorrupt(String),
     InputIo(String),
@@ -215,7 +216,8 @@ pub enum OutputError {
 impl OutputError {
     pub fn code(&self) -> &'static str {
         match self {
-            OutputError::Usage(_) | OutputError::InputCorrupt(_) => "INPUT_CORRUPT",
+            OutputError::Usage(_) => "USAGE",
+            OutputError::InputCorrupt(_) => "INPUT_CORRUPT",
             OutputError::InputIo(_) => "INPUT_IO",
             OutputError::UnsupportedFormat(_) => "UNSUPPORTED_FORMAT",
             OutputError::ResourceLimit(_) => "RESOURCE_LIMIT",
@@ -885,13 +887,20 @@ pub struct NdjsonRecord {
 pub struct ExportManifest {
     #[schemars(schema_with = "export_version_schema")]
     pub schema_version: String,
-    /// 固定 "ndjson"；HTML 静态报告属 M2，未实现。
+    /// 导出格式：ndjson 或 html。
     pub format: String,
     pub record_count: u64,
     /// case 的 manifest 原样 records_sha256。
     pub records_sha256: String,
     pub output_file: String,
-    pub ndjson_sha256: String,
+    /// 自描述字段：`output_file` 指向文件的真实 SHA-256（html 与 ndjson 均填）。
+    /// 加性可选；旧 manifest 无此字段时为 None，消费方应回退 `ndjson_sha256`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_file_sha256: Option<String>,
+    /// 遗留字段（deprecated）：仅 ndjson 导出填真实 ndjson 哈希；html 导出为 null
+    /// （不再把 HTML 哈希塞入此字段）。新消费方请用 `output_file_sha256`。
+    #[serde(default)]
+    pub ndjson_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tables_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -944,17 +953,19 @@ pub fn export_ndjson(case: &Path, out_dir: &Path) -> Result<ExportManifest, Outp
             reader.records().len()
         )));
     }
+    let ndjson_sha: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let manifest = ExportManifest {
         schema_version: EXPORT_SCHEMA_VERSION.to_string(),
         format: "ndjson".to_string(),
         record_count: count,
         records_sha256: reader.records_sha256().to_string(),
         output_file: NDJSON_FILE.to_string(),
-        ndjson_sha256: hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
+        output_file_sha256: Some(ndjson_sha.clone()),
+        ndjson_sha256: Some(ndjson_sha),
         tables_file: None,
         tables_sha256: None,
     };
@@ -972,7 +983,15 @@ pub fn export_ndjson(case: &Path, out_dir: &Path) -> Result<ExportManifest, Outp
 pub fn verify_ndjson(out_dir: &Path, manifest: &ExportManifest) -> Result<u64, OutputError> {
     let path = out_dir.join(&manifest.output_file);
     let actual = sha256_file(&path)?;
-    if actual != manifest.ndjson_sha256 {
+    // 优先自描述字段 output_file_sha256；旧 manifest 回退遗留 ndjson_sha256。
+    let expected = manifest
+        .output_file_sha256
+        .as_deref()
+        .or(manifest.ndjson_sha256.as_deref())
+        .ok_or_else(|| {
+            OutputError::InputCorrupt("manifest missing output_file_sha256/ndjson_sha256".to_string())
+        })?;
+    if actual != expected {
         return Err(OutputError::InputCorrupt(
             "ndjson sha256 mismatch".to_string(),
         ));

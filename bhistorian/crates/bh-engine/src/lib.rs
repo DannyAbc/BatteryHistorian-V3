@@ -107,6 +107,111 @@ pub struct AnalysisOutcome {
     pub parse: ParseQuality,
 }
 
+/// P2-3：废弃蓝牙控制器字段（gble；batterystats.proto v22+ 弃用，投影窗口 11..21）。
+/// 这 4 个字段在 v22+ 恒无有效值，raw 有意跳过；不应把整体健康状态拉成异常。
+pub const DEPRECATED_GBLE_FIELDS: [&str; 4] = [
+    "gble.idle_time_msec",
+    "gble.rx_time_msec",
+    "gble.tx_0_time_msec",
+    "gble.power_mah",
+];
+/// P2-3：gble 废弃豁免的版本下限（含；版本依据＝proto deprecated 与投影 gate 22+）。
+pub const GBLE_DEPRECATED_SINCE_VERSION: i64 = 22;
+
+/// P2-3：字段级版本豁免判定——仅对登记废弃 key 且满足版本条件返回豁免原因；
+/// 其他字段/版本一律 None（不吞真实核心异常）。
+pub fn deprecated_field_exemption_reason(
+    field: &str,
+    report_version: Option<i64>,
+) -> Option<&'static str> {
+    if report_version.is_some_and(|v| v >= GBLE_DEPRECATED_SINCE_VERSION)
+        && DEPRECATED_GBLE_FIELDS.contains(&field)
+    {
+        Some("已废弃字段（gble proto v22+ 弃用），不计入整体健康状态")
+    } else {
+        None
+    }
+}
+
+/// P2-3：核心字段状态汇总（排除版本豁免废弃字段后，仅由核心字段决定整体状态）。
+pub struct CoreFieldStatus {
+    /// 核心字段整体状态（any partial → partial；否则 any unsupported → unsupported）。
+    pub core_status: bh_store::CapabilityStatus,
+    /// 参与判定的核心条目数。
+    pub core_count: usize,
+    /// 被豁免废弃字段（field, 原因）；保留单字段说明供明细表标注。
+    pub exempted: Vec<(String, &'static str)>,
+}
+
+/// P2-3：过滤字段状态列表——返回核心状态＋豁免清单（供 KPI/明细表共用）。
+pub fn core_field_status(
+    entries: &[bh_store::CapabilityDetailEntryV2],
+    report_version: Option<i64>,
+) -> CoreFieldStatus {
+    let mut exempted = Vec::new();
+    let mut any_partial = false;
+    let mut any_unsupported = false;
+    let mut core_count = 0usize;
+    for e in entries {
+        if let Some(field) = e.field.as_deref() {
+            if let Some(reason) = deprecated_field_exemption_reason(field, report_version) {
+                exempted.push((field.to_string(), reason));
+                continue;
+            }
+        }
+        core_count += 1;
+        match e.layout_status {
+            bh_store::CapabilityStatus::Partial => any_partial = true,
+            bh_store::CapabilityStatus::Unsupported => any_unsupported = true,
+            bh_store::CapabilityStatus::Complete => {}
+        }
+    }
+    let core_status = if any_partial {
+        bh_store::CapabilityStatus::Partial
+    } else if any_unsupported {
+        bh_store::CapabilityStatus::Unsupported
+    } else {
+        bh_store::CapabilityStatus::Complete
+    };
+    CoreFieldStatus {
+        core_status,
+        core_count,
+        exempted,
+    }
+}
+
+/// P2-3：投影 parse 的废弃字段豁免——仅当 Partial 的唯一来源是 v22+ 废弃 gble
+/// 的有意跳过（无 package 错误、无映射冲突、无其他/未归因跳过）时回升 Complete；
+/// 任一其他降级来源存在则保持 Partial（不放宽真实核心异常）。
+pub fn projection_parse_with_deprecated_exemption(outcome: &ExtractOutcome) -> ParseQuality {
+    projection_parse_exempted(
+        outcome.parse,
+        &outcome.stats,
+        outcome.package_errors.is_empty(),
+        !outcome.entity_mapping.has_conflicts(),
+    )
+}
+
+fn projection_parse_exempted(
+    parse: ParseQuality,
+    stats: &bh_checkin::CheckinStats,
+    no_package_errors: bool,
+    no_mapping_conflicts: bool,
+) -> ParseQuality {
+    if parse != ParseQuality::Partial || !no_package_errors || !no_mapping_conflicts {
+        return parse;
+    }
+    let gble_exempt = stats
+        .report_version
+        .is_some_and(|v| v >= GBLE_DEPRECATED_SINCE_VERSION);
+    let gble_skipped = stats.per_type.get("gble").map(|s| s.skipped).unwrap_or(0);
+    if gble_exempt && gble_skipped > 0 && stats.skipped == gble_skipped {
+        ParseQuality::Complete
+    } else {
+        parse
+    }
+}
+
 /// 最小分析链：打开输入 → annotation 记录 + checkin 语义投影 → case 构建/封存。
 ///
 /// R2-02 真实纵向链：保留 container.metadata / device.metadata 两条 annotation，
@@ -230,7 +335,7 @@ fn analyze_inner(
                     "checkin projection source_id mismatch with container source_id".to_string(),
                 )));
             }
-            checkin_projection = Some(outcome.parse);
+            checkin_projection = Some(projection_parse_with_deprecated_exemption(&outcome));
             persisted_job_pairs = job_pairs_document(input, &outcome)?;
             capability_observations = Some(
                 bh_checkin::projection_coverage(&outcome.raw, &outcome.envelope.records)
@@ -985,5 +1090,93 @@ x\n";
             s.rule_id == "A-KWL-LONG" && s.detail == "metric system.kernel_wakelock absent"
         }));
         std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn deprecated_bluetooth_fields_exempted_from_core_status() {
+        let mk =
+            |field: &str, status: bh_store::CapabilityStatus| bh_store::CapabilityDetailEntryV2 {
+                name: "checkin.records".into(),
+                layout_status: status,
+                report_version: Some(36),
+                compat_profile: bh_store::CompatProfile::AospCurrent,
+                field: Some(field.into()),
+                reason_code: None,
+                evidence: bh_store::CapabilityEvidence::Unverified,
+                projection: None,
+            };
+        let mut entries: Vec<_> = DEPRECATED_GBLE_FIELDS
+            .iter()
+            .map(|f| mk(f, bh_store::CapabilityStatus::Unsupported))
+            .collect();
+        entries.push(mk("bt", bh_store::CapabilityStatus::Complete));
+        // 反例修复：仅 4 个废弃蓝牙字段异常 → 整体不再异常。
+        let core = core_field_status(&entries, Some(36));
+        assert_eq!(core.core_status, bh_store::CapabilityStatus::Complete);
+        assert_eq!(core.exempted.len(), 4);
+        assert_eq!(core.core_count, 1);
+        // 正例：任一核心字段异常 → 整体仍异常且核心计数正确。
+        entries.push(mk("bt.some_field", bh_store::CapabilityStatus::Unsupported));
+        let core2 = core_field_status(&entries, Some(36));
+        assert_eq!(core2.core_status, bh_store::CapabilityStatus::Unsupported);
+        assert_eq!(core2.core_count, 2);
+        // 版本条件：v21 不豁免（废弃自 v22 起）。
+        let core3 = core_field_status(&entries, Some(21));
+        assert_eq!(core3.core_status, bh_store::CapabilityStatus::Unsupported);
+        assert!(core3.exempted.is_empty());
+    }
+
+    #[test]
+    fn projection_partial_only_from_deprecated_gble_is_exempted() {
+        let mut stats = bh_checkin::CheckinStats::default();
+        stats.report_version = Some(36);
+        stats.skipped = 1;
+        stats.per_type.insert(
+            "gble".into(),
+            bh_checkin::TypeStat {
+                lines: 1,
+                records: 0,
+                skipped: 1,
+            },
+        );
+        assert_eq!(
+            projection_parse_exempted(ParseQuality::Partial, &stats, true, true),
+            ParseQuality::Complete
+        );
+        // 其他类别跳过存在 → 保持 Partial。
+        stats.skipped = 2;
+        stats.per_type.insert(
+            "zzz".into(),
+            bh_checkin::TypeStat {
+                lines: 1,
+                records: 0,
+                skipped: 1,
+            },
+        );
+        assert_eq!(
+            projection_parse_exempted(ParseQuality::Partial, &stats, true, true),
+            ParseQuality::Partial
+        );
+        // package 错误 / 映射冲突 → 保持 Partial。
+        stats.per_type.remove("zzz");
+        stats.skipped = 1;
+        assert_eq!(
+            projection_parse_exempted(ParseQuality::Partial, &stats, false, true),
+            ParseQuality::Partial
+        );
+        assert_eq!(
+            projection_parse_exempted(ParseQuality::Partial, &stats, true, false),
+            ParseQuality::Partial
+        );
+        // v21 不豁免；Complete 不变。
+        stats.report_version = Some(21);
+        assert_eq!(
+            projection_parse_exempted(ParseQuality::Partial, &stats, true, true),
+            ParseQuality::Partial
+        );
+        assert_eq!(
+            projection_parse_exempted(ParseQuality::Complete, &stats, true, true),
+            ParseQuality::Complete
+        );
     }
 }

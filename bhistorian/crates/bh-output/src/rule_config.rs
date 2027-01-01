@@ -41,7 +41,7 @@ impl RuleConfig {
         for (rule, values) in &self.rules {
             match rule_family(rule) {
                 Some(RuleFamily::Findings) if !matches!(rule.as_str(), RULE_B_CHG | RULE_B_DSG) => {
-                    continue
+                    continue;
                 }
                 Some(RuleFamily::Findings | RuleFamily::History) => {}
                 None => return Err(format!("unknown rule {rule}")),
@@ -84,8 +84,22 @@ impl RuleConfig {
                     ("B-SCREEN-OFF-DRAIN", "mild_min_drop_pct") => {
                         out.screen_mild_min_drop = non_negative(*value, rule, key)?
                     }
+                    (RULE_B_CHG, "enabled") => out.chg_enabled = binary_flag(*value, rule, key)?,
+                    (RULE_B_DSG, "enabled") => out.dsg_enabled = binary_flag(*value, rule, key)?,
+                    ("B-SCREEN-OFF-DRAIN", "enabled") => {
+                        out.screen_enabled = binary_flag(*value, rule, key)?
+                    }
+                    ("B-WAKEUP-STORM", "enabled") => {
+                        out.wake_enabled = binary_flag(*value, rule, key)?
+                    }
+                    ("B-KWL-SESSION", "enabled") => {
+                        out.kwl_enabled = binary_flag(*value, rule, key)?
+                    }
                     ("B-KWL-SESSION", "min_hold_msec") => {
                         out.kwl_min_hold = integer(*value, rule, key)?
+                    }
+                    ("B-DOZE-INTRUSION", "enabled") => {
+                        out.doze_enabled = binary_flag(*value, rule, key)?
                     }
                     ("B-DOZE-INTRUSION", "min_intrusion_hold_msec") => {
                         out.doze_min_hold = integer(*value, rule, key)?
@@ -114,6 +128,12 @@ impl RuleConfig {
             }
             for (key, value) in values {
                 match (rule.as_str(), key.as_str()) {
+                    (RULE_A_FG, "enabled") => out.fg_enabled = binary_flag(*value, rule, key)?,
+                    (RULE_A_KWL, "enabled") => out.kwl_enabled = binary_flag(*value, rule, key)?,
+                    (RULE_A_DOZE, "enabled") => out.doze_enabled = binary_flag(*value, rule, key)?,
+                    (RULE_B_CHG, "enabled") => out.chg_enabled = binary_flag(*value, rule, key)?,
+                    (RULE_B_DSG, "enabled") => out.dsg_enabled = binary_flag(*value, rule, key)?,
+                    (RULE_B_KWL, "enabled") => out.bkwl_enabled = binary_flag(*value, rule, key)?,
                     (RULE_A_FG, "min_foreground_msec") => {
                         out.fg_min_foreground = integer(*value, rule, key)?
                     }
@@ -173,6 +193,16 @@ fn non_negative(value: f64, rule: &str, key: &str) -> Result<f64, String> {
     }
 }
 
+fn binary_flag(value: f64, rule: &str, key: &str) -> Result<bool, String> {
+    if value == 0.0 {
+        Ok(false)
+    } else if value == 1.0 {
+        Ok(true)
+    } else {
+        Err(format!("{rule}.{key} must be 0 or 1"))
+    }
+}
+
 fn integer(value: f64, rule: &str, key: &str) -> Result<i64, String> {
     if value.is_finite() && value >= 0.0 && value.fract() == 0.0 && value <= i64::MAX as f64 {
         Ok(value as i64)
@@ -183,12 +213,18 @@ fn integer(value: f64, rule: &str, key: &str) -> Result<i64, String> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryRuleConfig {
+    pub chg_enabled: bool,
+    pub dsg_enabled: bool,
+    pub screen_enabled: bool,
+    pub wake_enabled: bool,
     pub screen_min_rate: f64,
     pub screen_min_session: i64,
     pub screen_min_drop: f64,
     pub screen_mild_min_rate: f64,
     pub screen_mild_min_session: i64,
     pub screen_mild_min_drop: f64,
+    pub kwl_enabled: bool,
+    pub doze_enabled: bool,
     pub kwl_min_hold: i64,
     pub doze_min_hold: i64,
     pub wake_min_count: usize,
@@ -204,12 +240,18 @@ pub struct HistoryRuleConfig {
 impl Default for HistoryRuleConfig {
     fn default() -> Self {
         Self {
+            chg_enabled: true,
+            dsg_enabled: true,
+            screen_enabled: true,
+            wake_enabled: true,
             screen_min_rate: SCREEN_OFF_MIN_RATE_PCT_PER_HOUR,
             screen_min_session: SCREEN_OFF_MIN_SESSION_MSEC,
             screen_min_drop: SCREEN_OFF_MIN_DROP_PCT,
             screen_mild_min_rate: SCREEN_OFF_MILD_MIN_RATE_PCT_PER_HOUR,
             screen_mild_min_session: SCREEN_OFF_MILD_MIN_SESSION_MSEC,
             screen_mild_min_drop: SCREEN_OFF_MILD_MIN_DROP_PCT,
+            kwl_enabled: false,
+            doze_enabled: false,
             kwl_min_hold: KWL_SESSION_MIN_HOLD_MSEC,
             doze_min_hold: DOZE_INTRUSION_MIN_HOLD_MSEC,
             wake_min_count: WAKEUP_STORM_MIN_COUNT,
@@ -243,6 +285,12 @@ impl HistoryRuleConfig {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FindingsRuleConfig {
+    pub fg_enabled: bool,
+    pub kwl_enabled: bool,
+    pub doze_enabled: bool,
+    pub chg_enabled: bool,
+    pub dsg_enabled: bool,
+    pub bkwl_enabled: bool,
     pub fg_min_foreground: i64,
     pub kwl_min_wakelock: i64,
     pub doze_min_pct: f64,
@@ -257,6 +305,12 @@ pub struct FindingsRuleConfig {
 impl Default for FindingsRuleConfig {
     fn default() -> Self {
         Self {
+            fg_enabled: true,
+            kwl_enabled: true,
+            doze_enabled: true,
+            chg_enabled: true,
+            dsg_enabled: true,
+            bkwl_enabled: true,
             fg_min_foreground: FG_MIN_FOREGROUND_MSEC,
             kwl_min_wakelock: KWL_MIN_WAKELOCK_MSEC,
             doze_min_pct: DOZE_MIN_PCT,
@@ -296,6 +350,21 @@ mod tests {
         assert_eq!(cfg.wake_min_count, 20);
         assert_eq!(cfg.doze_min_hold, 30_000);
         assert_eq!(cfg.screen_min_rate, 3.0);
+        assert!(!default.kwl_enabled && !default.doze_enabled);
+        assert!(!cfg.kwl_enabled && !cfg.doze_enabled);
+        let enabled = RuleConfig::from_json(
+            r#"{"rules":{"B-KWL-SESSION":{"enabled":1},"B-DOZE-INTRUSION":{"enabled":1}}}"#,
+        )
+        .unwrap()
+        .history()
+        .unwrap();
+        assert!(enabled.kwl_enabled && enabled.doze_enabled);
+        assert!(
+            RuleConfig::from_json(r#"{"rules":{"B-KWL-SESSION":{"enabled":2}}}"#)
+                .unwrap()
+                .history()
+                .is_err()
+        );
     }
 
     #[test]
@@ -308,6 +377,73 @@ mod tests {
         let findings = config.findings().unwrap();
         assert_eq!(findings.dsg_min_rate, 12.5);
         assert_eq!(findings.dsg_min_interval, DSG_MIN_INTERVAL_MSEC);
+    }
+
+    #[test]
+    fn enabled_switches_for_all_b2_rules() {
+        let cfg = RuleConfig::from_json(
+            r#"{"rules":{"B-CHG-ANOMALY":{"enabled":0},"B-DSG-RAPID":{"enabled":0},"B-SCREEN-OFF-DRAIN":{"enabled":0},"B-WAKEUP-STORM":{"enabled":0},"B-KWL-SESSION":{"enabled":1},"B-DOZE-INTRUSION":{"enabled":1}}}"#,
+        )
+        .unwrap()
+        .history()
+        .unwrap();
+        assert!(!cfg.chg_enabled && !cfg.dsg_enabled && !cfg.screen_enabled && !cfg.wake_enabled);
+        assert!(cfg.kwl_enabled && cfg.doze_enabled);
+        let default = RuleConfig::default().history().unwrap();
+        assert!(
+            default.chg_enabled
+                && default.dsg_enabled
+                && default.screen_enabled
+                && default.wake_enabled
+        );
+        assert!(!default.kwl_enabled && !default.doze_enabled);
+        for rule in [
+            "B-CHG-ANOMALY",
+            "B-DSG-RAPID",
+            "B-SCREEN-OFF-DRAIN",
+            "B-WAKEUP-STORM",
+            "B-KWL-SESSION",
+            "B-DOZE-INTRUSION",
+        ] {
+            let text = format!(r#"{{"rules":{{"{rule}":{{"enabled":2}}}}}}"#);
+            assert!(
+                RuleConfig::from_json(&text).unwrap().history().is_err(),
+                "{rule} enabled=2 必须报错"
+            );
+        }
+    }
+
+    #[test]
+    fn findings_enabled_switches() {
+        let cfg = RuleConfig::from_json(
+            r#"{"rules":{"A-FG-OFFSCREEN":{"enabled":0},"A-KWL-LONG":{"enabled":0},"A-DOZE-SHARE":{"enabled":0},"B-CHG-ANOMALY":{"enabled":0},"B-DSG-RAPID":{"enabled":0},"B-KWL-MAX":{"enabled":0}}}"#,
+        )
+        .unwrap()
+        .findings()
+        .unwrap();
+        assert!(
+            !cfg.fg_enabled
+                && !cfg.kwl_enabled
+                && !cfg.doze_enabled
+                && !cfg.chg_enabled
+                && !cfg.dsg_enabled
+                && !cfg.bkwl_enabled
+        );
+        let default = RuleConfig::default().findings().unwrap();
+        assert!(
+            default.fg_enabled
+                && default.kwl_enabled
+                && default.doze_enabled
+                && default.chg_enabled
+                && default.dsg_enabled
+                && default.bkwl_enabled
+        );
+        assert!(
+            RuleConfig::from_json(r#"{"rules":{"A-FG-OFFSCREEN":{"enabled":2}}}"#)
+                .unwrap()
+                .findings()
+                .is_err()
+        );
     }
 
     #[test]

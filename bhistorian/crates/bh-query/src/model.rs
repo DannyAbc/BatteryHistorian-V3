@@ -548,10 +548,10 @@ impl TileCache {
     }
 }
 
-/// 查询错误（复用 contracts/error-codes.json 已登记码，不新增）。
+/// 查询错误（复用 contracts/error-codes.json 登记码）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryError {
-    /// 命令行用法错误（exit 64）。
+    /// 命令行用法错误（USAGE，exit 64）。
     Usage(String),
     /// INPUT_CORRUPT（exit 2）：请求 JSON/语义、记录类型或算术约束。
     InputCorrupt(String),
@@ -566,7 +566,8 @@ pub enum QueryError {
 impl QueryError {
     pub fn code(&self) -> &'static str {
         match self {
-            QueryError::Usage(_) | QueryError::InputCorrupt(_) => "INPUT_CORRUPT",
+            QueryError::Usage(_) => "USAGE",
+            QueryError::InputCorrupt(_) => "INPUT_CORRUPT",
             QueryError::InputIo(_) => "INPUT_IO",
             QueryError::ResourceLimit(_) => "RESOURCE_LIMIT",
             QueryError::Internal(_) => "INTERNAL",

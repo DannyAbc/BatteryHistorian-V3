@@ -117,9 +117,73 @@ pub struct Finding {
     pub evidence_record_ids: Vec<String>,
     /// 登记原因码（DERIVED_COMPUTATION）。
     pub reason_code: String,
-    /// 非数值语义维度（来源、归因范围、严重度等）。
+    /// 非数值语义维度（来源、归因范围等；severity 兼容保留，标准字段见顶层 severity）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<BTreeMap<String, String>>,
+    /// 严重度档位（standard/mild；顶层标准字段，N-3）。由 dimensions["severity"]
+    /// 经 normalize_finding_severity 提升；未分档规则为 None（不瞎填）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+}
+
+/// 规则显式熔断（rules config enabled=0；原则5 独立开关）。
+pub const RULE_DISABLED: &str = "RULE_DISABLED";
+
+/// N-3：把 dimensions["severity"] 提升为顶层标准字段（dimensions 保留向后兼容）。
+/// 已有顶层 severity 不覆盖；未分档规则保持 None。
+pub fn normalize_finding_severity(f: &mut Finding) {
+    if f.severity.is_none() {
+        if let Some(s) = f.dimensions.as_ref().and_then(|d| d.get("severity")) {
+            f.severity = Some(s.clone());
+        }
+    }
+}
+
+/// 严重度档位序（standard > mild > 未分档；取更严口径用）。
+pub(crate) fn severity_rank(s: Option<&str>) -> u8 {
+    match s {
+        Some("standard") => 2,
+        Some("mild") => 1,
+        _ => 0,
+    }
+}
+
+/// finding 当前严重度（顶层优先，dimensions 回退）。
+pub(crate) fn finding_severity(f: &Finding) -> Option<&str> {
+    f.severity.as_deref().or_else(|| {
+        f.dimensions
+            .as_ref()
+            .and_then(|d| d.get("severity"))
+            .map(|s| s.as_str())
+    })
+}
+
+/// 真实锁名（P2-6）：values["name"] 优先；否则从 entity_key 提取
+/// （kernel_wakelock|<name>／package|<pkg>|<uid>|<name>）；段数不足不猜。
+pub(crate) fn lock_name_of(rec: &StandardRecord) -> Option<String> {
+    if let Some(RecordValue::Str(name)) = rec.values.get("name") {
+        if !name.is_empty() {
+            return Some(name.clone());
+        }
+    }
+    let entity = rec.order_key.entity_key.0.as_str();
+    if entity.is_empty() {
+        return None;
+    }
+    if let Some(rest) = entity.strip_prefix("kernel_wakelock|") {
+        return (!rest.is_empty()).then(|| rest.to_string());
+    }
+    if entity.starts_with("package|") {
+        let mut parts = entity.splitn(4, '|');
+        parts.next();
+        parts.next();
+        parts.next();
+        return parts
+            .next()
+            .filter(|name| !name.is_empty())
+            .map(|name| name.to_string());
+    }
+    Some(entity.to_string())
 }
 
 /// 规则跳过（前置不满足；显式登记，不猜值）。
@@ -220,6 +284,11 @@ pub(crate) fn skip(rule_id: &str, reason_code: &str, detail: String) -> SkippedR
     }
 }
 
+/// 原则5：显式熔断（enabled=0）的固定 skip 文案。
+pub(crate) fn rule_disabled_detail(rule: &str) -> String {
+    format!("rule {rule} disabled via rules config (enabled=0)")
+}
+
 /// 规则声明（固定口径；阈值常量登记）。
 fn rule_decls(config: &FindingsRuleConfig) -> Vec<RuleDecl> {
     let mut fg = BTreeMap::new();
@@ -311,9 +380,14 @@ fn derive_step_rule(
     steps: &[&StandardRecord],
     metric: &str,
     rule_id: &str,
+    enabled: bool,
     _findings: &mut Vec<Finding>,
     skipped: &mut Vec<SkippedRule>,
 ) {
+    if !enabled {
+        skipped.push(skip(rule_id, RULE_DISABLED, rule_disabled_detail(rule_id)));
+        return;
+    }
     let detail = if steps.is_empty() {
         format!("metric {metric} absent")
     } else {
@@ -348,11 +422,7 @@ pub(crate) fn cap_findings(findings: &mut Vec<Finding>, max_findings: usize) -> 
         return (matched as u64, matched as u64, false);
     }
     let severity = |f: &Finding| {
-        if f.dimensions
-            .as_ref()
-            .and_then(|d| d.get("severity"))
-            .is_some_and(|s| s == "mild")
-        {
+        if finding_severity(f) == Some("mild") {
             1u8
         } else {
             0u8
@@ -427,7 +497,13 @@ pub fn derive_findings_with_config_and_limit(
         .filter(|v| *v >= 0.0);
 
     // ── A-FG-OFFSCREEN ──
-    if fg.is_empty() {
+    if !config.fg_enabled {
+        skipped.push(skip(
+            RULE_A_FG,
+            RULE_DISABLED,
+            rule_disabled_detail(RULE_A_FG),
+        ));
+    } else if fg.is_empty() {
         skipped.push(skip(
             RULE_A_FG,
             "INSUFFICIENT_SAMPLES",
@@ -481,6 +557,7 @@ pub fn derive_findings_with_config_and_limit(
                                 evidence_record_ids: evidence,
                                 reason_code: "DERIVED_COMPUTATION".to_string(),
                                 dimensions: None,
+                                severity: None,
                             });
                         }
                         Some(_) => {}
@@ -505,7 +582,13 @@ pub fn derive_findings_with_config_and_limit(
     }
 
     // ── A-KWL-LONG ──（只消费单次最长持有；累计 time_msec 不回答单次问题）
-    if kwl.is_empty() {
+    if !config.kwl_enabled {
+        skipped.push(skip(
+            RULE_A_KWL,
+            RULE_DISABLED,
+            rule_disabled_detail(RULE_A_KWL),
+        ));
+    } else if kwl.is_empty() {
         skipped.push(skip(
             RULE_A_KWL,
             "INSUFFICIENT_SAMPLES",
@@ -529,8 +612,18 @@ pub fn derive_findings_with_config_and_limit(
                     if let Some(c) = agg_value(rec, "count") {
                         observed.insert("count".to_string(), c);
                     }
+                    // P2-6：duration_msec＝实际判定的单次最长持锁时长（非窗口总时长）；
+                    // 窗口总时长另存 window_realtime_msec 仅作上下文。
+                    observed.insert(
+                        "duration_msec".to_string(),
+                        agg_value(rec, "max_duration_msec").unwrap(),
+                    );
+                    observed.insert(
+                        "lock_hold_duration_msec".to_string(),
+                        agg_value(rec, "max_duration_msec").unwrap(),
+                    );
                     if let Some(d) = total_realtime {
-                        observed.insert("duration_msec".to_string(), derived_num(d));
+                        observed.insert("window_realtime_msec".to_string(), derived_num(d));
                     }
                     let mut threshold = BTreeMap::new();
                     threshold.insert(
@@ -551,7 +644,9 @@ pub fn derive_findings_with_config_and_limit(
                         threshold,
                         evidence_record_ids: vec![rec.id.to_hex()],
                         reason_code: "DERIVED_COMPUTATION".to_string(),
-                        dimensions: None,
+                        dimensions: lock_name_of(rec)
+                            .map(|name| BTreeMap::from([("lock_name".to_string(), name)])),
+                        severity: None,
                     });
                 }
                 _ => invalid += 1,
@@ -573,73 +668,82 @@ pub fn derive_findings_with_config_and_limit(
     }
 
     // ── A-DOZE-SHARE ──
-    match dc.first() {
-        None => skipped.push(skip(
+    if !config.doze_enabled {
+        skipped.push(skip(
             RULE_A_DOZE,
-            "INSUFFICIENT_SAMPLES",
-            "metric battery.discharge absent".to_string(),
-        )),
-        Some(rec) => {
-            let pct_present = rec.values.contains_key("screen_doze_pct");
-            match num_value(rec, "screen_doze_pct").filter(|v| *v >= 0.0) {
-                None => skipped.push(skip(
-                    RULE_A_DOZE,
-                    if pct_present {
-                        "PARTIAL_DATA"
-                    } else {
-                        "INSUFFICIENT_SAMPLES"
-                    },
-                    "battery.discharge screen_doze_pct absent or invalid".to_string(),
-                )),
-                Some(pct) if pct >= config.doze_min_pct => {
-                    let total_mah = num_value(rec, "total_mah").filter(|v| *v > 0.0);
-                    let light = num_value(rec, "total_mah_light_doze").filter(|v| *v >= 0.0);
-                    let deep = num_value(rec, "total_mah_deep_doze").filter(|v| *v >= 0.0);
-                    let doze_mah = match (light, deep) {
-                        (Some(l), Some(d)) => Some(l + d).filter(|v| v.is_finite()),
-                        _ => None,
-                    };
-                    // light/deep/total 全在 → mAh 占比判定；否则（v27 语义）pct 单独判定。
-                    let fires = match (total_mah, doze_mah) {
-                        (Some(tm), Some(dz)) => dz >= config.doze_min_mah_share * tm,
-                        _ => true,
-                    };
-                    if fires {
-                        let mut observed = BTreeMap::new();
-                        observed.insert(
-                            "screen_doze_pct".to_string(),
-                            agg_value(rec, "screen_doze_pct").unwrap(),
-                        );
-                        if let Some(tm) = agg_value(rec, "total_mah") {
-                            observed.insert("total_mah".to_string(), tm);
+            RULE_DISABLED,
+            rule_disabled_detail(RULE_A_DOZE),
+        ));
+    } else {
+        match dc.first() {
+            None => skipped.push(skip(
+                RULE_A_DOZE,
+                "INSUFFICIENT_SAMPLES",
+                "metric battery.discharge absent".to_string(),
+            )),
+            Some(rec) => {
+                let pct_present = rec.values.contains_key("screen_doze_pct");
+                match num_value(rec, "screen_doze_pct").filter(|v| *v >= 0.0) {
+                    None => skipped.push(skip(
+                        RULE_A_DOZE,
+                        if pct_present {
+                            "PARTIAL_DATA"
+                        } else {
+                            "INSUFFICIENT_SAMPLES"
+                        },
+                        "battery.discharge screen_doze_pct absent or invalid".to_string(),
+                    )),
+                    Some(pct) if pct >= config.doze_min_pct => {
+                        let total_mah = num_value(rec, "total_mah").filter(|v| *v > 0.0);
+                        let light = num_value(rec, "total_mah_light_doze").filter(|v| *v >= 0.0);
+                        let deep = num_value(rec, "total_mah_deep_doze").filter(|v| *v >= 0.0);
+                        let doze_mah = match (light, deep) {
+                            (Some(l), Some(d)) => Some(l + d).filter(|v| v.is_finite()),
+                            _ => None,
+                        };
+                        // light/deep/total 全在 → mAh 占比判定；否则（v27 语义）pct 单独判定。
+                        let fires = match (total_mah, doze_mah) {
+                            (Some(tm), Some(dz)) => dz >= config.doze_min_mah_share * tm,
+                            _ => true,
+                        };
+                        if fires {
+                            let mut observed = BTreeMap::new();
+                            observed.insert(
+                                "screen_doze_pct".to_string(),
+                                agg_value(rec, "screen_doze_pct").unwrap(),
+                            );
+                            if let Some(tm) = agg_value(rec, "total_mah") {
+                                observed.insert("total_mah".to_string(), tm);
+                            }
+                            if let Some(dz) = doze_mah {
+                                observed.insert("doze_mah".to_string(), derived_num(dz));
+                            }
+                            let mut threshold = BTreeMap::new();
+                            threshold.insert(
+                                "min_doze_pct".to_string(),
+                                AggNumber::Float(config.doze_min_pct),
+                            );
+                            threshold.insert(
+                                "min_doze_mah_share".to_string(),
+                                AggNumber::Float(config.doze_min_mah_share),
+                            );
+                            findings.push(Finding {
+                                finding_id: String::new(),
+                                rule_id: RULE_A_DOZE.to_string(),
+                                nature: "derived".to_string(),
+                                entity_key: rec.order_key.entity_key.0.clone(),
+                                metric_name: rec.order_key.metric_name.clone(),
+                                observed,
+                                threshold,
+                                evidence_record_ids: vec![rec.id.to_hex()],
+                                reason_code: "DERIVED_COMPUTATION".to_string(),
+                                dimensions: None,
+                                severity: None,
+                            });
                         }
-                        if let Some(dz) = doze_mah {
-                            observed.insert("doze_mah".to_string(), derived_num(dz));
-                        }
-                        let mut threshold = BTreeMap::new();
-                        threshold.insert(
-                            "min_doze_pct".to_string(),
-                            AggNumber::Float(config.doze_min_pct),
-                        );
-                        threshold.insert(
-                            "min_doze_mah_share".to_string(),
-                            AggNumber::Float(config.doze_min_mah_share),
-                        );
-                        findings.push(Finding {
-                            finding_id: String::new(),
-                            rule_id: RULE_A_DOZE.to_string(),
-                            nature: "derived".to_string(),
-                            entity_key: rec.order_key.entity_key.0.clone(),
-                            metric_name: rec.order_key.metric_name.clone(),
-                            observed,
-                            threshold,
-                            evidence_record_ids: vec![rec.id.to_hex()],
-                            reason_code: "DERIVED_COMPUTATION".to_string(),
-                            dimensions: None,
-                        });
                     }
+                    Some(_) => {}
                 }
-                Some(_) => {}
             }
         }
     }
@@ -653,6 +757,7 @@ pub fn derive_findings_with_config_and_limit(
         &dsd,
         "system.discharge_step",
         RULE_B_DSG,
+        config.dsg_enabled,
         &mut findings,
         &mut skipped,
     );
@@ -660,12 +765,19 @@ pub fn derive_findings_with_config_and_limit(
         &csd,
         "system.charge_step",
         RULE_B_CHG,
+        config.chg_enabled,
         &mut findings,
         &mut skipped,
     );
 
     // ── B-KWL-MAX ──（per-app 单次持有极值；D3 绝对下限；D7 折叠 B-KWL-HELD）
-    if wl.is_empty() {
+    if !config.bkwl_enabled {
+        skipped.push(skip(
+            RULE_B_KWL,
+            RULE_DISABLED,
+            rule_disabled_detail(RULE_B_KWL),
+        ));
+    } else if wl.is_empty() {
         skipped.push(skip(
             RULE_B_KWL,
             "INSUFFICIENT_SAMPLES",
@@ -678,7 +790,7 @@ pub fn derive_findings_with_config_and_limit(
         skipped.push(skip(
             RULE_B_KWL,
             "INSUFFICIENT_SAMPLES",
-            "partial_max_duration_msec absent (version <19)".to_string(),
+            "partial_max_duration_msec missing in input records".to_string(),
         ));
     } else {
         let mut invalid = 0usize;
@@ -693,8 +805,17 @@ pub fn derive_findings_with_config_and_limit(
                     if let Some(c) = agg_value(rec, "partial_current_duration_msec") {
                         observed.insert("partial_current_duration_msec".to_string(), c);
                     }
+                    // P2-6：duration_msec＝实际判定的单次最长 partial 持锁时长（非窗口总时长）。
+                    observed.insert(
+                        "duration_msec".to_string(),
+                        agg_value(rec, "partial_max_duration_msec").unwrap(),
+                    );
+                    observed.insert(
+                        "lock_hold_duration_msec".to_string(),
+                        agg_value(rec, "partial_max_duration_msec").unwrap(),
+                    );
                     if let Some(d) = total_realtime {
-                        observed.insert("duration_msec".to_string(), derived_num(d));
+                        observed.insert("window_realtime_msec".to_string(), derived_num(d));
                     }
                     let mut threshold = BTreeMap::new();
                     threshold.insert(
@@ -727,7 +848,9 @@ pub fn derive_findings_with_config_and_limit(
                         threshold,
                         evidence_record_ids: evidence,
                         reason_code: "DERIVED_COMPUTATION".to_string(),
-                        dimensions: None,
+                        dimensions: lock_name_of(rec)
+                            .map(|name| BTreeMap::from([("lock_name".to_string(), name)])),
+                        severity: None,
                     });
                 }
                 Some(v) if v >= 0.0 => {} // 评估后无信号（含＝阈值，严格 >）
@@ -743,6 +866,9 @@ pub fn derive_findings_with_config_and_limit(
         }
     }
 
+    for f in &mut findings {
+        normalize_finding_severity(f);
+    }
     let (matched_count, emitted_count, truncated) = cap_findings(&mut findings, max_findings);
     skipped.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
 
@@ -818,6 +944,10 @@ pub(crate) fn reader_findings(reader: &CaseReader) -> Result<FindingsReport, Out
             "findings.json record_count does not match manifest".to_string(),
         ));
     }
+    let mut report = report;
+    for f in &mut report.findings {
+        normalize_finding_severity(f);
+    }
     Ok(report)
 }
 
@@ -839,6 +969,9 @@ pub struct FindingSummary {
     pub evidence_record_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<BTreeMap<String, String>>,
+    /// 严重度档位（顶层标准字段，镜像 Finding.severity）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
 }
 
 impl FindingSummary {
@@ -852,6 +985,7 @@ impl FindingSummary {
             observed: f.observed.clone(),
             evidence_record_ids: f.evidence_record_ids.iter().take(3).cloned().collect(),
             dimensions: f.dimensions.clone(),
+            severity: f.severity.clone(),
         }
     }
 }
@@ -1086,7 +1220,15 @@ mod tests {
             kwl[0].threshold["applied_threshold_msec"],
             AggNumber::Int(1_800_000)
         );
-        assert_eq!(kwl[0].observed["duration_msec"], AggNumber::Int(7_200_000));
+        assert_eq!(
+            kwl[0].observed["duration_msec"],
+            AggNumber::Float(4_000_000.0),
+            "duration_msec＝真实单次最长持锁，非窗口总时长"
+        );
+        assert_eq!(
+            kwl[0].observed["window_realtime_msec"],
+            AggNumber::Int(7_200_000)
+        );
         // 无 battery.time → 绝对阈值 1800000；1800001 触发。
         let r2 = derive_findings(&[kwl_rec(2, 1_800_001.0)], "x");
         let kwl2: Vec<&Finding> = r2
@@ -1099,7 +1241,11 @@ mod tests {
             kwl2[0].threshold["applied_threshold_msec"],
             AggNumber::Int(1_800_000)
         );
-        assert!(!kwl2[0].observed.contains_key("duration_msec"));
+        assert_eq!(
+            kwl2[0].observed["duration_msec"],
+            AggNumber::Float(1_800_001.0)
+        );
+        assert!(!kwl2[0].observed.contains_key("window_realtime_msec"));
         // 无 kwl → skip。
         let r3 = derive_findings(&[bt(1000, 0)], "x");
         assert!(r3
@@ -1336,7 +1482,7 @@ mod tests {
 
     #[test]
     fn b_kwl_fires_boundaries_and_sentinel() {
-        // max>阈值触发：Int 保真＋current 上下文（D7 折叠）＋duration（battery.time）。
+        // max>阈值触发：Int 保真＋current 上下文（D7 折叠）＋真实持锁时长＋窗口上下文。
         let records = vec![
             bt(7_200_000, 0),
             wl_rec(2, "package|a|1", i(3_600_001), Some(i(1_800_001))),
@@ -1355,7 +1501,15 @@ mod tests {
             kwl[0].observed["partial_current_duration_msec"],
             AggNumber::Int(1_800_001)
         );
-        assert_eq!(kwl[0].observed["duration_msec"], AggNumber::Int(7_200_000));
+        assert_eq!(kwl[0].observed["duration_msec"], AggNumber::Int(3_600_001));
+        assert_eq!(
+            kwl[0].observed["lock_hold_duration_msec"],
+            AggNumber::Int(3_600_001)
+        );
+        assert_eq!(
+            kwl[0].observed["window_realtime_msec"],
+            AggNumber::Int(7_200_000)
+        );
         assert_eq!(
             kwl[0].threshold["min_single_hold_msec"],
             AggNumber::Int(1_800_000)
@@ -1371,7 +1525,8 @@ mod tests {
         let r = derive_findings(&[wl_rec(2, "package|a|1", i(1_800_001), None)], "x");
         let kwl = rule_findings(&r, RULE_B_KWL);
         assert_eq!(kwl.len(), 1);
-        assert!(!kwl[0].observed.contains_key("duration_msec"));
+        assert_eq!(kwl[0].observed["duration_msec"], AggNumber::Int(1_800_001));
+        assert!(!kwl[0].observed.contains_key("window_realtime_msec"));
         assert!(!kwl[0]
             .observed
             .contains_key("partial_current_duration_msec"));
@@ -1382,7 +1537,7 @@ mod tests {
         assert!(r.skipped.iter().any(|s| s.rule_id == RULE_B_KWL
             && s.reason_code == "PARTIAL_DATA"
             && s.detail.contains('1')));
-        // 字段全缺（v<19）→ INSUFFICIENT_SAMPLES 版本模板。
+        // 字段全缺 → INSUFFICIENT_SAMPLES（缺失原因以输入为准，不猜版本）。
         let r = derive_findings(
             &[rec(
                 2,
@@ -1394,7 +1549,7 @@ mod tests {
         );
         assert!(r.skipped.iter().any(|s| s.rule_id == RULE_B_KWL
             && s.reason_code == "INSUFFICIENT_SAMPLES"
-            && s.detail == "partial_max_duration_msec absent (version <19)"));
+            && s.detail == "partial_max_duration_msec missing in input records"));
         // metric absent → INSUFFICIENT_SAMPLES。
         let r = derive_findings(&[bt(1000, 0)], "x");
         assert!(r.skipped.iter().any(|s| s.rule_id == RULE_B_KWL
@@ -1532,5 +1687,119 @@ mod tests {
             assert_eq!(err.exit_code(), 2, "{tag}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn kwl_lock_name_and_real_hold_duration() {
+        // P2-6 反例修复：duration_msec＝真实锁时长；lock_name 从 entity_key 提取。
+        let records = vec![
+            bt(7_200_000, 0),
+            rec(
+                2,
+                "system.kernel_wakelock",
+                "kernel_wakelock|my_kernel_lock",
+                vec![("max_duration_msec", i(3_900_000)), ("count", i(1))],
+            ),
+            wl_rec(3, "package|com.a|1000|MyLock", i(3_894_700), None),
+        ];
+        let r = derive_findings(&records, "x");
+        let a = rule_findings(&r, RULE_A_KWL);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].observed["duration_msec"], AggNumber::Int(3_900_000));
+        assert_eq!(
+            a[0].observed["lock_hold_duration_msec"],
+            AggNumber::Int(3_900_000)
+        );
+        assert_eq!(
+            a[0].observed["window_realtime_msec"],
+            AggNumber::Int(7_200_000)
+        );
+        assert_eq!(
+            a[0].dimensions.as_ref().unwrap()["lock_name"],
+            "my_kernel_lock"
+        );
+        let b = rule_findings(&r, RULE_B_KWL);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].observed["duration_msec"], AggNumber::Int(3_894_700));
+        assert_eq!(b[0].dimensions.as_ref().unwrap()["lock_name"], "MyLock");
+        // finding_id/entity_key/metric_name 生成格式不变。
+        assert_eq!(b[0].finding_id, "B-KWL-MAX-001");
+        assert_eq!(b[0].entity_key, "package|com.a|1000|MyLock");
+    }
+
+    #[test]
+    fn severity_normalization_and_cap_preference() {
+        let mut f = Finding {
+            finding_id: String::new(),
+            rule_id: RULE_A_KWL.to_string(),
+            nature: "derived".to_string(),
+            entity_key: String::new(),
+            metric_name: String::new(),
+            observed: BTreeMap::new(),
+            threshold: BTreeMap::new(),
+            evidence_record_ids: Vec::new(),
+            reason_code: "DERIVED_COMPUTATION".to_string(),
+            dimensions: Some(BTreeMap::from([(
+                "severity".to_string(),
+                "mild".to_string(),
+            )])),
+            severity: None,
+        };
+        normalize_finding_severity(&mut f);
+        assert_eq!(f.severity.as_deref(), Some("mild"));
+        // 已有顶层值不覆盖。
+        f.severity = Some("standard".to_string());
+        normalize_finding_severity(&mut f);
+        assert_eq!(f.severity.as_deref(), Some("standard"));
+        // cap_findings 优先读顶层 severity（顶层 mild 压后，即使 dimensions=standard）。
+        let mut mild = f.clone();
+        mild.rule_id = "R-MILD".to_string();
+        mild.severity = Some("mild".to_string());
+        let mut standard = f.clone();
+        standard.rule_id = "R-STD".to_string();
+        standard.severity = Some("standard".to_string());
+        standard.dimensions = Some(BTreeMap::from([(
+            "severity".to_string(),
+            "mild".to_string(),
+        )]));
+        let mut findings = vec![mild, standard];
+        let (matched, emitted, truncated) = cap_findings(&mut findings, 1);
+        assert_eq!((matched, emitted, truncated), (2, 1, true));
+        assert_eq!(
+            findings[0].rule_id, "R-STD",
+            "顶层 standard 优先于顶层 mild"
+        );
+    }
+
+    #[test]
+    fn ungraded_rules_keep_severity_none() {
+        let records = vec![bt(7_200_000, 0), kwl_rec(2, 4_000_000.0)];
+        let r = derive_findings(&records, "x");
+        assert!(!r.findings.is_empty());
+        for f in &r.findings {
+            assert_eq!(f.severity, None, "未分档规则不瞎填 severity");
+        }
+    }
+
+    #[test]
+    fn enabled_switch_disables_only_target_rule() {
+        let records = vec![
+            bt(7_200_000, 7_100_000),
+            fg_rec(2, "package|a|1", 3_600_000.0),
+            kwl_rec(3, 4_000_000.0),
+        ];
+        let config = FindingsRuleConfig {
+            fg_enabled: false,
+            ..FindingsRuleConfig::default()
+        };
+        let r = derive_findings_with_config(&records, "x", &config);
+        assert!(rule_findings(&r, RULE_A_FG).is_empty(), "关闭规则不误报");
+        assert!(r.skipped.iter().any(|s| s.rule_id == RULE_A_FG
+            && s.reason_code == RULE_DISABLED
+            && s.detail.contains("enabled=0")));
+        assert_eq!(rule_findings(&r, RULE_A_KWL).len(), 1, "其他规则不受影响");
+        // 默认开启照常命中。
+        let d = derive_findings(&records, "x");
+        assert_eq!(rule_findings(&d, RULE_A_FG).len(), 1);
     }
 }
