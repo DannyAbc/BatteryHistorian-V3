@@ -38,6 +38,7 @@ if (-not $SkipLauncherBuild) {
 }
 
 Write-Host "[3/3] assemble $AppDir"
+if (Test-Path $AppDir) { Remove-Item -Recurse -Force $AppDir }
 New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
 $outputs = @(
     (Join-Path $BhDir "target\release\bhistorian.exe"),
