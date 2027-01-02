@@ -823,7 +823,7 @@ pub(crate) fn run_report_pipeline(
                 argv.push(kdev.to_string());
             }
         }
-        match super::cmd_export_with_source_budget(&argv, &budget) {
+        match super::cmd_export_with_source_budget(&argv, &budget, &mut notes) {
             Ok(code) if code == ExitCode::from(0) => {}
             Ok(code) => {
                 return Err(PipelineError::already_reported(
@@ -863,8 +863,11 @@ pub(crate) fn run_report_pipeline(
             awl: None,
             fgs: None,
             wmct: None,
+            // read-time 新数据面：以主输入自动派生（与 history 同模式），CLI/GUI 双入口一致。
+            suspend_chain: Some(analyze_input.clone()),
+            connectivity: Some(analyze_input.clone()),
         };
-        match run_v2_export_html_inner(&case_dir, &html_dir, &v2f, &d, &budget) {
+        match run_v2_export_html_inner(&case_dir, &html_dir, &v2f, &d, &budget, &mut notes) {
             Ok(_) => {}
             Err(V2ExportFailure::Output(e)) => {
                 return Err(PipelineError::from_output(&e));

@@ -329,17 +329,22 @@ pub fn vendor_state_text(metric_name: &str, unit: &str, raw: i64) -> Option<Stri
     if unit != "count" {
         return None;
     }
-    if m.contains("screen") && (m.contains("state") || m.contains("on")) {
+    // 严格匹配状态型 metric：亮度/档位（gpu_level/brightness 等）是数值序列，
+    // 不能因 metric 名含 thermal 就误判为“热等级状态”。
+    if m == "screen_state" || m.ends_with(".screen_state") || m.ends_with("screen_on") {
         return Some(match raw {
             0 => "灭屏".to_string(),
             1 => "亮屏".to_string(),
             other => format!("状态 {other}"),
         });
     }
-    if m.contains("thermal") {
+    if m.ends_with("thermal_level") || m.ends_with("thermal.level") || m.ends_with("thermal.lvl") {
         return Some(format!("热等级 Lv.{raw}"));
     }
-    if m.contains("plug") || m.contains("charge_status") || m.contains("charging") {
+    if m == "plug" || m.ends_with(".plug") || m.ends_with("_plug") || m.ends_with("plug_state")
+        || m.ends_with("charge_status")
+        || m.ends_with("charging_status")
+    {
         return Some(match raw {
             0 => "未插/否".to_string(),
             1 => "插电/是".to_string(),

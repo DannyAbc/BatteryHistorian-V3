@@ -22,11 +22,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--tag", required=True)
-    parser.add_argument("--title", required=True)
-    parser.add_argument("--notes-file", required=True)
+    parser.add_argument("--title", default="")
+    parser.add_argument("--notes-file", default="")
     parser.add_argument("--prerelease", choices=["true", "false"], required=True)
-    parser.add_argument("--commit-sha", required=True)
+    parser.add_argument("--commit-sha", default="")
     parser.add_argument("--asset", action="append", required=True, dest="assets")
+    parser.add_argument("--attach-only", action="store_true", help="Wait for an existing release and upload assets without changing its metadata")
+    parser.add_argument("--wait-seconds", type=int, default=0, help="With --attach-only, wait up to this many seconds for the release to appear")
     parser.add_argument("--keychain-service", default="", help="Read GitHub token from macOS Keychain service item")
     parser.add_argument("--keychain-account", default="", help="Optional account name of the Keychain item")
     args = parser.parse_args()
@@ -46,8 +48,12 @@ def main() -> None:
     if not args.repo or "/" not in args.repo:
         raise SystemExit("A valid owner/repo must be supplied via --repo or GITHUB_REPOSITORY")
 
+    if not args.attach_only:
+        if not args.title or not args.notes_file or not args.commit_sha:
+            raise SystemExit("--title, --notes-file and --commit-sha are required unless --attach-only is used")
+
     prerelease = args.prerelease == "true"
-    notes = open(args.notes_file, encoding="utf-8").read()
+    notes = open(args.notes_file, encoding="utf-8").read() if args.notes_file else ""
     repo_path = f"/repos/{args.repo}"
 
     def call(method: str, url: str, body: bytes | None = None, extra_headers: dict | None = None, allow_404: bool = False):
@@ -86,8 +92,20 @@ def main() -> None:
         raise SystemExit("Unreachable retry loop state")
 
     tag_enc = urllib.parse.quote(args.tag, safe="")
-    status, release = call("GET", f"{API_ROOT}{repo_path}/releases/tags/{tag_enc}", allow_404=True)
-    if status == 404 or release is None:
+    deadline = time.time() + max(0, args.wait_seconds)
+    while True:
+        status, release = call("GET", f"{API_ROOT}{repo_path}/releases/tags/{tag_enc}", allow_404=True)
+        if status != 404 and release is not None:
+            break
+        if not args.attach_only or time.time() >= deadline:
+            break
+        print(f"Waiting for release {args.tag} to be created...")
+        time.sleep(15)
+    if args.attach_only:
+        if status == 404 or release is None:
+            raise SystemExit(f"Release {args.tag} does not exist after waiting {args.wait_seconds}s; cannot attach assets")
+        print(f"Attaching assets to existing release id={release['id']} url={release['html_url']}")
+    elif status == 404 or release is None:
         payload = {
             "tag_name": args.tag,
             "target_commitish": args.commit_sha,

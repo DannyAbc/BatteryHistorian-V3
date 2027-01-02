@@ -309,7 +309,11 @@ fn vendor_panel_meta(vendor: &bh_vendor::VendorIngest) -> VendorPanelMeta {
 /// 窗口＝组内 [min valid_from, max valid_to+1)；请求走与 CLI query 相同的 run_query
 /// 契约（vendor source_id 路由，sample 族）。best-effort：单组失败不嵌入该组帧
 /// （同 precomputed_frame 先例；gate 探针断言帧存在，回归可检出）。
-fn vendor_frames(case: &Path, vendor: &bh_vendor::VendorIngest) -> Vec<serde_json::Value> {
+fn vendor_frames(
+    case: &Path,
+    vendor: &bh_vendor::VendorIngest,
+    width_px: u32,
+) -> Vec<serde_json::Value> {
     use bh_query::{
         AggregationKind, QueryStrategy, SeriesRequest, TimelineQuery, QUERY_SCHEMA_VERSION,
     };
@@ -363,7 +367,7 @@ fn vendor_frames(case: &Path, vendor: &bh_vendor::VendorIngest) -> Vec<serde_jso
             axis,
             from_us: from,
             to_us: to,
-            target_width_px: FRAME_WIDTH_PX,
+            target_width_px: width_px,
             series,
         };
         let Ok(request_json) = serde_json::to_string(&query) else {
@@ -373,11 +377,48 @@ fn vendor_frames(case: &Path, vendor: &bh_vendor::VendorIngest) -> Vec<serde_jso
         else {
             continue;
         };
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&frame_json) {
+        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&frame_json) {
+            // 预算模式（width 收窄）：Sample/Direct 查询返回逐样本 buckets，宽度不约束
+            // 其体量；按宽度均匀抽稀 buckets（保留首末）并显式 truncated，避免 frames
+            // JSON 成为 16MiB 闭环外的体量黑洞。未收窄时逐字节不变。
+            if width_px < FRAME_WIDTH_PX {
+                thin_frame_buckets(&mut v, width_px as usize);
+            }
             frames.push(v);
         }
     }
     frames
+}
+
+/// 将 timeline-frame 各 series 的 buckets 均匀抽稀到 ≤ target（保留首末桶）。
+/// 确定性：索引整除 stride；非数组/空数组不动。抽稀发生时 frame.truncated=true。
+fn thin_frame_buckets(frame: &mut serde_json::Value, target: usize) {
+    let target = target.max(2);
+    let Some(series) = frame.get_mut("series").and_then(|s| s.as_array_mut()) else {
+        return;
+    };
+    let mut thinned = false;
+    for sf in series.iter_mut() {
+        let Some(buckets) = sf.get_mut("buckets").and_then(|b| b.as_array_mut()) else {
+            continue;
+        };
+        let n = buckets.len();
+        if n <= target {
+            continue;
+        }
+        let mut kept: Vec<serde_json::Value> = Vec::with_capacity(target);
+        for i in 0..target {
+            let idx = (i * (n - 1)) / (target - 1);
+            kept.push(buckets[idx].clone());
+        }
+        *buckets = kept;
+        thinned = true;
+    }
+    if thinned {
+        if let Some(obj) = frame.as_object_mut() {
+            obj.insert("truncated".to_string(), serde_json::Value::Bool(true));
+        }
+    }
 }
 
 /// P31 vendor 面板渲染 JS（独立 <script> 块，仅 vendor case 嵌入；元素存在性守卫）。
@@ -1036,8 +1077,10 @@ pub fn export_html_with_views(
 /// `timeline=None` 时与原 `export_html_with_views` 逐字节一致（全部新占位展开为空
 /// 串、Summary 保持 active）；Some 时既有 Timeline tab 成为首屏（互动块在前、原
 /// 预计算帧保留在后），不新增 tab。身份校验复用 B2 的 `source_id` 谓词，且在创建
-/// 输出目录／写文件前完成；Some 完整 HTML 超 16MiB 在写 report/export 前
-/// ResourceLimit（无部分文件）。
+/// 输出目录／写文件前完成；Some 完整 HTML 将超 16MiB 时先按字节自适应截断
+/// timeline JSON（≤4 轮 feedback，见 `history_timeline` 常量注释），收缩到下限
+/// 仍超限时在写 report/export 前 ResourceLimit（无部分文件）。未超限输入走原
+/// 路径、原预算、原字节。
 #[allow(clippy::too_many_arguments)]
 pub fn export_html_with_views_and_timeline(
     case: &Path,
@@ -1053,6 +1096,41 @@ pub fn export_html_with_views_and_timeline(
     timeline: Option<&crate::history_timeline::HistoryTimelineView>,
     overview_raw_text: Option<&str>,
 ) -> Result<ExportManifest, OutputError> {
+    export_html_with_views_and_timeline_with_notes(
+        case,
+        out_dir,
+        job_pairs,
+        history_findings,
+        jbc_diagnostics,
+        ctf,
+        gcf,
+        awl,
+        fgs,
+        wmct,
+        timeline,
+        overview_raw_text,
+    )
+    .map(|(manifest, _notes)| manifest)
+}
+
+/// 同 `export_html_with_views_and_timeline`，另返回导出注记：仅当发生过
+/// timeline 字节自适应截断时含一条中文截断注记（供 report 流水线 stdout notes /
+/// serve job notes 同源追加）；未收缩时为空 Vec。
+#[allow(clippy::too_many_arguments)]
+pub fn export_html_with_views_and_timeline_with_notes(
+    case: &Path,
+    out_dir: &Path,
+    job_pairs: Option<&crate::job_pairs::JobPairsView>,
+    history_findings: Option<&crate::history_findings_view::HistoryFindingsView>,
+    jbc_diagnostics: Option<&crate::jbc_diagnostics::JbcDiagnostics>,
+    ctf: Option<&crate::cpu_frequency::CtfCpuFrequencyView>,
+    gcf: Option<&crate::cpu_frequency::GcfCpuFrequencyView>,
+    awl: Option<&crate::aggregated_wakelock::AggregatedWakelockView>,
+    fgs: Option<&crate::fgs_wmct::FgsWmctView>,
+    wmct: Option<&crate::fgs_wmct::FgsWmctView>,
+    timeline: Option<&crate::history_timeline::HistoryTimelineView>,
+    overview_raw_text: Option<&str>,
+) -> Result<(ExportManifest, Vec<String>), OutputError> {
     export_html_inner(
         case,
         out_dir,
@@ -1087,6 +1165,42 @@ pub fn export_html_v2(
     overview_raw_text: Option<&str>,
     v2_extra: crate::report_v2::HtmlV2Extra<'_>,
 ) -> Result<ExportManifest, OutputError> {
+    export_html_v2_with_notes(
+        case,
+        out_dir,
+        job_pairs,
+        history_findings,
+        jbc_diagnostics,
+        ctf,
+        gcf,
+        awl,
+        fgs,
+        wmct,
+        timeline,
+        overview_raw_text,
+        v2_extra,
+    )
+    .map(|(manifest, _notes)| manifest)
+}
+
+/// 同 `export_html_v2`，另返回导出注记（语义见
+/// `export_html_with_views_and_timeline_with_notes`）。
+#[allow(clippy::too_many_arguments)]
+pub fn export_html_v2_with_notes(
+    case: &Path,
+    out_dir: &Path,
+    job_pairs: Option<&crate::job_pairs::JobPairsView>,
+    history_findings: Option<&crate::history_findings_view::HistoryFindingsView>,
+    jbc_diagnostics: Option<&crate::jbc_diagnostics::JbcDiagnostics>,
+    ctf: Option<&crate::cpu_frequency::CtfCpuFrequencyView>,
+    gcf: Option<&crate::cpu_frequency::GcfCpuFrequencyView>,
+    awl: Option<&crate::aggregated_wakelock::AggregatedWakelockView>,
+    fgs: Option<&crate::fgs_wmct::FgsWmctView>,
+    wmct: Option<&crate::fgs_wmct::FgsWmctView>,
+    timeline: Option<&crate::history_timeline::HistoryTimelineView>,
+    overview_raw_text: Option<&str>,
+    v2_extra: crate::report_v2::HtmlV2Extra<'_>,
+) -> Result<(ExportManifest, Vec<String>), OutputError> {
     export_html_inner(
         case,
         out_dir,
@@ -1104,6 +1218,75 @@ pub fn export_html_v2(
     )
 }
 
+/// 自适应 feedback 轮数上限（首轮默认预算之外的重建次数）。
+const TL_ADAPTIVE_MAX_ROUNDS: usize = 4;
+/// 收缩目标的安全余量：吸收重拼模板/v2 外壳的少量字节抖动。
+const TL_ADAPTIVE_MARGIN_BYTES: usize = 256 * 1024;
+/// 自适应预算下限；收缩到此仍超限 → ResourceLimit fail-closed。
+const TL_ADAPTIVE_MIN_BUDGET_BYTES: usize = 512 * 1024;
+
+/// `timeline-data` script 内 JSON 的实际字节长度（`bh-report-data` 是独立
+/// script，不计入）。
+fn timeline_data_json_len(data_script: &str) -> Option<usize> {
+    const OPEN: &str = "<script id=\"timeline-data\" type=\"application/json\">";
+    let start = data_script.find(OPEN)? + OPEN.len();
+    let end = data_script[start..].find("</script>")? + start;
+    Some(end - start)
+}
+
+/// 最终 HTML 超限时的下一轮 timeline JSON 预算：
+/// target = 当前 JSON 实际长度 − 超出量 − 安全余量，clamp 到 [下限, 默认预算]；
+/// 无法再收缩（轮数用尽／无 timeline-data／target ≥ 当前预算）返回 None。
+fn adaptive_tl_budget(
+    data_script: &str,
+    final_len: usize,
+    current_budget: usize,
+    default_budget: usize,
+    rounds_done: usize,
+) -> Option<usize> {
+    if rounds_done >= TL_ADAPTIVE_MAX_ROUNDS {
+        return None;
+    }
+    let json_len = timeline_data_json_len(data_script)?;
+    let overflow = final_len.saturating_sub(crate::history_timeline::MAX_HTML_WITH_HISTORY_BYTES);
+    let target = json_len
+        .saturating_sub(overflow)
+        .saturating_sub(TL_ADAPTIVE_MARGIN_BYTES)
+        .clamp(TL_ADAPTIVE_MIN_BUDGET_BYTES, default_budget);
+    (target < current_budget).then_some(target)
+}
+
+/// vendor 渲染每序列窗内点数预算的下一轮取值：按 vendor 载荷占比线性收缩，
+/// 下限 4 点、独立 ≤6 轮；首轮（current=None）以 64 点为基准进入收缩（事件触发式
+/// 侧车每序列窗内原始点数均值常 <100，基准须低于均值才能首轮生效）。
+/// 无法再收缩（轮数用尽／已到下限／无 vendor 载荷）返回 None。
+fn adaptive_vendor_cap(
+    vendor_len: usize,
+    final_len: usize,
+    current: Option<usize>,
+    rounds: usize,
+) -> Option<usize> {
+    const VENDOR_ADAPTIVE_MAX_ROUNDS: usize = 6;
+    const VENDOR_ADAPTIVE_MIN_CAP: usize = 4;
+    const VENDOR_ADAPTIVE_BASE_CAP: usize = 64;
+    if rounds >= VENDOR_ADAPTIVE_MAX_ROUNDS || vendor_len == 0 {
+        return None;
+    }
+    let overflow = final_len.saturating_sub(crate::history_timeline::MAX_HTML_WITH_HISTORY_BYTES);
+    if overflow == 0 {
+        return None;
+    }
+    let base = current.unwrap_or(VENDOR_ADAPTIVE_BASE_CAP);
+    if base <= VENDOR_ADAPTIVE_MIN_CAP {
+        return None;
+    }
+    let target_len = vendor_len
+        .saturating_sub(overflow)
+        .saturating_sub(TL_ADAPTIVE_MARGIN_BYTES);
+    let next = ((base as u128 * target_len as u128) / vendor_len as u128) as usize;
+    Some(next.clamp(VENDOR_ADAPTIVE_MIN_CAP, base - 1))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn export_html_inner(
     case: &Path,
@@ -1119,7 +1302,7 @@ fn export_html_inner(
     timeline: Option<&crate::history_timeline::HistoryTimelineView>,
     overview_raw_text: Option<&str>,
     v2_extra: Option<crate::report_v2::HtmlV2Extra<'_>>,
-) -> Result<ExportManifest, OutputError> {
+) -> Result<(ExportManifest, Vec<String>), OutputError> {
     let reader = CaseReader::open(case).map_err(crate::map_store_error)?;
     let records = reader.records();
     if let Some(view) = job_pairs {
@@ -1150,6 +1333,13 @@ fn export_html_inner(
         // P102：timeline 与 B2 同源（同一 --history-input 单次派生），复用 B2 谓词。
         crate::history_findings_view::validate_identity(records, &view.source_id)?;
     }
+    // read-time 新数据面（v2-only）：身份门复用 B2 谓词，写盘前 fail-closed。
+    if let Some(view) = v2_extra.as_ref().and_then(|e| e.suspend_chain) {
+        crate::history_findings_view::validate_identity(records, &view.source_id)?;
+    }
+    if let Some(view) = v2_extra.as_ref().and_then(|e| e.connectivity) {
+        crate::history_findings_view::validate_identity(records, &view.source_id)?;
+    }
     let report_tz_owned = timeline.and_then(|v| v.report_timezone.clone());
     let top_header_html = crate::report_overview::render_top_bugreport_header(
         records,
@@ -1165,47 +1355,6 @@ fn export_html_inner(
         bh_query::SeriesMetadata::derive_with_vendor(records, reader.vendor_extension());
     let metrics = top_metrics(records, 10);
     let frame_json = precomputed_frame(case, records, &window);
-
-    // ── P31 vendor 面板（仅旁路存在时；独立 panel，ADR-D6） ──
-    let (vendor_nav, vendor_section, vendor_scripts, vendor_script_block) = match reader
-        .vendor_extension()
-    {
-        Some(v) => {
-            let frames = vendor_frames(case, v);
-            let meta = vendor_panel_meta(v);
-            let frames_json = json_for_script(&frames)?;
-            let meta_json = json_for_script(&meta)?;
-            let scripts = format!(
-                    "<script id=\"vendor-frame-data\" type=\"application/json\">{frames_json}</script>\n\
-                     <script id=\"vendor-meta-data\" type=\"application/json\">{meta_json}</script>",
-                );
-            // Vendor R4（决策 2A）：所有带 sidecar 导出升级为可读静态曲线面板；
-            // `vendor-frame-data` / `vendor-meta-data` 与 tab id/文案锚点原样保留。
-            let vendor_dw_args: Vec<(String, String, i64, i64)> = v2_extra
-                .as_ref()
-                .map(|e| {
-                    e.power
-                        .windows
-                        .iter()
-                        .filter(|w| !w.charge_dominant)
-                        .take(8)
-                        .map(|w| {
-                            (
-                                w.range_text.clone(),
-                                w.duration_text.clone(),
-                                w.from_us,
-                                w.to_us,
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let (nav, section, script_block) =
-                crate::vendor_r4::render_vendor_r4(v, report_tz_owned.as_deref(), &vendor_dw_args);
-            (nav, section, scripts, script_block)
-        }
-        None => (String::new(), String::new(), String::new(), String::new()),
-    };
 
     // ── P74 job-pairs read-time 面板（仅显式提供输入时；独立 tab，复用通用切换） ──
     let (job_pairs_nav, job_pairs_section) = match job_pairs {
@@ -1251,19 +1400,120 @@ fn export_html_inner(
         None => (String::new(), String::new()),
     };
 
-    // ── P102 history-timeline 互动主视图（Some：Timeline 首屏；None：占位全空，
-    //    Summary 保持 active，HTML 逐字节不变） ──
-    let (tl_css, tl_data_script, tl_script, tl_block, tl_summary_active, tl_timeline_active, tl_h2) =
-        match timeline {
+    // ── 自适应预算 feedback 闭环：首轮默认预算；仅当最终 HTML（v1+timeline 或
+    //    v2 assemble 后）将超 MAX_HTML_WITH_HISTORY_BYTES 时，按 timeline-data
+    //    JSON 实际长度收缩面板预算并整体重建（≤4 轮）。未超限输入走原路径、
+    //    原预算、原字节（v1 整页 SHA 冻结；Timeline 内部块 v1/v2 同源继承）。 ──
+    let default_tl_budget = crate::history_timeline::MAX_TIMELINE_JSON_BYTES
+        .saturating_sub(crate::history_timeline::TIMELINE_JSON_RESERVE_BYTES);
+    let mut tl_budget = default_tl_budget;
+    let mut tl_feedback_rounds: usize = 0;
+    let mut tl_shrunk = false;
+    // 紧凑 Timeline 载荷（超 16MiB 首轮尝试）：先去掉 groups 未用行与重复 rust_tables，
+    // 保住默认采样密度；默认输出或未超限输入不走该分支。
+    let mut tl_compact = false;
+    let mut tl_compact_retry_done = false;
+    let mut tl_compact_used = false;
+    // vendor 渲染字节预算（None＝不限，逐字节不变）；仅超限时由闭环收缩，独立 ≤4 轮。
+    let mut vendor_point_cap: Option<usize> = None;
+    let mut vendor_feedback_rounds: usize = 0;
+    let mut vendor_shrunk = false;
+    // 超限时优先只收敛 vendor 窗口 scopes（保留 Timeline/曲线采样密度），
+    // 仍超限再抽稀 vendor 点数、最后才收缩 Timeline 采样预算。
+    let mut vendor_scopes_only = false;
+    let mut vendor_scopes_retry_done = false;
+    let html = loop {
+        // ── P31 vendor 面板（仅旁路存在时；独立 panel，ADR-D6）──
+        // 置于闭环内：vendor 预算收缩后需同源重建（v1/v2 共用同一渲染结果）。
+        let (vendor_nav, vendor_section, vendor_scripts, vendor_script_block) = match reader
+            .vendor_extension()
+        {
+            Some(v) => {
+                // frames 查询宽度随 vendor 预算联动（None＝原 800px，逐字节不变）。
+                let vendor_width = match vendor_point_cap {
+                    Some(c) => {
+                        ((FRAME_WIDTH_PX as usize * c) / 256).clamp(24, FRAME_WIDTH_PX as usize)
+                            as u32
+                    }
+                    None => FRAME_WIDTH_PX,
+                };
+                let frames = vendor_frames(case, v, vendor_width);
+                let meta = vendor_panel_meta(v);
+                let frames_json = json_for_script(&frames)?;
+                let meta_json = json_for_script(&meta)?;
+                let scripts = format!(
+                    "<script id=\"vendor-frame-data\" type=\"application/json\">{frames_json}</script>\n\
+                     <script id=\"vendor-meta-data\" type=\"application/json\">{meta_json}</script>",
+                );
+                // Vendor R4（决策 2A）：所有带 sidecar 导出升级为可读静态曲线面板；
+                // `vendor-frame-data` / `vendor-meta-data` 与 tab id/文案锚点原样保留。
+                let vendor_dw_args: Vec<(String, String, i64, i64)> = v2_extra
+                    .as_ref()
+                    .map(|e| {
+                        e.power
+                            .windows
+                            .iter()
+                            .filter(|w| !w.charge_dominant)
+                            .take(8)
+                            .map(|w| {
+                                (
+                                    w.range_text.clone(),
+                                    w.duration_text.clone(),
+                                    w.from_us,
+                                    w.to_us,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let (nav, section, script_block) = if vendor_scopes_only && vendor_point_cap.is_none() {
+                    crate::vendor_r4::render_vendor_r4_compact(
+                        v,
+                        report_tz_owned.as_deref(),
+                        &vendor_dw_args,
+                        None,
+                    )
+                } else {
+                    crate::vendor_r4::render_vendor_r4_with_budget(
+                        v,
+                        report_tz_owned.as_deref(),
+                        &vendor_dw_args,
+                        vendor_point_cap,
+                    )
+                };
+                (nav, section, scripts, script_block)
+            }
+            None => (String::new(), String::new(), String::new(), String::new()),
+        };
+        let vendor_payload_len =
+            vendor_section.len() + vendor_script_block.len() + vendor_scripts.len();
+        // ── P102 history-timeline 互动主视图（Some：Timeline 首屏；None：占位全空，
+        //    Summary 保持 active，HTML 逐字节不变） ──
+        let (
+            tl_css,
+            tl_data_script,
+            tl_script,
+            tl_block,
+            tl_summary_active,
+            tl_timeline_active,
+            tl_h2,
+        ) = match timeline {
             Some(view) => {
                 let groups = crate::history_timeline::build_stat_groups(records);
                 let jp_for_tl = match v2_extra.as_ref() {
                     Some(ve) => ve.timeline_job_pairs,
                     None => job_pairs,
                 };
-                let panel = crate::history_timeline::timeline_panel_with_job_pairs(
-                    view, &groups, jp_for_tl,
-                )?;
+                let panel = if tl_compact {
+                    tl_compact_used = true;
+                    crate::history_timeline::timeline_panel_with_job_pairs_budget_compact(
+                        view, &groups, jp_for_tl, tl_budget,
+                    )?
+                } else {
+                    crate::history_timeline::timeline_panel_with_job_pairs_and_budget(
+                        view, &groups, jp_for_tl, tl_budget,
+                    )?
+                };
                 (
                     panel.css,
                     panel.data_script,
@@ -1285,69 +1535,69 @@ fn export_html_inner(
             ),
         };
 
-    if v2_extra.is_none() {
-        std::fs::create_dir_all(out_dir)
-            .map_err(|e| OutputError::InputIo(format!("cannot create export dir: {e}")))?;
-    }
+        if v2_extra.is_none() {
+            std::fs::create_dir_all(out_dir)
+                .map_err(|e| OutputError::InputIo(format!("cannot create export dir: {e}")))?;
+        }
 
-    // ── 证据表（canonical 序前 N，值 JSON 截断） ──
-    let evidence_truncated = records.len() > HTML_EVIDENCE_LIMIT;
-    let mut evidence_rows = String::new();
-    for rec in records.iter().take(HTML_EVIDENCE_LIMIT) {
-        let dto = StandardRecordDto::from(rec);
-        let values_json = serde_json::to_string(&dto.values).unwrap_or_default();
-        let values_short = if values_json.len() > 500 {
-            format!("{}…(truncated)", &values_json[..500])
-        } else {
-            values_json
-        };
-        let time_str = rec
-            .time
-            .map(|t| format!("{}:{}", crate::clock_tag(t.clock), t.value_us))
-            .unwrap_or_else(|| "~".to_string());
-        evidence_rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"vals\">{}</td></tr>\n",
-            html_escape(&rec.id.to_hex()),
-            html_escape(&rec.order_key.metric_name),
-            html_escape(&rec.order_key.entity_key.0),
-            html_escape(&time_str),
-            html_escape(&values_short),
-        ));
-    }
+        // ── 证据表（canonical 序前 N，值 JSON 截断） ──
+        let evidence_truncated = records.len() > HTML_EVIDENCE_LIMIT;
+        let mut evidence_rows = String::new();
+        for rec in records.iter().take(HTML_EVIDENCE_LIMIT) {
+            let dto = StandardRecordDto::from(rec);
+            let values_json = serde_json::to_string(&dto.values).unwrap_or_default();
+            let values_short = if values_json.len() > 500 {
+                format!("{}…(truncated)", &values_json[..500])
+            } else {
+                values_json
+            };
+            let time_str = rec
+                .time
+                .map(|t| format!("{}:{}", crate::clock_tag(t.clock), t.value_us))
+                .unwrap_or_else(|| "~".to_string());
+            evidence_rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"vals\">{}</td></tr>\n",
+                html_escape(&rec.id.to_hex()),
+                html_escape(&rec.order_key.metric_name),
+                html_escape(&rec.order_key.entity_key.0),
+                html_escape(&time_str),
+                html_escape(&values_short),
+            ));
+        }
 
-    // ── capabilities 表 ──
-    let mut caps_rows = String::new();
-    for c in &caps.capabilities {
-        caps_rows.push_str(&format!(
-            "<tr><td>{}</td><td>{:?}</td></tr>\n",
-            html_escape(&c.name),
-            c.status
-        ));
-    }
-    let detail_block = match detail {
-        Some(d) => {
-            let mut rows = String::new();
-            for e in &d.entries {
-                let evidence = match &e.evidence {
-                    bh_store::CapabilityEvidence::Verified {
-                        tag,
-                        commit,
-                        anchor,
-                    } => {
-                        format!("verified: {} @ {} ({})", tag, commit, anchor)
-                    }
-                    bh_store::CapabilityEvidence::Unverified => "unverified".to_string(),
-                };
-                rows.push_str(&format!(
-                    "<tr><td>{}</td><td>{}</td><td>{:?}</td><td>{}</td><td>{}</td></tr>\n",
-                    html_escape(e.field.as_deref().unwrap_or("(category-level)")),
-                    html_escape(&e.name),
-                    e.status,
-                    html_escape(e.reason_code.as_deref().unwrap_or("~")),
-                    html_escape(&evidence),
-                ));
-            }
-            format!(
+        // ── capabilities 表 ──
+        let mut caps_rows = String::new();
+        for c in &caps.capabilities {
+            caps_rows.push_str(&format!(
+                "<tr><td>{}</td><td>{:?}</td></tr>\n",
+                html_escape(&c.name),
+                c.status
+            ));
+        }
+        let detail_block = match detail {
+            Some(d) => {
+                let mut rows = String::new();
+                for e in &d.entries {
+                    let evidence = match &e.evidence {
+                        bh_store::CapabilityEvidence::Verified {
+                            tag,
+                            commit,
+                            anchor,
+                        } => {
+                            format!("verified: {} @ {} ({})", tag, commit, anchor)
+                        }
+                        bh_store::CapabilityEvidence::Unverified => "unverified".to_string(),
+                    };
+                    rows.push_str(&format!(
+                        "<tr><td>{}</td><td>{}</td><td>{:?}</td><td>{}</td><td>{}</td></tr>\n",
+                        html_escape(e.field.as_deref().unwrap_or("(category-level)")),
+                        html_escape(&e.name),
+                        e.status,
+                        html_escape(e.reason_code.as_deref().unwrap_or("~")),
+                        html_escape(&evidence),
+                    ));
+                }
+                format!(
                 "<h3>capability-detail/v1（字段级能力声明）</h3>\
                  <p>compat_profile: {} · report_version: {}</p>\
                  <table><thead><tr><th>field</th><th>name</th><th>status</th><th>reason_code</th><th>evidence</th></tr></thead><tbody>{}</tbody></table>",
@@ -1355,20 +1605,20 @@ fn export_html_inner(
                 d.entries.first().and_then(|e| e.report_version).map(|v| v.to_string()).unwrap_or_else(|| "null".to_string()),
                 rows
             )
-        }
-        None => "<p>capability-detail.json 不存在（旧版本封存的 case）。</p>".to_string(),
-    };
-
-    // ── series 元数据表（nature 着色依据；厂商标注） ──
-    let mut series_rows = String::new();
-    for s in &series_meta.series {
-        let label = match s.nature {
-            bh_query::SeriesNature::VendorReported => "厂商上报·未独立校准",
-            bh_query::SeriesNature::Estimated => "模型估算",
-            bh_query::SeriesNature::Measured => "设备观测",
-            bh_query::SeriesNature::Derived => "工具派生",
+            }
+            None => "<p>capability-detail.json 不存在（旧版本封存的 case）。</p>".to_string(),
         };
-        series_rows.push_str(&format!(
+
+        // ── series 元数据表（nature 着色依据；厂商标注） ──
+        let mut series_rows = String::new();
+        for s in &series_meta.series {
+            let label = match s.nature {
+                bh_query::SeriesNature::VendorReported => "厂商上报·未独立校准",
+                bh_query::SeriesNature::Estimated => "模型估算",
+                bh_query::SeriesNature::Measured => "设备观测",
+                bh_query::SeriesNature::Derived => "工具派生",
+            };
+            series_rows.push_str(&format!(
             "<tr><td>{}</td><td class=\"nature-{:?}\">{:?}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
             html_escape(&s.series_id),
             s.nature,
@@ -1377,31 +1627,31 @@ fn export_html_inner(
             html_escape(&s.adapter_ref),
             html_escape(&s.schema_fingerprint),
         ));
-    }
+        }
 
-    // ── top metrics 表 ──
-    let mut metric_rows = String::new();
-    for (m, n) in &metrics {
-        metric_rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td></tr>\n",
-            html_escape(m),
-            n
-        ));
-    }
+        // ── top metrics 表 ──
+        let mut metric_rows = String::new();
+        for (m, n) in &metrics {
+            metric_rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td></tr>\n",
+                html_escape(m),
+                n
+            ));
+        }
 
-    let window_str = format!(
-        "from={} to={} axis={}",
-        window
-            .from
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "null".into()),
-        window
-            .to
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "null".into()),
-        window.axis.as_deref().unwrap_or("null"),
-    );
-    let frame_block = match &frame_json {
+        let window_str = format!(
+            "from={} to={} axis={}",
+            window
+                .from
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
+            window
+                .to
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
+            window.axis.as_deref().unwrap_or("null"),
+        );
+        let frame_block = match &frame_json {
         Some(fj) => format!(
             "<p>预计算时间轴帧（direct，width={}px，桶宽见帧；仅 Sample/Event 族，Interval 族请用 query 命令；不承诺未嵌入数据范围缩放）。</p>\
              <div id=\"timeline\"></div>\
@@ -1412,17 +1662,17 @@ fn export_html_inner(
         None => "<p>无单一时钟域观测窗口或无可查询时间轴记录（checkin 聚合记录非时间轴 series）；未嵌入帧。</p>".to_string(),
     };
 
-    let caps_json = json_for_script(caps)?;
-    let series_json = json_for_script(&series_meta)?;
-    let window_json = json_for_script(&window)?;
+        let caps_json = json_for_script(caps)?;
+        let series_json = json_for_script(&series_meta)?;
+        let window_json = json_for_script(&window)?;
 
-    // ── P32 findings 块（findings/v1；确定性＋转义）；P37：优先物化 ──
-    let findings_report = crate::findings::reader_findings(&reader)?;
-    let mut findings_rows = String::new();
-    for f in &findings_report.findings {
-        let observed = serde_json::to_string(&f.observed).unwrap_or_default();
-        let threshold = serde_json::to_string(&f.threshold).unwrap_or_default();
-        findings_rows.push_str(&format!(
+        // ── P32 findings 块（findings/v1；确定性＋转义）；P37：优先物化 ──
+        let findings_report = crate::findings::reader_findings(&reader)?;
+        let mut findings_rows = String::new();
+        for f in &findings_report.findings {
+            let observed = serde_json::to_string(&f.observed).unwrap_or_default();
+            let threshold = serde_json::to_string(&f.threshold).unwrap_or_default();
+            findings_rows.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"vals\">{}</td><td class=\"vals\">{}</td><td class=\"vals\">{}</td></tr>\n",
             html_escape(&f.finding_id),
             html_escape(&f.rule_id),
@@ -1432,17 +1682,17 @@ fn export_html_inner(
             html_escape(&threshold),
             html_escape(&f.evidence_record_ids.join(", ")),
         ));
-    }
-    let mut skipped_rows = String::new();
-    for s in &findings_report.skipped {
-        skipped_rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>\n",
-            html_escape(&s.rule_id),
-            html_escape(&s.reason_code),
-            html_escape(&s.detail),
-        ));
-    }
-    let findings_block = format!(
+        }
+        let mut skipped_rows = String::new();
+        for s in &findings_report.skipped {
+            skipped_rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                html_escape(&s.rule_id),
+                html_escape(&s.reason_code),
+                html_escape(&s.detail),
+            ));
+        }
+        let findings_block = format!(
         "<p class=\"note\">派生异常信号（findings/v1，A/B 类规则：聚合值比较＋逐次记录）：启发式阈值·事实比较·非因果断言；缺失数据显式跳过（不填 0）。证据下钻：evidence --finding &lt;finding_id&gt;。</p>\
          <h3>异常信号（{n} 条{trunc}）</h3>\
          {signals}\
@@ -1460,93 +1710,93 @@ fn export_html_inner(
         skipped_rows = skipped_rows,
     );
 
-    // P40：footer 动态规则列（rule_decls 派生；确定性；不再硬编码规则名）。
-    let rules_list = findings_report
-        .rules
-        .iter()
-        .map(|r| r.rule_id.as_str())
-        .collect::<Vec<_>>()
-        .join("/");
-
-    let window_hours = match (window.from, window.to) {
-        (Some(from), Some(to)) => format!("{:.2} h", (to - from) as f64 / 3_600_000_000.0),
-        _ => "~".to_string(),
-    };
-    let summary_kpis = kpi_cards(&[
-        ("规范记录", records.len().to_string()),
-        ("整体解析", format!("{:?}", caps.parse)),
-        ("观测时长", window_hours),
-        ("序列定义", series_meta.series.len().to_string()),
-        ("异常信号", findings_report.findings.len().to_string()),
-    ]);
-    let summary_chart = bar_chart(
-        "summary-top-metrics",
-        "Metric 记录数 Top 10（条）",
-        &metrics
+        // P40：footer 动态规则列（rule_decls 派生；确定性；不再硬编码规则名）。
+        let rules_list = findings_report
+            .rules
             .iter()
-            .map(|(metric, count)| (metric.clone(), *count as f64))
-            .collect::<Vec<_>>(),
-        "",
-    );
-    let caps_chart = bar_chart(
-        "capability-status",
-        "能力状态分布（项）",
-        &count_bars(caps.capabilities.iter(), |cap| format!("{:?}", cap.status)),
-        "",
-    );
-    let capability_detail_chart = match detail {
-        Some(detail) => bar_chart(
-            "capability-detail-status",
-            "字段级能力状态（项）",
-            &count_bars(detail.entries.iter(), |entry| format!("{:?}", entry.status)),
+            .map(|r| r.rule_id.as_str())
+            .collect::<Vec<_>>()
+            .join("/");
+
+        let window_hours = match (window.from, window.to) {
+            (Some(from), Some(to)) => format!("{:.2} h", (to - from) as f64 / 3_600_000_000.0),
+            _ => "~".to_string(),
+        };
+        let summary_kpis = kpi_cards(&[
+            ("规范记录", records.len().to_string()),
+            ("整体解析", format!("{:?}", caps.parse)),
+            ("观测时长", window_hours),
+            ("序列定义", series_meta.series.len().to_string()),
+            ("异常信号", findings_report.findings.len().to_string()),
+        ]);
+        let summary_chart = bar_chart(
+            "summary-top-metrics",
+            "Metric 记录数 Top 10（条）",
+            &metrics
+                .iter()
+                .map(|(metric, count)| (metric.clone(), *count as f64))
+                .collect::<Vec<_>>(),
             "",
-        ),
-        None => String::new(),
-    };
-    let series_chart = bar_chart(
-        "series-natures",
-        "序列来源性质分布（条）",
-        &count_bars(series_meta.series.iter(), |series| {
-            format!("{:?}", series.nature)
-        }),
-        "",
-    );
-    let findings_chart = bar_chart(
-        "findings-by-rule",
-        "异常信号按规则分布（条）",
-        &count_bars(findings_report.findings.iter(), |finding| {
-            finding.rule_id.clone()
-        }),
-        "",
-    );
-    let finding_classes = count_bars(findings_report.findings.iter(), |finding| {
-        finding
-            .rule_id
-            .split('-')
-            .next()
-            .unwrap_or("unknown")
-            .to_string()
-    });
-    let finding_class_chart = if finding_classes.is_empty() {
-        bar_chart(
-            "finding-skip-reasons",
-            "跳过规则原因分布（条）",
-            &count_bars(findings_report.skipped.iter(), |skipped| {
-                skipped.reason_code.clone()
+        );
+        let caps_chart = bar_chart(
+            "capability-status",
+            "能力状态分布（项）",
+            &count_bars(caps.capabilities.iter(), |cap| format!("{:?}", cap.status)),
+            "",
+        );
+        let capability_detail_chart = match detail {
+            Some(detail) => bar_chart(
+                "capability-detail-status",
+                "字段级能力状态（项）",
+                &count_bars(detail.entries.iter(), |entry| format!("{:?}", entry.status)),
+                "",
+            ),
+            None => String::new(),
+        };
+        let series_chart = bar_chart(
+            "series-natures",
+            "序列来源性质分布（条）",
+            &count_bars(series_meta.series.iter(), |series| {
+                format!("{:?}", series.nature)
             }),
             "",
-        )
-    } else {
-        bar_chart(
-            "finding-classes",
-            "聚合 / 逐次规则分布（条）",
-            &finding_classes,
+        );
+        let findings_chart = bar_chart(
+            "findings-by-rule",
+            "异常信号按规则分布（条）",
+            &count_bars(findings_report.findings.iter(), |finding| {
+                finding.rule_id.clone()
+            }),
             "",
-        )
-    };
+        );
+        let finding_classes = count_bars(findings_report.findings.iter(), |finding| {
+            finding
+                .rule_id
+                .split('-')
+                .next()
+                .unwrap_or("unknown")
+                .to_string()
+        });
+        let finding_class_chart = if finding_classes.is_empty() {
+            bar_chart(
+                "finding-skip-reasons",
+                "跳过规则原因分布（条）",
+                &count_bars(findings_report.skipped.iter(), |skipped| {
+                    skipped.reason_code.clone()
+                }),
+                "",
+            )
+        } else {
+            bar_chart(
+                "finding-classes",
+                "聚合 / 逐次规则分布（条）",
+                &finding_classes,
+                "",
+            )
+        };
 
-    let html = format!(
-        r##"<!DOCTYPE html>
+        let html = format!(
+            r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -1737,111 +1987,188 @@ if (filter) {{
 </body>
 </html>
 "##,
-        tool_version = env!("CARGO_PKG_VERSION"),
-        records_sha256 = html_escape(reader.records_sha256()),
-        record_count = records.len(),
-        window_str = html_escape(&window_str),
-        parse = caps.parse,
-        evidence_limit = HTML_EVIDENCE_LIMIT,
-        evidence_trunc_note = if evidence_truncated {
-            format!(
-                "（已截断：仅嵌入前 {} 条，truncated=true）",
-                HTML_EVIDENCE_LIMIT
-            )
-        } else {
-            "（未截断）".to_string()
-        },
-        frame_width = FRAME_WIDTH_PX,
-        metric_rows = metric_rows,
-        summary_kpis = summary_kpis,
-        summary_chart = summary_chart,
-        caps_rows = caps_rows,
-        caps_chart = caps_chart,
-        capability_detail_chart = capability_detail_chart,
-        detail_block = detail_block,
-        series_rows = series_rows,
-        series_chart = series_chart,
-        findings_chart = findings_chart,
-        finding_class_chart = finding_class_chart,
-        frame_block = frame_block,
-        evidence_rows = evidence_rows,
-        caps_json = caps_json,
-        series_json = series_json,
-        window_json = window_json,
-        vendor_nav = vendor_nav,
-        vendor_section = vendor_section,
-        vendor_scripts = vendor_scripts,
-        vendor_script_block = vendor_script_block,
-        job_pairs_nav = job_pairs_nav,
-        job_pairs_section = job_pairs_section,
-        history_findings_nav = history_findings_nav,
-        history_findings_section = history_findings_section,
-        jbc_diagnostics_nav = jbc_diagnostics_nav,
-        jbc_diagnostics_section = jbc_diagnostics_section,
-        findings_block = findings_block,
-        rules_list = rules_list,
-    );
-
-    // P102：Some(history) 完整 HTML 超 16MiB → 写 report/export 前 ResourceLimit。
-    if timeline.is_some() && html.len() > crate::history_timeline::MAX_HTML_WITH_HISTORY_BYTES {
-        return Err(OutputError::ResourceLimit(format!(
-            "html with history timeline exceeds {} bytes (got {})",
-            crate::history_timeline::MAX_HTML_WITH_HISTORY_BYTES,
-            html.len()
-        )));
-    }
-
-    let html = match v2_extra.as_ref() {
-        None => {
-            if reader.vendor_extension().is_some() {
-                crate::report_v2::inject_scoped_css_into_v1(&html)
+            tool_version = env!("CARGO_PKG_VERSION"),
+            records_sha256 = html_escape(reader.records_sha256()),
+            record_count = records.len(),
+            window_str = html_escape(&window_str),
+            parse = caps.parse,
+            evidence_limit = HTML_EVIDENCE_LIMIT,
+            evidence_trunc_note = if evidence_truncated {
+                format!(
+                    "（已截断：仅嵌入前 {} 条，truncated=true）",
+                    HTML_EVIDENCE_LIMIT
+                )
             } else {
-                html
+                "（未截断）".to_string()
+            },
+            frame_width = FRAME_WIDTH_PX,
+            metric_rows = metric_rows,
+            summary_kpis = summary_kpis,
+            summary_chart = summary_chart,
+            caps_rows = caps_rows,
+            caps_chart = caps_chart,
+            capability_detail_chart = capability_detail_chart,
+            detail_block = detail_block,
+            series_rows = series_rows,
+            series_chart = series_chart,
+            findings_chart = findings_chart,
+            finding_class_chart = finding_class_chart,
+            frame_block = frame_block,
+            evidence_rows = evidence_rows,
+            caps_json = caps_json,
+            series_json = series_json,
+            window_json = window_json,
+            vendor_nav = vendor_nav,
+            vendor_section = vendor_section,
+            vendor_scripts = vendor_scripts,
+            vendor_script_block = vendor_script_block,
+            job_pairs_nav = job_pairs_nav,
+            job_pairs_section = job_pairs_section,
+            history_findings_nav = history_findings_nav,
+            history_findings_section = history_findings_section,
+            jbc_diagnostics_nav = jbc_diagnostics_nav,
+            jbc_diagnostics_section = jbc_diagnostics_section,
+            findings_block = findings_block,
+            rules_list = rules_list,
+        );
+
+        // P102：完整 HTML 将超 16MiB → 先自适应截断 timeline JSON 重建；timeline 到下限后
+        // 继续收缩 vendor 渲染点预算；两者皆穷尽仍超限才在写 report/export 前 ResourceLimit（无部分文件）。
+        if html.len() > crate::history_timeline::MAX_HTML_WITH_HISTORY_BYTES
+            && (timeline.is_some() || vendor_payload_len > 0)
+        {
+            if timeline.is_some() && !tl_compact_retry_done {
+                tl_compact = true;
+                tl_compact_retry_done = true;
+                continue;
             }
-        }
-        Some(ve) => {
-            let v2ctx = crate::report_v2::V2BuildContext {
-                records,
-                caps,
-                detail,
-                series_meta: &series_meta,
-                window: &window,
-                power_facts: {
-                    let mut facts = crate::ai_context::derive_power_facts(records, &window);
-                    crate::ai_context::apply_vendor_current_audit(
-                        &mut facts,
-                        reader.vendor_extension(),
-                        &window,
-                        None,
-                    );
-                    facts
-                },
-                findings: &findings_report,
-                job_pairs,
-                history_findings,
-                jbc: jbc_diagnostics,
-                ctf,
-                gcf,
-                awl,
-                fgs,
-                wmct,
-                tz_name: report_tz_owned.clone(),
-                fgs_lifecycle_events: timeline
-                    .map(|t| t.time_annotation_events.as_slice())
-                    .unwrap_or(&[]),
-                overview_raw_text,
-                timeline_view: timeline,
-            };
-            let v2h = crate::report_v2::assemble_v2_html(&html, &tl_script, ve, &v2ctx)?;
-            if v2h.len() > crate::history_timeline::MAX_HTML_WITH_HISTORY_BYTES {
-                return Err(OutputError::ResourceLimit(format!(
-                    "html v2 exceeds {} bytes (got {})",
-                    crate::history_timeline::MAX_HTML_WITH_HISTORY_BYTES,
-                    v2h.len()
-                )));
+            if vendor_payload_len > 0 && !vendor_scopes_retry_done {
+                vendor_scopes_only = true;
+                vendor_scopes_retry_done = true;
+                continue;
             }
-            v2h
+            if let Some(next) = adaptive_vendor_cap(
+                vendor_payload_len,
+                html.len(),
+                vendor_point_cap,
+                vendor_feedback_rounds,
+            ) {
+                vendor_point_cap = Some(next);
+                vendor_shrunk = true;
+                vendor_feedback_rounds += 1;
+                continue;
+            }
+            if timeline.is_some() {
+                if let Some(next) = adaptive_tl_budget(
+                    &tl_data_script,
+                    html.len(),
+                    tl_budget,
+                    default_tl_budget,
+                    tl_feedback_rounds,
+                ) {
+                    tl_budget = next;
+                    tl_shrunk = true;
+                    tl_feedback_rounds += 1;
+                    continue;
+                }
+            }
+            return Err(OutputError::ResourceLimit(format!(
+                "html with history timeline exceeds {} bytes (got {}; adaptive timeline/vendor truncation exhausted)",
+                crate::history_timeline::MAX_HTML_WITH_HISTORY_BYTES,
+                html.len()
+            )));
         }
+
+        let html = match v2_extra.as_ref() {
+            None => {
+                if reader.vendor_extension().is_some() {
+                    crate::report_v2::inject_scoped_css_into_v1(&html)
+                } else {
+                    html
+                }
+            }
+            Some(ve) => {
+                let v2ctx = crate::report_v2::V2BuildContext {
+                    records,
+                    caps,
+                    detail,
+                    series_meta: &series_meta,
+                    window: &window,
+                    power_facts: {
+                        let mut facts = crate::ai_context::derive_power_facts(records, &window);
+                        crate::ai_context::apply_vendor_current_audit(
+                            &mut facts,
+                            reader.vendor_extension(),
+                            &window,
+                            None,
+                        );
+                        facts
+                    },
+                    findings: &findings_report,
+                    job_pairs,
+                    history_findings,
+                    jbc: jbc_diagnostics,
+                    ctf,
+                    gcf,
+                    awl,
+                    fgs,
+                    wmct,
+                    tz_name: report_tz_owned.clone(),
+                    fgs_lifecycle_events: timeline
+                        .map(|t| t.time_annotation_events.as_slice())
+                        .unwrap_or(&[]),
+                    overview_raw_text,
+                    timeline_view: timeline,
+                    suspend_chain: ve.suspend_chain,
+                    connectivity: ve.connectivity,
+                };
+                let v2h = crate::report_v2::assemble_v2_html(&html, &tl_script, ve, &v2ctx)?;
+                if v2h.len() > crate::history_timeline::MAX_HTML_WITH_HISTORY_BYTES {
+                    if timeline.is_some() && !tl_compact_retry_done {
+                        tl_compact = true;
+                        tl_compact_retry_done = true;
+                        continue;
+                    }
+                    if vendor_payload_len > 0 && !vendor_scopes_retry_done {
+                        vendor_scopes_only = true;
+                        vendor_scopes_retry_done = true;
+                        continue;
+                    }
+                    if let Some(next) = adaptive_vendor_cap(
+                        vendor_payload_len,
+                        v2h.len(),
+                        vendor_point_cap,
+                        vendor_feedback_rounds,
+                    ) {
+                        vendor_point_cap = Some(next);
+                        vendor_shrunk = true;
+                        vendor_feedback_rounds += 1;
+                        continue;
+                    }
+                    if timeline.is_some() {
+                        if let Some(next) = adaptive_tl_budget(
+                            &tl_data_script,
+                            v2h.len(),
+                            tl_budget,
+                            default_tl_budget,
+                            tl_feedback_rounds,
+                        ) {
+                            tl_budget = next;
+                            tl_shrunk = true;
+                            tl_feedback_rounds += 1;
+                            continue;
+                        }
+                    }
+                    return Err(OutputError::ResourceLimit(format!(
+                        "html v2 exceeds {} bytes (got {}; adaptive timeline/vendor truncation exhausted)",
+                        crate::history_timeline::MAX_HTML_WITH_HISTORY_BYTES,
+                        v2h.len()
+                    )));
+                }
+                v2h
+            }
+        };
+        break html;
     };
     if v2_extra.is_some() {
         std::fs::create_dir_all(out_dir)
@@ -1884,7 +2211,36 @@ if (filter) {{
         format!("{manifest_json}\n"),
     )
     .map_err(|e| OutputError::InputIo(format!("write {EXPORT_MANIFEST_FILE}: {e}")))?;
-    Ok(manifest)
+    let mut export_notes = Vec::new();
+    if tl_compact_used || tl_shrunk {
+        let mut msg = String::new();
+        if tl_shrunk {
+            msg.push_str(&format!(
+                "Timeline 数据已按字节预算自适应截断（最终 JSON 预算 {} 字节，反馈 {} 轮），以避免整页 HTML 超过 16MiB 上限；嵌入/省略行数与采样原因见报告内 Timeline 采样注记。",
+                tl_budget, tl_feedback_rounds
+            ));
+        } else {
+            msg.push_str(
+                "Timeline 载荷自适应截断/紧凑处理：为控制在 16MiB 内启用紧凑载荷（省略 JS 未使用的 groups 原始行，并对与 History Stats 同内容的重复 rust_tables 去重；History Stats 原表完整保留），未额外抽稀 lanes/curves/source。",
+            );
+        }
+        if tl_compact_used && tl_shrunk {
+            msg.push_str(" 同时启用紧凑载荷：省略 JS 未使用的 groups 原始行，并对与 History Stats 同内容的重复 rust_tables 去重；History Stats 原表完整保留。");
+        }
+        export_notes.push(msg);
+    }
+    if vendor_shrunk {
+        export_notes.push(format!(
+            "Vendor 曲线已按字节预算自适应抽稀（每序列窗内点数上限 {}，反馈 {} 轮；保留首末与桶内极值），以避免整页 HTML 超过 16MiB 上限；抽稀声明见报告 Vendor 卡片注记。",
+            vendor_point_cap.unwrap_or(0),
+            vendor_feedback_rounds
+        ));
+    } else if vendor_scopes_only {
+        export_notes.push(
+            "Vendor 窗口 scopes 已精简为全程（24h/1h/高耗电时段视图省略），以避免整页 HTML 超过 16MiB 上限；曲线采样点未抽稀。".to_string(),
+        );
+    }
+    Ok((manifest, export_notes))
 }
 
 #[cfg(test)]
@@ -2630,5 +2986,465 @@ mod aggregated_wakelock_panel_tests {
             );
             assert_eq!(dto.rows.len(), 8);
         }
+    }
+
+    // ── 自适应预算 feedback 闭环（仅超限触发；未超限原路径原字节） ──
+
+    #[test]
+    fn thin_frame_buckets_stride_endpoints_and_truncated() {
+        let buckets: Vec<serde_json::Value> = (0..1000i64)
+            .map(|i| serde_json::json!({"index": i, "start_us": i, "end_us": i + 1, "value": {"float": i as f64}}))
+            .collect();
+        let mut frame = serde_json::json!({
+            "schema_version": "timeline-frame/v1",
+            "truncated": false,
+            "series": [{"series_id": "s1", "buckets": buckets, "total": {"float": 0.0}, "gaps": []}],
+        });
+        thin_frame_buckets(&mut frame, 120);
+        let b = frame["series"][0]["buckets"].as_array().unwrap();
+        assert_eq!(b.len(), 120);
+        assert_eq!(b[0]["index"], 0);
+        assert_eq!(b[119]["index"], 999);
+        assert_eq!(frame["truncated"], true);
+        let mut small = serde_json::json!({"truncated": false, "series": [{"series_id": "s", "buckets": [1, 2, 3]}]});
+        thin_frame_buckets(&mut small, 120);
+        assert_eq!(small["series"][0]["buckets"].as_array().unwrap().len(), 3);
+        assert_eq!(small["truncated"], false);
+    }
+
+    #[test]
+    fn adaptive_vendor_cap_clamp_rounds_and_floor() {
+        let mib = 1024 * 1024usize;
+        let next = adaptive_vendor_cap(40 * mib, 51 * mib, None, 0).unwrap();
+        assert!(next < 64 && next >= 4, "next={next}");
+        assert!(next <= 16, "按比例收缩 next={next}");
+        assert!(adaptive_vendor_cap(40 * mib, 51 * mib, Some(500), 6).is_none());
+        assert!(adaptive_vendor_cap(40 * mib, 51 * mib, Some(4), 1).is_none());
+        assert!(adaptive_vendor_cap(40 * mib, 10 * mib, None, 0).is_none());
+        assert!(adaptive_vendor_cap(0, 51 * mib, None, 0).is_none());
+        let a = adaptive_vendor_cap(40 * mib, 51 * mib, Some(500), 1).unwrap();
+        assert!(a < 500, "单调下降 a={a}");
+        let b = adaptive_vendor_cap(40 * mib, 51 * mib, Some(500), 1).unwrap();
+        assert_eq!(a, b, "确定性");
+    }
+
+    #[test]
+    fn adaptive_tl_budget_clamp_rounds_and_missing_data() {
+        let mib = 1024 * 1024usize;
+        let default = 7 * mib;
+        let script = format!(
+            "<script id=\"timeline-data\" type=\"application/json\">{}</script>",
+            "x".repeat(5 * mib)
+        );
+        // overflow 1MiB → target = 5MiB − 1MiB − 256KiB。
+        let next = adaptive_tl_budget(&script, 17 * mib, default, default, 0).unwrap();
+        assert_eq!(next, 5 * mib - mib - 256 * 1024);
+        // 大超出量 → clamp 到下限 512KiB。
+        let next = adaptive_tl_budget(&script, 30 * mib, default, default, 0).unwrap();
+        assert_eq!(next, 512 * 1024);
+        // 已到下限仍超限 → 无法再收缩。
+        assert!(adaptive_tl_budget(&script, 30 * mib, 512 * 1024, default, 1).is_none());
+        // 轮数用尽。
+        assert!(adaptive_tl_budget(&script, 17 * mib, default, default, 4).is_none());
+        // 无 timeline-data（timeline=None）→ 不收缩。
+        assert!(adaptive_tl_budget("", 17 * mib, default, default, 0).is_none());
+    }
+
+    fn adaptive_temp_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "bh-output-adaptive-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn adaptive_case(tag: &str) -> (std::path::PathBuf, String) {
+        use bh_domain::ids::Id32;
+        use bh_domain::order::CanonicalOrderKey;
+        use bh_domain::quality::Quality;
+        use bh_domain::scope::AggregationScope;
+        use bh_domain::time::{Clock, SegmentId};
+        let dir = adaptive_temp_dir(tag);
+        let scope = AggregationScope::since_charged();
+        let source_id = Id32([7; 32]);
+        let key = CanonicalOrderKey {
+            clock: Clock::WallClock,
+            segment_id: SegmentId(1),
+            optional_time: None,
+            entity_key: bh_domain::entity::EntityKey(String::new()),
+            record_kind: bh_domain::ids::RecordKind::Aggregate,
+            metric_name: "checkin.meta".to_string(),
+            scope_key: scope.scope_key(),
+            source_id,
+            record_id: Id32([1; 32]),
+        };
+        let rec = bh_record::StandardRecord {
+            id: key.record_id,
+            order_key: key,
+            scope,
+            time: None,
+            values: std::collections::BTreeMap::new(),
+            quality: Quality::measured(),
+            warnings: Vec::new(),
+        };
+        let mut builder = bh_store::CaseBuilder::new(&dir).unwrap();
+        builder.insert_batch(&[rec]).unwrap();
+        builder.seal().unwrap();
+        // B2/Timeline 身份谓词：case checkin.meta source_id 恰为 1 且等于输入 source_id。
+        (dir, source_id.to_hex())
+    }
+
+    /// 40,000 行 ×400 字符源明细的大 view（默认预算下 JSON 数 MiB）。
+    fn big_timeline_view(
+        source_id: &str,
+        bh: Option<crate::bh_report_model::BhReportData>,
+    ) -> crate::history_timeline::HistoryTimelineView {
+        use bh_history_events::model::{Header, VersionGate};
+        let mut ctx = crate::history_timeline::TimelineContext::default();
+        let big_val = "x".repeat(400);
+        for i in 0..40_000i64 {
+            ctx.source_events
+                .push(crate::history_timeline::TimelineSourceEvent {
+                    source: "Event".into(),
+                    metric: "Activity Manager Proc".into(),
+                    event_type: "service".into(),
+                    start_ms: 1_700_000_000_000 + i * 1000,
+                    end_ms: 1_700_000_000_000 + i * 1000 + 500,
+                    value: format!("{big_val}-{i}"),
+                    opt: "10001".into(),
+                    wire_index: i as u64,
+                });
+        }
+        ctx.bh_report_data = bh;
+        let header = bh_history_events::HistoryEventsLine::Header(Header {
+            contract: bh_history_events::CONTRACT.to_string(),
+            source_id: source_id.to_string(),
+            report_version: 35,
+            version_gate: VersionGate {
+                min: 35,
+                max: 36,
+                passed: true,
+            },
+        });
+        crate::history_timeline::build_history_timeline_view_with_context(
+            &[header],
+            source_id,
+            35,
+            &ctx,
+        )
+    }
+
+    /// 以纯 ASCII 双列行膨胀 BhReportData 至约 `approx_json_bytes`（v2 会再渲染一份）。
+    fn inflated_bh_data(approx_json_bytes: usize) -> crate::bh_report_model::BhReportData {
+        use crate::bh_report_model::*;
+        let cell = "a".repeat(512);
+        let row_count = (approx_json_bytes / 1050).max(1);
+        let rows: Vec<BhRow> = (0..row_count)
+            .map(|_| BhRow::new(vec![cell.clone(), cell.clone()]))
+            .collect();
+        BhReportData {
+            system: BhSystemData {
+                realtime_text: "21h".into(),
+                sections: vec![BhSection {
+                    id: "inflated-inline".into(),
+                    title: "Inflated Inline:".into(),
+                    kind: BhSectionKind::Inline,
+                    tables: vec![BhTable {
+                        headers: vec!["Name".into(), "Value".into()],
+                        rows,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                sidebar: vec![],
+            },
+            ..Default::default()
+        }
+    }
+
+    fn tl_json_slice(html: &str) -> &str {
+        const OPEN: &str = "<script id=\"timeline-data\" type=\"application/json\">";
+        let start = html.find(OPEN).expect("缺 timeline-data 嵌入块") + OPEN.len();
+        let end = html[start..].find("</script>").unwrap() + start;
+        &html[start..end]
+    }
+
+    fn adaptive_v2_extra<'a>(
+        power: &'a crate::power_insights::PowerInsightsView,
+    ) -> crate::report_v2::HtmlV2Extra<'a> {
+        crate::report_v2::HtmlV2Extra {
+            power,
+            panel_notes: Vec::new(),
+            default_first_tab: Some("power".to_string()),
+            timeline_job_pairs: None,
+            suspend_chain: None,
+            connectivity: None,
+        }
+    }
+
+    fn adaptive_power_view(source_id: &str) -> crate::power_insights::PowerInsightsView {
+        crate::power_insights::build_power_insights(
+            &crate::power_insights::PowerInsightsInput {
+                raw_records: &[],
+                history_records: &[],
+                lock_facts: None,
+                clear_times_us: &[],
+                overflow_time_us: None,
+                report_version: Some(35),
+                raw_text: None,
+                vendor: None,
+                power_window: None,
+                report_timezone: None,
+                extra_packages: &[],
+                finding_windows: &[],
+                evidence_gate: true,
+                source_id,
+            },
+            &crate::power_insights::PowerInsightsConfig::default(),
+        )
+    }
+
+    /// 合成 oversized v2（大 bh-report-data 侧车＋大 timeline）：默认路径 >16MiB，
+    /// 自适应收缩后导出成功、≤16MiB、含采样注记与截断 notes；刚好不超限场景
+    /// 与默认路径逐字节一致且 notes 为空。
+    #[test]
+    fn adaptive_v2_oversized_shrinks_and_under_limit_byte_identical() {
+        let mib = 1024 * 1024usize;
+        let (dir, sid) = adaptive_case("v2");
+        let case = dir.clone();
+        let view0 = big_timeline_view(&sid, None);
+        let groups =
+            crate::history_timeline::build_stat_groups(CaseReader::open(&case).unwrap().records());
+        let j_default = tl_json_slice(
+            &crate::history_timeline::timeline_panel_with_job_pairs(&view0, &groups, None)
+                .unwrap()
+                .data_script,
+        )
+        .len();
+        assert!(
+            j_default > 3 * mib,
+            "前提：默认 timeline JSON 须足够大（{j_default}）"
+        );
+
+        // oversized：目标总长约 18MiB（bh 数据在 v2 计入 script＋渲染两份）。
+        let s_over = (18 * mib - j_default) / 2;
+        let view_over = big_timeline_view(&sid, Some(inflated_bh_data(s_over)));
+        let power = adaptive_power_view(&sid);
+        let out_over = dir.join("html-over");
+        let (manifest, notes) = export_html_v2_with_notes(
+            &case,
+            &out_over,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&view_over),
+            None,
+            adaptive_v2_extra(&power),
+        )
+        .expect("oversized v2 必须自适应收缩后成功");
+        let html = std::fs::read(out_over.join(HTML_REPORT_FILE)).unwrap();
+        assert!(html.len() <= crate::history_timeline::MAX_HTML_WITH_HISTORY_BYTES);
+        assert_eq!(notes.len(), 1, "收缩成功必须恰有一条截断注记");
+        assert!(notes[0].contains("自适应截断"), "notes={notes:?}");
+        let html_str = String::from_utf8_lossy(&html);
+        assert!(html_str.contains("id=\"tl-sampling-note\""));
+        assert!(html_str.contains("源明细按时间均匀抽样嵌入"));
+        let j_final = tl_json_slice(&html_str).len();
+        assert!(j_final < j_default, "timeline JSON 必须已收缩");
+        let payload: serde_json::Value =
+            serde_json::from_str(&tl_json_slice(&html_str).replace("\\u003c", "<")).unwrap();
+        assert_eq!(payload["meta"]["source_reason"], "byte_limit");
+        assert_eq!(payload["meta"]["source_sampled"], true);
+        assert!(manifest.output_file_sha256.is_some());
+
+        // 刚好不超限：目标总长约 15MiB；与默认公开入口逐字节一致、notes 为空。
+        let s_under = (15 * mib - j_default) / 2;
+        let view_under = big_timeline_view(&sid, Some(inflated_bh_data(s_under)));
+        let out_a = dir.join("html-under-a");
+        let out_b = dir.join("html-under-b");
+        export_html_v2(
+            &case,
+            &out_a,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&view_under),
+            None,
+            adaptive_v2_extra(&power),
+        )
+        .unwrap();
+        let (_m2, notes2) = export_html_v2_with_notes(
+            &case,
+            &out_b,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&view_under),
+            None,
+            adaptive_v2_extra(&power),
+        )
+        .unwrap();
+        let a = std::fs::read(out_a.join(HTML_REPORT_FILE)).unwrap();
+        let b = std::fs::read(out_b.join(HTML_REPORT_FILE)).unwrap();
+        assert_eq!(a, b, "未超限 v2 必须与默认路径逐字节一致");
+        assert!(notes2.is_empty(), "未收缩不得追加注记");
+        assert!(a.len() > 14 * mib && a.len() <= 16 * mib, "len={}", a.len());
+        let a_str = String::from_utf8_lossy(&a);
+        assert_eq!(
+            tl_json_slice(&a_str).len(),
+            j_default,
+            "未超限不得收缩 JSON"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// v1+timeline 共享同一 feedback 闭环：oversized 收缩成功；未超限逐字节一致。
+    #[test]
+    fn adaptive_v1_oversized_shrinks_and_under_limit_byte_identical() {
+        let mib = 1024 * 1024usize;
+        let (dir, sid) = adaptive_case("v1");
+        let case = dir.clone();
+        let view0 = big_timeline_view(&sid, None);
+        let groups =
+            crate::history_timeline::build_stat_groups(CaseReader::open(&case).unwrap().records());
+        let j_default = tl_json_slice(
+            &crate::history_timeline::timeline_panel_with_job_pairs(&view0, &groups, None)
+                .unwrap()
+                .data_script,
+        )
+        .len();
+        assert!(j_default > 3 * mib);
+
+        // v1 只嵌入一份 bh-report-data script：目标总长约 18MiB。
+        let s_over = 18 * mib - j_default - mib / 2;
+        let view_over = big_timeline_view(&sid, Some(inflated_bh_data(s_over)));
+        let out_over = dir.join("html-over");
+        let (_m, notes) = export_html_with_views_and_timeline_with_notes(
+            &case,
+            &out_over,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&view_over),
+            None,
+        )
+        .expect("oversized v1 必须自适应收缩后成功");
+        let html = std::fs::read(out_over.join(HTML_REPORT_FILE)).unwrap();
+        assert!(html.len() <= crate::history_timeline::MAX_HTML_WITH_HISTORY_BYTES);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("自适应截断"));
+        let html_str = String::from_utf8_lossy(&html);
+        assert!(html_str.contains("源明细按时间均匀抽样嵌入"));
+        assert!(tl_json_slice(&html_str).len() < j_default);
+
+        let s_under = 15 * mib - j_default - mib / 2;
+        let view_under = big_timeline_view(&sid, Some(inflated_bh_data(s_under)));
+        let out_a = dir.join("html-under-a");
+        let out_b = dir.join("html-under-b");
+        export_html_with_views_and_timeline(
+            &case,
+            &out_a,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&view_under),
+            None,
+        )
+        .unwrap();
+        let (_m2, notes2) = export_html_with_views_and_timeline_with_notes(
+            &case,
+            &out_b,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&view_under),
+            None,
+        )
+        .unwrap();
+        let a = std::fs::read(out_a.join(HTML_REPORT_FILE)).unwrap();
+        let b = std::fs::read(out_b.join(HTML_REPORT_FILE)).unwrap();
+        assert_eq!(a, b, "未超限 v1+timeline 必须与默认路径逐字节一致");
+        assert!(notes2.is_empty());
+        assert!(a.len() > 14 * mib && a.len() <= 16 * mib, "len={}", a.len());
+        let a_str = String::from_utf8_lossy(&a);
+        assert_eq!(tl_json_slice(&a_str).len(), j_default);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 收缩到下限仍超限 → 保留 ResourceLimit fail-closed（v2 无部分输出目录）。
+    #[test]
+    fn adaptive_fail_closed_when_floor_still_exceeds() {
+        let mib = 1024 * 1024usize;
+        let (dir, sid) = adaptive_case("floor");
+        let case = dir.clone();
+        let view = big_timeline_view(&sid, Some(inflated_bh_data(17 * mib)));
+        let power = adaptive_power_view(&sid);
+        let out = dir.join("html-floor");
+        let err = export_html_v2_with_notes(
+            &case,
+            &out,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&view),
+            None,
+            adaptive_v2_extra(&power),
+        )
+        .expect_err("非 timeline 主体超限必须 fail-closed");
+        match err {
+            OutputError::ResourceLimit(msg) => {
+                // v1 中间检查点或 v2 最终检查点先触发均可（两者都 fail-closed）。
+                assert!(
+                    msg.contains("html v2 exceeds")
+                        || msg.contains("html with history timeline exceeds"),
+                    "msg={msg}"
+                );
+                assert!(
+                    msg.contains("adaptive timeline/vendor truncation exhausted"),
+                    "msg={msg}"
+                );
+            }
+            other => panic!("期望 ResourceLimit，实际 {other:?}"),
+        }
+        assert!(!out.exists(), "fail-closed 不得创建输出目录");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

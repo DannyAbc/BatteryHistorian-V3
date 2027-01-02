@@ -1,14 +1,19 @@
-//! 输入装载：bugreport zip / `charge_logger.tar` / 解包目录 → 内存成员集合。
+//! 输入装载：bugreport zip / `charge_logger.tar` / `thermal_log.tar` / 板级与主
+//! bugreport 文本 / 解包目录 → 内存成员集合。
 //!
 //! 归档视为不可信数据：成员只驻内存、不按成员路径落盘、带 `..` 的成员名被跳过。
 //! 预算只计「实际读取的目标 section 字节」（`charge_logger_a*.csv`、
-//! `charge_log_*.log` / `mca_log_*.log`、MIUI power 资产，以及嵌套 zip 内的目标成员）；
-//! 无关大成员直接流式跳过，不计预算、不读入内存。CSV 主 section 始终优先读取，
-//! 其余目标成员在预算不足时跳过并显式登记（见 [`LoadBudget`] 与 [`InputBundle::truncated`]）。
+//! `charge_log_*.log` / `mca_log_*.log`、`thermal_log_*.csv`、`dumpstate_board.txt`、
+//! MIUI power 资产、主 bugreport 文本内流式截取的 smartpower/greezer dumpsys 段，
+//! 以及嵌套 zip 内的目标成员）；无关大成员直接流式跳过，不计预算、不读入内存。
+//! CSV 主 section 始终优先读取，其余目标成员在预算不足时跳过并显式登记
+//! （见 [`LoadBudget`] 与 [`InputBundle::truncated`]）。
 //! 单成员与原始容器仍有硬性防爆上限。tar 用自写的最小 ustar 读取器（512 字节头、
 //! `0`/`5` 类型、GNU `L` 长文件名、跳过 pax `x`/`g`；不校验 checksum）；嵌套 zip 按
 //! 流式局部头逐条展开、只读取目标 entry，仅在流式不支持（如数据描述符）时回退整包
-//! 展开。不引入新 crate。
+//! 展开。主 bugreport 文本（可达数百 MB）整文件流式扫描、只把目标 dumpsys 段与
+//! dumpstate 头行驻内存，整文件尺寸不受单成员上限约束（段字节仍受上限与预算约束）。
+//! 不引入新 crate。
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -22,6 +27,14 @@ use crate::error::ConvertError;
 
 /// bugreport 内的厂商私有产物名。
 pub const TAR_MEMBER: &str = "charge_logger.tar";
+/// 热日志 tar（内含 `thermal_log_YYYY_MM_DD.csv`）。
+pub const THERMAL_TAR_MEMBER: &str = "thermal_log.tar";
+/// 板级日志文本（THERMAL DUMP LOG 时序＋Charger 电源快照段）。
+pub const BOARD_MEMBER: &str = "dumpstate_board.txt";
+/// 主 bugreport 文本内截取的 dumpsys 段成员名后缀（`<txt 名>/smartpower` 等）。
+pub const SMARTPOWER_SECTION: &str = "smartpower";
+pub const GREEZER_SECTION: &str = "greezer";
+pub const DUMPSTATE_HEADER_SECTION: &str = "dumpstate-header";
 /// 单个成员硬上限（字节，防爆保护，与 section 预算无关）。
 pub const MAX_MEMBER_BYTES: u64 = 512 * 1024 * 1024;
 /// 目标 section 读取总预算默认值（字节）；CLI `--max-uncompressed-mb` 可调。
@@ -119,11 +132,17 @@ impl Loader {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputKind {
-    /// bugreport zip（只读取其中的 [`TAR_MEMBER`]）。
+    /// bugreport zip（读取其中的厂商 tar、板级文本与主文本目标段）。
     BugreportZip,
     /// 单独的 `charge_logger.tar`。
     ChargeLoggerTar,
-    /// 已解包的目录布局（`charge_logger_a*.csv`、`charge_log/`、`mca_log/`）。
+    /// 单独的 `thermal_log.tar`。
+    ThermalLogTar,
+    /// 单独的板级文本 `dumpstate_board.txt`。
+    BoardText,
+    /// 单独的主 bugreport 文本（只截取目标 dumpsys 段）。
+    BugreportText,
+    /// 已解包的目录布局（`charge_logger_a*.csv`、`charge_log/`、`mca_log/` 等）。
     Directory,
 }
 
@@ -132,6 +151,9 @@ impl InputKind {
         match self {
             InputKind::BugreportZip => "bugreport_zip",
             InputKind::ChargeLoggerTar => "charge_logger_tar",
+            InputKind::ThermalLogTar => "thermal_log_tar",
+            InputKind::BoardText => "board_text",
+            InputKind::BugreportText => "bugreport_text",
             InputKind::Directory => "directory",
         }
     }
@@ -221,8 +243,37 @@ pub fn load_input_with_budget(
     if &head == b"PK\x03\x04" {
         return load_zip(path, &label, budget);
     }
+    if path.extension().is_some_and(|e| *e == *"txt") {
+        let base = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if base == BOARD_MEMBER {
+            let mut loader = Loader::new(budget);
+            let mut files = Vec::new();
+            append_board_file(path, &mut files, &mut loader)?;
+            return finish(InputKind::BoardText, &label, files, loader);
+        }
+        if is_bugreport_text_name(&base) {
+            let mut loader = Loader::new(budget);
+            let mut files = Vec::new();
+            let file = File::open(path)?;
+            scan_bugreport_text(
+                std::io::BufReader::new(file),
+                &base,
+                &mut files,
+                &mut loader,
+            )?;
+            return finish(InputKind::BugreportText, &label, files, loader);
+        }
+    }
     if n < 4 || head == [0u8; 4] || path.extension().is_some_and(|e| *e == *"tar") {
-        return load_tar_file(path, InputKind::ChargeLoggerTar, &label, budget);
+        let kind = if label == THERMAL_TAR_MEMBER {
+            InputKind::ThermalLogTar
+        } else {
+            InputKind::ChargeLoggerTar
+        };
+        return load_tar_file(path, kind, &label, budget);
     }
     Err(ConvertError::usage(format!(
         "无法识别的输入 {}: 支持 bugreport zip、{TAR_MEMBER} 或解包目录",
@@ -267,7 +318,114 @@ fn is_vendor_payload(name: &str) -> bool {
     (base.starts_with("charge_logger_a") && base.ends_with(".csv"))
         || ((base.starts_with("charge_log_") || base.starts_with("mca_log_"))
             && base.ends_with(".log"))
+        || (base.starts_with("thermal_log_") && base.ends_with(".csv"))
+        || base == BOARD_MEMBER
         || is_miui_power_asset(name)
+}
+
+/// 主 bugreport 文本成员名（`bugreport-<device>-<build>-<ts>.txt`）。
+fn is_bugreport_text_name(name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    base.starts_with("bugreport-") && base.ends_with(".txt")
+}
+
+/// 流式扫描主 bugreport 文本：只截取 dumpstate 头行与 smartpower/greezer 两个
+/// dumpsys 段（段止于各自的 duration 行或下一个 `DUMP OF SERVICE` 头）。
+/// 整文件不落内存；截取的段按目标成员计预算与单成员硬上限。
+fn scan_bugreport_text<R: std::io::BufRead>(
+    reader: R,
+    txt_name: &str,
+    out: &mut Vec<SourceFile>,
+    loader: &mut Loader,
+) -> Result<(), ConvertError> {
+    let mut header: Option<String> = None;
+    let mut current: Option<(&'static str, Vec<u8>)> = None;
+    let finish_section = |current: &mut Option<(&'static str, Vec<u8>)>,
+                              out: &mut Vec<SourceFile>,
+                              loader: &mut Loader|
+     -> Result<(), ConvertError> {
+        if let Some((kind, bytes)) = current.take() {
+            let name = format!("{txt_name}/{kind}");
+            let size = bytes.len() as u64;
+            if size > loader.budget.max_member_bytes {
+                return Err(ConvertError::usage(format!(
+                    "主文本段 {name} 大小 {size} 超过上限 {}",
+                    loader.budget.max_member_bytes
+                )));
+            }
+            if loader.wants(&name, size) {
+                loader.read += size;
+                out.push(SourceFile { name, bytes });
+            } else {
+                loader.truncated.push(TruncatedMember {
+                    name,
+                    declared_bytes: size,
+                });
+            }
+        }
+        Ok(())
+    };
+    let mut reader = reader;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        // 主文本可能含二进制字节：与 decoders::text 同一 lossy 策略。
+        let raw = String::from_utf8_lossy(&buf);
+        let l = raw.trim_end_matches(['\r', '\n']);
+        if header.is_none() && l.starts_with("== dumpstate: ") {
+            header = Some(l.to_string());
+        }
+        if let Some((kind, buf)) = current.as_mut() {
+            let next_service = l.starts_with("DUMP OF SERVICE ");
+            let duration_end = l.starts_with("---------")
+                && l.contains(&format!("was the duration of dumpsys {kind},"));
+            if next_service || duration_end {
+                if duration_end {
+                    buf.extend_from_slice(l.as_bytes());
+                    buf.push(b'\n');
+                }
+                finish_section(&mut current, out, loader)?;
+                if next_service {
+                    // 下一段不是目标段时直接跳过；目标段在下方统一开启。
+                }
+            } else {
+                if buf.len() as u64 > loader.budget.max_member_bytes {
+                    return Err(ConvertError::usage(format!(
+                        "主文本段 {txt_name}/{kind} 超过上限 {}",
+                        loader.budget.max_member_bytes
+                    )));
+                }
+                buf.extend_from_slice(l.as_bytes());
+                buf.push(b'\n');
+                continue;
+            }
+        }
+        if l == "DUMP OF SERVICE smartpower:" {
+            current = Some((SMARTPOWER_SECTION, format!("{l}\n").into_bytes()));
+        } else if l == "DUMP OF SERVICE greezer:" {
+            current = Some((GREEZER_SECTION, format!("{l}\n").into_bytes()));
+        }
+    }
+    finish_section(&mut current, out, loader)?;
+    if let Some(h) = header {
+        let name = format!("{txt_name}/{DUMPSTATE_HEADER_SECTION}");
+        let bytes = format!("{h}\n").into_bytes();
+        let size = bytes.len() as u64;
+        if loader.wants(&name, size) {
+            loader.read += size;
+            out.push(SourceFile { name, bytes });
+        } else {
+            loader.truncated.push(TruncatedMember {
+                name,
+                declared_bytes: size,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// 按中央目录展开 zip 内目标成员（顶层 bugreport zip 与嵌套 zip 回退路径共用）。
@@ -281,7 +439,9 @@ fn append_zip_payload<R: Read + std::io::Seek>(
         let entry = archive
             .by_index(index)
             .map_err(|e| ConvertError::usage(format!("zip 目录项读取失败: {e}")))?;
-        if entry.is_dir() || !is_vendor_payload(entry.name()) {
+        // 板级文本由 load_zip/load_directory 显式读取（保持成员名不带前缀），这里跳过避免重复。
+        let base = entry.name().rsplit(['/', '\\']).next().unwrap_or(entry.name());
+        if entry.is_dir() || base == BOARD_MEMBER || !is_vendor_payload(entry.name()) {
             continue;
         }
         let Some(name) = normalize_name(entry.name()) else {
@@ -320,12 +480,38 @@ fn append_zip_payload<R: Read + std::io::Seek>(
     Ok(())
 }
 
+/// 读取板级文本成员（整文件驻内存，受单成员硬上限与 section 预算约束）。
+fn append_board_file(
+    path: &Path,
+    out: &mut Vec<SourceFile>,
+    loader: &mut Loader,
+) -> Result<(), ConvertError> {
+    let size = fs::metadata(path)?.len();
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| BOARD_MEMBER.to_string());
+    if !loader.wants(&name, size) {
+        loader.truncated.push(TruncatedMember {
+            name,
+            declared_bytes: size,
+        });
+        return Ok(());
+    }
+    let bytes = read_capped(path, loader.budget.max_member_bytes)?;
+    loader.read += bytes.len() as u64;
+    out.push(SourceFile { name, bytes });
+    Ok(())
+}
+
 fn load_zip(path: &Path, label: &str, budget: LoadBudget) -> Result<InputBundle, ConvertError> {
     let mut loader = Loader::new(budget);
     let file = File::open(path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| ConvertError::usage(format!("zip 打开失败: {e}")))?;
-    let mut hits: Vec<(String, u64)> = Vec::new();
+    let mut tar_hits: Vec<(String, u64)> = Vec::new();
+    let mut board_hits: Vec<(String, u64)> = Vec::new();
+    let mut text_hits: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         let zf = archive
             .by_index(i)
@@ -335,31 +521,90 @@ fn load_zip(path: &Path, label: &str, budget: LoadBudget) -> Result<InputBundle,
         }
         let name = zf.name().to_string();
         let base = name.rsplit(['/', '\\']).next().unwrap_or(&name);
-        if base == TAR_MEMBER {
-            hits.push((name, zf.size()));
+        if base == TAR_MEMBER || base == THERMAL_TAR_MEMBER {
+            tar_hits.push((name, zf.size()));
+        } else if base == BOARD_MEMBER {
+            board_hits.push((name, zf.size()));
+        } else if is_bugreport_text_name(base) {
+            text_hits.push(name);
         }
     }
-    hits.sort();
-    let Some((name, size)) = hits.into_iter().next() else {
-        let mut files = Vec::new();
-        append_zip_payload(&mut archive, "", &mut files, &mut loader)?;
-        return finish(InputKind::BugreportZip, label, files, loader);
-    };
-    if size > loader.budget.max_container_bytes {
-        return Err(ConvertError::usage(format!(
-            "zip 成员 {name} 声明大小 {size} 超过容器上限 {}",
-            loader.budget.max_container_bytes
-        )));
+    tar_hits.sort();
+    board_hits.sort();
+    text_hits.sort();
+    let mut files = Vec::new();
+    let has_tar = !tar_hits.is_empty();
+    for (name, size) in tar_hits {
+        if size > loader.budget.max_container_bytes {
+            return Err(ConvertError::usage(format!(
+                "zip 成员 {name} 声明大小 {size} 超过容器上限 {}",
+                loader.budget.max_container_bytes
+            )));
+        }
+        let parsed = {
+            let zf = archive
+                .by_name(&name)
+                .map_err(|e| ConvertError::usage(format!("zip 成员 {name} 读取失败: {e}")))?;
+            parse_tar_reader(zf, true, &mut loader)?
+        };
+        files.extend(finish_tar_payload(parsed, &mut loader)?);
     }
-    let parsed = {
+    if let Some((name, size)) = board_hits.into_iter().next() {
+        if size > loader.budget.max_member_bytes {
+            return Err(ConvertError::usage(format!(
+                "zip 成员 {name} 大小 {size} 超过上限 {}",
+                loader.budget.max_member_bytes
+            )));
+        }
+        if loader.wants(&name, size) {
+            let zf = archive
+                .by_name(&name)
+                .map_err(|e| ConvertError::usage(format!("zip 成员 {name} 读取失败: {e}")))?;
+            let mut bytes = Vec::new();
+            zf.take(loader.budget.max_member_bytes + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > loader.budget.max_member_bytes {
+                return Err(ConvertError::usage("zip 成员读取超过大小上限".to_string()));
+            }
+            loader.read += bytes.len() as u64;
+            files.push(SourceFile { name, bytes });
+        } else {
+            loader.truncated.push(TruncatedMember {
+                name,
+                declared_bytes: size,
+            });
+        }
+    }
+    if let Some(name) = text_hits.into_iter().next() {
         let zf = archive
             .by_name(&name)
             .map_err(|e| ConvertError::usage(format!("zip 成员 {name} 读取失败: {e}")))?;
-        parse_tar_reader(zf, true, &mut loader)?
-    };
-    let mut files = finish_tar_payload(parsed, &mut loader)?;
-    append_zip_payload(&mut archive, "bugreport", &mut files, &mut loader)?;
+        scan_bugreport_text(std::io::BufReader::new(zf), &name, &mut files, &mut loader)?;
+    }
+    let prefix = if has_tar { "bugreport" } else { "" };
+    append_zip_payload(&mut archive, prefix, &mut files, &mut loader)?;
     finish(InputKind::BugreportZip, label, files, loader)
+}
+
+/// 把 `--extra` 输入装载的成员并入主输入（重名保留先出现者；预算沿用主输入）。
+pub fn merge_bundles(
+    primary: InputBundle,
+    extras: Vec<InputBundle>,
+) -> Result<InputBundle, ConvertError> {
+    let mut files = primary.files;
+    let mut truncated = primary.truncated;
+    let mut read = primary.total_bytes;
+    for e in extras {
+        files.extend(e.files);
+        truncated.extend(e.truncated);
+        read += e.total_bytes;
+    }
+    let loader = Loader {
+        budget: primary.budget,
+        read,
+        truncated,
+    };
+    finish(primary.kind, &primary.label, files, loader)
 }
 
 fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, ConvertError> {
@@ -420,6 +665,51 @@ fn collect_miui_assets(
     Ok(())
 }
 
+/// 目录内的板级/热日志/主文本资产（与 charge_logger 布局并存）。
+fn collect_board_thermal_assets(
+    dir: &Path,
+    out: &mut Vec<SourceFile>,
+    loader: &mut Loader,
+) -> Result<(), ConvertError> {
+    for p in sorted_entries(dir)? {
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if name == THERMAL_TAR_MEMBER {
+            let size = fs::metadata(&p)?.len();
+            if size > loader.budget.max_container_bytes {
+                return Err(ConvertError::usage(format!(
+                    "成员 {name} 声明大小 {size} 超过容器上限 {}",
+                    loader.budget.max_container_bytes
+                )));
+            }
+            let parsed = parse_tar_reader(File::open(&p)?, true, loader)?;
+            out.extend(finish_tar_payload(parsed, loader)?);
+        } else if name == BOARD_MEMBER {
+            append_board_file(&p, out, loader)?;
+        } else if name.starts_with("thermal_log_") && name.ends_with(".csv") {
+            let size = fs::metadata(&p)?.len();
+            if loader.wants(&name, size) {
+                let bytes = read_capped(&p, loader.budget.max_member_bytes)?;
+                loader.read += bytes.len() as u64;
+                out.push(SourceFile { name, bytes });
+            } else {
+                loader.truncated.push(TruncatedMember {
+                    name,
+                    declared_bytes: size,
+                });
+            }
+        } else if is_bugreport_text_name(&name) {
+            let file = File::open(&p)?;
+            scan_bugreport_text(std::io::BufReader::new(file), &name, out, loader)?;
+        }
+    }
+    Ok(())
+}
+
 fn load_directory(
     dir: &Path,
     label: &str,
@@ -442,6 +732,7 @@ fn load_directory(
     if let Some(tar) = tar {
         let (mut files, mut loader) = parse_tar_file(&tar, budget)?;
         collect_miui_assets(dir, dir, 0, &mut files, &mut loader)?;
+        collect_board_thermal_assets(dir, &mut files, &mut loader)?;
         return finish(InputKind::ChargeLoggerTar, label, files, loader);
     }
     let mut files = Vec::new();
@@ -486,6 +777,7 @@ fn load_directory(
         }
     }
     collect_miui_assets(dir, dir, 0, &mut files, &mut loader)?;
+    collect_board_thermal_assets(dir, &mut files, &mut loader)?;
     finish(InputKind::Directory, label, files, loader)
 }
 
@@ -1379,5 +1671,213 @@ mod tests {
             LoadBudget::from_uncompressed_mb(1).max_section_bytes,
             1024 * 1024
         );
+    }
+
+    const SYNTH_BOARD: &str = "------ THERMAL DUMP LOG (/data/vendor/thermal/thermal.dump: 2027-01-02 11:20:26) ------\n01-02 11:20:26[COMMON][current 608000][brigntness 1435][battery 32900]\n------ Charger Battery current_now (/sys/class/power_supply/battery/current_now) ------\n1182000\n";
+
+    const SYNTH_MAIN: &str = "========================================================\n== dumpstate: 2027-01-02 11:19:57\n========================================================\nDUMP OF SERVICE other:\nirrelevant line\nDUMP OF SERVICE smartpower:\nsmart power (smartpower):\nUsageStats:\n#com.miui.home dur:66H vis=100ms top=90ms launch=2\n--------- 0.1s was the duration of dumpsys smartpower, ending at: 2027-01-02 11:21:26\nDUMP OF SERVICE greezer:\nGreezer History : \n2027-01-02T11:20:00.000000 - FZ uid = 10001 pid = [ 1 ]  reason : screen_off caller : 1 resCtrl:SENSOR\n--------- 0.05s was the duration of dumpsys greezer, ending at: 2027-01-02 11:20:55\nDUMP OF SERVICE input_method:\nirrelevant tail\n";
+
+    fn synth_thermal_tar() -> Vec<u8> {
+        let csv = b"date,time,flag\n2027-01-02,11:20:25,4\n";
+        let mut bytes = tar_member(
+            "data/vendor/thermal/log/thermal_log_2027_01_02.csv",
+            b'0',
+            csv,
+        );
+        bytes.extend(tar_member("unrelated/huge.bin", b'0', &[7u8; 2048]));
+        bytes.extend(tar_end());
+        bytes
+    }
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(format!(
+            "target/vendor-input-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write as _;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options: zip::write::SimpleFileOptions = Default::default();
+            for (name, data) in entries {
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        std::fs::write(path, cursor.get_ref()).unwrap();
+    }
+
+    /// zip 内板级文本/thermal tar/主文本目标段一并装载；无关大成员不计预算。
+    #[test]
+    fn zip_loads_board_thermal_tar_and_main_text_sections() {
+        let dir = tmp_dir("zip-new-assets");
+        let zip_path = dir.join("bugreport-test.zip");
+        let thermal_tar = synth_thermal_tar();
+        write_zip(
+            &zip_path,
+            &[
+                ("dumpstate_board.txt", SYNTH_BOARD.as_bytes()),
+                ("thermal_log.tar", &thermal_tar),
+                (
+                    "bugreport-test-CP2A-2027-01-02-11-19-57.txt",
+                    SYNTH_MAIN.as_bytes(),
+                ),
+                ("junk/huge.bin", &vec![0u8; 4 * 1024 * 1024]),
+            ],
+        );
+        let bundle = load_input_with_budget(&zip_path, small_budget()).unwrap();
+        let names = names(&bundle.files);
+        assert!(names.contains(&"dumpstate_board.txt"));
+        assert!(names.contains(&"data/vendor/thermal/log/thermal_log_2027_01_02.csv"));
+        assert!(names.contains(&"bugreport-test-CP2A-2027-01-02-11-19-57.txt/smartpower"));
+        assert!(names.contains(&"bugreport-test-CP2A-2027-01-02-11-19-57.txt/greezer"));
+        assert!(names.contains(&"bugreport-test-CP2A-2027-01-02-11-19-57.txt/dumpstate-header"));
+        let sp = bundle
+            .files
+            .iter()
+            .find(|f| f.basename() == "smartpower")
+            .unwrap();
+        let sp_text = String::from_utf8_lossy(&sp.bytes);
+        assert!(sp_text.starts_with("DUMP OF SERVICE smartpower:"));
+        assert!(sp_text.contains("ending at: 2027-01-02 11:21:26"));
+        assert!(!sp_text.contains("DUMP OF SERVICE greezer"));
+        assert!(!sp_text.contains("irrelevant"));
+        // 4 MiB 无关成员不占 1 MiB 预算；目标段全部读出。
+        assert!(!bundle.over_budget());
+        assert!(bundle.truncated.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 主文本段超预算：登记截断，不读入内存成员；板级文本不受影响。
+    #[test]
+    fn main_text_sections_over_budget_are_truncated() {
+        let dir = tmp_dir("main-budget");
+        let big_section = format!(
+            "== dumpstate: 2027-01-02 11:19:57\nDUMP OF SERVICE smartpower:\n{}\n--------- 0.1s was the duration of dumpsys smartpower, ending at: 2027-01-02 11:21:26\n",
+            "x".repeat(2 * 1024 * 1024)
+        );
+        let zip_path = dir.join("bugreport-test.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("dumpstate_board.txt", SYNTH_BOARD.as_bytes()),
+                ("bugreport-test-2027-01-02-11-19-57.txt", big_section.as_bytes()),
+            ],
+        );
+        let bundle = load_input_with_budget(&zip_path, small_budget()).unwrap();
+        assert!(bundle.files.iter().any(|f| f.name == "dumpstate_board.txt"));
+        assert!(bundle.files.iter().all(|f| f.basename() != "smartpower"));
+        assert!(bundle
+            .truncated
+            .iter()
+            .any(|t| t.name.ends_with("/smartpower") && t.declared_bytes > 2 * 1024 * 1024));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 目录布局：板级文本 + thermal tar + 主文本与 charge_logger 布局并存。
+    #[test]
+    fn directory_loads_board_and_thermal_and_main_text() {
+        let dir = tmp_dir("dir-new-assets");
+        std::fs::write(dir.join("dumpstate_board.txt"), SYNTH_BOARD).unwrap();
+        std::fs::write(dir.join("thermal_log.tar"), synth_thermal_tar()).unwrap();
+        std::fs::write(
+            dir.join("bugreport-test-2027-01-02-11-19-57.txt"),
+            SYNTH_MAIN,
+        )
+        .unwrap();
+        std::fs::write(dir.join("charge_logger_a.csv"), b"date,time\n").unwrap();
+        let bundle = load_input(&dir).unwrap();
+        let names = names(&bundle.files);
+        assert!(names.contains(&"dumpstate_board.txt"));
+        assert!(names.contains(&"charge_logger_a.csv"));
+        assert!(names.iter().any(|n| n.ends_with("thermal_log_2027_01_02.csv")));
+        assert!(names.iter().any(|n| n.ends_with("/greezer")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 单文件输入：板级文本 / 主文本 / thermal tar。
+    #[test]
+    fn single_file_inputs_board_main_and_thermal_tar() {
+        let dir = tmp_dir("single-file");
+        let board = dir.join("dumpstate_board.txt");
+        std::fs::write(&board, SYNTH_BOARD).unwrap();
+        let b = load_input(&board).unwrap();
+        assert_eq!(b.kind, InputKind::BoardText);
+        assert_eq!(b.files.len(), 1);
+
+        let main = dir.join("bugreport-test-2027-01-02-11-19-57.txt");
+        std::fs::write(&main, SYNTH_MAIN).unwrap();
+        let b = load_input(&main).unwrap();
+        assert_eq!(b.kind, InputKind::BugreportText);
+        assert!(b.files.iter().any(|f| f.basename() == "smartpower"));
+        assert!(b.files.iter().any(|f| f.basename() == "greezer"));
+        assert!(b.files.iter().any(|f| f.basename() == "dumpstate-header"));
+
+        let tar = dir.join("thermal_log.tar");
+        std::fs::write(&tar, synth_thermal_tar()).unwrap();
+        let b = load_input(&tar).unwrap();
+        assert_eq!(b.kind, InputKind::ThermalLogTar);
+        assert_eq!(b.files.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// --extra 合并：重名保留先出现者，内容身份重算。
+    #[test]
+    fn merge_bundles_dedupes_and_rehashes() {
+        let a = bundle_from_tar(
+            &tar_of(&[tar_member("charge_logger_a.csv", b'0', b"a,b\n")]),
+            InputKind::ChargeLoggerTar,
+            "charge_logger.tar",
+        )
+        .unwrap();
+        let b = bundle_from_tar(
+            &tar_of(&[
+                tar_member("charge_logger_a.csv", b'0', b"DIFFERENT\n"),
+                tar_member("dumpstate_board.txt", b'0', SYNTH_BOARD.as_bytes()),
+            ]),
+            InputKind::ChargeLoggerTar,
+            "extra.tar",
+        )
+        .unwrap();
+        let merged = merge_bundles(a.clone(), vec![b]).unwrap();
+        assert_eq!(merged.files.len(), 2);
+        assert_eq!(merged.files[0].bytes, b"a,b\n", "重名保留主输入");
+        assert_ne!(merged.sha256, a.sha256);
+        assert_eq!(merged.kind, a.kind);
+    }
+
+    /// 主文本含非 UTF-8 字节：lossy 读取，不报 I/O 错误（真机 bugreport 含二进制字节）。
+    #[test]
+    fn main_text_with_invalid_utf8_is_read_lossy() {
+        let dir = tmp_dir("main-binary");
+        let mut bytes = SYNTH_MAIN.as_bytes().to_vec();
+        bytes.extend_from_slice(&[0xff, 0xfe, 0x00, b'\n']);
+        let path = dir.join("bugreport-test-2027-01-02-11-19-57.txt");
+        std::fs::write(&path, bytes).unwrap();
+        let b = load_input(&path).unwrap();
+        assert!(b.files.iter().any(|f| f.basename() == "smartpower"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 主文本扫描：无 duration 行时段止于下一个 DUMP OF SERVICE。
+    #[test]
+    fn main_text_section_ends_at_next_service_without_duration() {
+        let dir = tmp_dir("main-no-duration");
+        let text = "== dumpstate: 2027-01-02 11:19:57\nDUMP OF SERVICE greezer:\nGreezer History : \n2027-01-02T11:20:00.000000 - SCREEN ON!\nDUMP OF SERVICE next:\nbody\n";
+        let path = dir.join("bugreport-test-2027-01-02-11-19-57.txt");
+        std::fs::write(&path, text).unwrap();
+        let b = load_input(&path).unwrap();
+        let gz = b.files.iter().find(|f| f.basename() == "greezer").unwrap();
+        let t = String::from_utf8_lossy(&gz.bytes);
+        assert!(t.contains("SCREEN ON!"));
+        assert!(!t.contains("DUMP OF SERVICE next"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

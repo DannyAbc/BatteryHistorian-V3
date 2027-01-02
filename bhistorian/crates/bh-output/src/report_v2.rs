@@ -14,6 +14,25 @@
 //! - v2（`--ui-v2`）新 UI 不新增整页 HTML SHA 冻结；只配结构/语义断言（DOM 结构、id/锚点、CSP 自包含、
 //!   关键内嵌 JSON 或代码锚点哈希）＋ Node `vm` 行为测试，必要时用 `tools/ui-check/cdp_v2_smoke.mjs` 真浏览器复核。
 //! - v2 共享的 v1 时间轴/B2/表格等继承块仍按其既有冻结测试保护；v2 自身外壳不引入新的整页冻结钉。
+//! - Timeline 字节自适应截断（2027-01-02）：仅当最终 HTML（v1+timeline 或本模块 assemble 后）
+//!   将超 `MAX_HTML_WITH_HISTORY_BYTES`（16MiB）时，`export_html_inner` 以 feedback 闭环（≤4 轮）
+//!   把共享面板构建预算收缩为 target＝当前 timeline-data JSON 实际长度−超出量−256KiB 安全余量，
+//!   clamp 到 [512KiB, 默认 7MiB 预算]；v1+timeline 与 v2 走同一面板构建路径，同源逐字节继承。
+//!   未超限输入走原路径、原预算、原字节（上述冻结不变式不受影响）；收缩到下限仍超限保留
+//!   ResourceLimit fail-closed。规则常量见 `history_timeline.rs` 顶部注释。
+//! - Vendor 渲染字节预算（2027-01-02）：timeline 收缩到下限后仍超限时，闭环继续按
+//!   `adaptive_vendor_cap` 收缩 vendor 每序列窗内点数（首轮基准 64、下限 4、独立 ≤6 轮，预算模式下 scopes 精简为全程、frames 宽度下限 24，
+//!   桶包络抽稀保留首末与桶内极值，卡片注记显式声明）；frames 查询宽度随 cap 联动
+//!   （800px→clamp(120, 800×cap/256)）；vendor 载荷计量含 section＋script_block＋scripts。
+//!   `render_vendor_r4_with_budget(None)` 与旧渲染逐字节一致。vendor 渲染置于闭环内同源重建（v1/v2 共用）。
+//! - 超限自适应顺序修订（2027-01-02，优先保住 Timeline/曲线分辨率）：
+//!   ① Timeline 紧凑载荷（省略 JS 未使用的 groups 原始行、重复 rust_tables 去重，采样与默认预算不变）；
+//!   ② Vendor scopes 精简为全程（24h/1h/高耗电时段视图省略，曲线点不抽稀）；
+//!   ③ 收缩 Vendor 每序列点数上限（桶包络抽稀，保留首末与极值；独立 ≤6 轮）；
+//!   ④ 仍超限才收缩 Timeline 采样预算（紧凑载荷下预算只约束可抽样部分，固定表+样本下限 256KiB，
+//!      pct 最低档允许 lane 24/curve 32/source 128；默认可见泳道优先保留至 2000 项；必要时回退同档最小抽样）。
+//!   默认可见泳道（cpu_running/kernel_uptime/job 等）在预算紧张时优先于隐藏泳道/源明细保留细节。
+//!   未超限输入仍走原路径、原字节；`timeline_panel_with_job_pairs_and_budget` 默认 compact=false 逐字节不变。
 
 use std::collections::BTreeMap;
 
@@ -129,6 +148,10 @@ pub struct HtmlV2Extra<'a> {
     /// 传给 Timeline 面板的 job_pairs：仅当用户显式传 `--job-pairs-input` 时给出；
     /// v2 自动聚合派生的 job_pairs 只进 Job Pairs 页签，不悄悄改变 Timeline 预计算载荷（守 AC-TL1）。
     pub timeline_job_pairs: Option<&'a crate::job_pairs::JobPairsView>,
+    /// read-time 休眠-唤醒链面（v2-only；None 时不渲染，v1 默认零漂移）。
+    pub suspend_chain: Option<&'a bh_timelines::suspend_chain::SuspendChainView>,
+    /// read-time 射频/网络/后台事实面（v2-only；None 时不渲染，v1 默认零漂移）。
+    pub connectivity: Option<&'a bh_timelines::connectivity_facts::ConnectivityFactsView>,
 }
 
 pub struct V2BuildContext<'a> {
@@ -151,6 +174,8 @@ pub struct V2BuildContext<'a> {
     pub fgs_lifecycle_events: &'a [crate::history_timeline::TimelineSourceEvent],
     pub overview_raw_text: Option<&'a str>,
     pub timeline_view: Option<&'a crate::history_timeline::HistoryTimelineView>,
+    pub suspend_chain: Option<&'a bh_timelines::suspend_chain::SuspendChainView>,
+    pub connectivity: Option<&'a bh_timelines::connectivity_facts::ConnectivityFactsView>,
 }
 
 /// 向非 v2 `v1_html` 的 `<style>` 内 `{tl_css}` 之前注入 `.pv2-root` 作用域 CSS。
@@ -332,6 +357,8 @@ pub fn assemble_v2_html(
         panel_notes: &extra.panel_notes,
         raw_inner: &raw_inners,
         timeline_view: ctx.timeline_view,
+        suspend_chain: ctx.suspend_chain,
+        connectivity: ctx.connectivity,
     };
 
     // 2. 首屏 key（仅在该页签实际挂载时采用）
@@ -370,6 +397,8 @@ pub fn assemble_v2_html(
     let sec_awl = crate::report_v2_panels::awl_section(&pctx);
     let sec_fgs = crate::report_v2_panels::fgs_section(&pctx);
     let sec_wmct = crate::report_v2_panels::wmct_section(&pctx);
+    let sec_suspend_chain = crate::report_v2_panels::suspend_chain_section(&pctx);
+    let sec_connectivity = crate::report_v2_panels::connectivity_section(&pctx);
 
     html = replace_section(&html, "tab-summary", &sec_summary)?;
     html = replace_section(&html, "tab-capabilities", &sec_caps)?;
@@ -435,7 +464,15 @@ pub fn assemble_v2_html(
     let tl_calibration =
         crate::report_v2_panels::timeline_calibration_panel(&pctx, first_key != "timeline");
     let tl_outer = format!("{ctx_bar}{tl_calibration}");
-    let insert_block = format!("{tl_outer}{sec_power}\n");
+    let mut insert_block = format!("{tl_outer}{sec_power}\n");
+    if let Some(s) = sec_suspend_chain {
+        insert_block.push_str(&s);
+        insert_block.push('\n');
+    }
+    if let Some(s) = sec_connectivity {
+        insert_block.push_str(&s);
+        insert_block.push('\n');
+    }
     html = format!("{}{}{}", &html[..ts2], insert_block, &html[ts2..]);
 
     // 统一顶层 `<section>` active class（确保全页恰 1 个 section.active）
@@ -458,10 +495,12 @@ pub fn assemble_v2_html(
         "jbc-diagnostics",
         "awl",
         "wmct",
+        "suspend-chain",
         "history-findings",
         "findings",
         "ctf",
         "gcf",
+        "connectivity",
         "capabilities",
         "series",
         "evidence",
@@ -583,6 +622,7 @@ pub fn assemble_v2_html(
             [
                 pick_first(&["job-pairs", "fgs", "jbc-diagnostics"], job_label),
                 pick_first(&["awl", "wmct"], lock_label),
+                pick("suspend-chain", "休眠链 Suspend"),
             ]
             .into_iter()
             .flatten()
@@ -598,6 +638,13 @@ pub fn assemble_v2_html(
         (
             "CPU".into(),
             [pick_first(&["ctf", "gcf"], "CPU 频率")]
+                .into_iter()
+                .flatten()
+                .collect(),
+        ),
+        (
+            "射频与网络".into(),
+            [pick("connectivity", "连接事实 Connectivity")]
                 .into_iter()
                 .flatten()
                 .collect(),
@@ -1060,7 +1107,9 @@ function applyCardRows(card) {
   var rows = [];
   for (var i = 0; i < tbody.rows.length; i++) rows.push(tbody.rows[i]);
   var attr = "data-k-hold";
-  if (key === "job") attr = "data-k-job";
+  if (key === "cov") attr = "data-k-cov";
+  else if (key === "job") attr = "data-k-job";
+  else if (key === "jobc") attr = "data-k-jobc";
   else if (key === "cpu") attr = "data-k-cpu";
   else if (key === "wake") attr = "data-k-wake";
   else if (key === "etw") attr = "data-k-etw";

@@ -1,7 +1,11 @@
 //! 解码器注册表：新增格式族 = 注册一个 [`Decoder`]，不改组装器与摄入内核。
 
 use crate::clock::Zone;
+use crate::decoders::xiaomi_board::XiaomiBoard;
+use crate::decoders::xiaomi_greezer::XiaomiGreezer;
 use crate::decoders::xiaomi_mca::XiaomiMca;
+use crate::decoders::xiaomi_smartpower::XiaomiSmartpower;
+use crate::decoders::xiaomi_thermal_csv::XiaomiThermalCsv;
 use crate::error::ConvertError;
 use crate::input::InputBundle;
 use crate::ir::IrBundle;
@@ -23,7 +27,13 @@ pub trait Decoder: Sync {
 
 /// 全部已实现的解码器（顺序稳定）。
 pub fn decoders() -> Vec<Box<dyn Decoder>> {
-    vec![Box::new(XiaomiMca)]
+    vec![
+        Box::new(XiaomiMca),
+        Box::new(XiaomiBoard),
+        Box::new(XiaomiThermalCsv),
+        Box::new(XiaomiSmartpower),
+        Box::new(XiaomiGreezer),
+    ]
 }
 
 /// 对输入逐一探测，只返回非 Absent 的族，按注册顺序。

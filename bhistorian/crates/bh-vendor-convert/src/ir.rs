@@ -49,7 +49,8 @@ pub struct IrSample {
 #[derive(Debug, Clone)]
 pub struct IrSeries {
     pub metric_name: String,
-    pub entity_ref: &'static str,
+    /// 实体引用（`hardware:battery`／`package:<name>`／`uid:<n>` 等）。
+    pub entity_ref: String,
     /// 契约单位（`VENDOR_UNITS` 之一）。
     pub unit: &'static str,
     pub samples: Vec<IrSample>,
@@ -68,7 +69,7 @@ impl IrSeries {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         metric_name: &str,
-        entity_ref: &'static str,
+        entity_ref: impl Into<String>,
         unit: &'static str,
         scale: i64,
         gap_threshold_s: u64,
@@ -78,7 +79,7 @@ impl IrSeries {
     ) -> Self {
         Self {
             metric_name: metric_name.to_string(),
-            entity_ref,
+            entity_ref: entity_ref.into(),
             unit,
             samples: Vec::new(),
             scale,
@@ -101,7 +102,9 @@ pub struct NotEmitted {
     pub source: &'static str,
     pub field: String,
     /// 理由码：`string_value` / `event` / `invalid_sensor` / `unit_unknown` /
-    /// `constant` / `identifier` / `duplicate_column` / `code_table_unknown` / `header_mismatch`。
+    /// `constant` / `identifier` / `duplicate_column` / `code_table_unknown` / `header_mismatch` /
+    /// `unit_not_registered`（单位已取证但不在契约词表）/ `time_anchor_unknown` /
+    /// `out_of_scope`（如上次开机段）。
     pub reason: &'static str,
     pub detail: String,
     /// 证据锚点（文件内行号或样本值）。

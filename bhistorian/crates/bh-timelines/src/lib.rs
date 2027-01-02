@@ -5,11 +5,13 @@
 pub mod activity;
 pub mod broadcasts;
 pub mod btime;
+pub mod connectivity_facts;
 pub mod csvline;
 pub mod dmesg;
 pub mod packages;
 pub mod subexp;
 pub mod supplemental;
+pub mod suspend_chain;
 pub mod wearable;
 
 pub use activity::{parse_activity, parse_activity_sections, ActivityLog, ActivityResult};

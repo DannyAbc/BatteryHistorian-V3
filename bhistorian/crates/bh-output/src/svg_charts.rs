@@ -547,6 +547,22 @@ fn line_chart_impl(
         html_escape(y_unit)
     ));
 
+    for g in gaps {
+        let gx0 = x_of(g.from_us).max(left);
+        let gx1 = x_of(g.to_us).min(left + plot_w);
+        if gx1 <= gx0 {
+            continue;
+        }
+        out.push_str(&format!(
+            "<rect x=\"{}\" y=\"{top}\" width=\"{}\" height=\"{plot_h}\" fill=\"url(#{hatch})\"><title>缺口/空窗：{} → {}（{} · 未采样，不连线）</title></rect>",
+            px(gx0),
+            px(gx1 - gx0),
+            html_escape(&tf.format_short(g.from_us)),
+            html_escape(&tf.format_short(g.to_us)),
+            html_escape(&format!("{}，{}", format_duration_us(g.to_us - g.from_us), g.reason)),
+        ));
+    }
+
     for b in bands {
         let bx0 = x_of(b.from_us).max(left);
         let bx1 = x_of(b.to_us).min(left + plot_w);
@@ -570,22 +586,6 @@ fn line_chart_impl(
                 html_escape(&b.tag)
             ));
         }
-    }
-
-    for g in gaps {
-        let gx0 = x_of(g.from_us).max(left);
-        let gx1 = x_of(g.to_us).min(left + plot_w);
-        if gx1 <= gx0 {
-            continue;
-        }
-        out.push_str(&format!(
-            "<rect x=\"{}\" y=\"{top}\" width=\"{}\" height=\"{plot_h}\" fill=\"url(#{hatch})\"><title>缺口/空窗：{} → {}（{} · 未采样，不连线）</title></rect>",
-            px(gx0),
-            px(gx1 - gx0),
-            html_escape(&tf.format_short(g.from_us)),
-            html_escape(&tf.format_short(g.to_us)),
-            html_escape(&format!("{}，{}", format_duration_us(g.to_us - g.from_us), g.reason)),
-        ));
     }
 
     let tick_font = if opts.large_font { 12 } else { 10 };
@@ -777,6 +777,17 @@ pub fn dual_line_chart_svg(
         px(width as f64 - right),
         html_escape(&unit_text)
     ));
+    for g in gaps {
+        let gx0 = x_of(g.from_us).max(left);
+        let gx1 = x_of(g.to_us).min(left + plot_w);
+        if gx1 <= gx0 {
+            continue;
+        }
+        out.push_str(&format!(
+            "<rect x=\"{}\" y=\"{top}\" width=\"{}\" height=\"{plot_h}\" fill=\"url(#{hatch})\"><title>缺口/空窗：{} → {}（未采样，不连线）</title></rect>",
+            px(gx0), px(gx1 - gx0), html_escape(&tf.format_short(g.from_us)), html_escape(&tf.format_short(g.to_us))
+        ));
+    }
     for b in bands {
         let bx0 = x_of(b.from_us).max(left);
         let bx1 = x_of(b.to_us).min(left + plot_w);
@@ -794,17 +805,6 @@ pub fn dual_line_chart_svg(
                 px(bx0 + 2.0), px(top + 12.0), html_escape(&b.tag)
             ));
         }
-    }
-    for g in gaps {
-        let gx0 = x_of(g.from_us).max(left);
-        let gx1 = x_of(g.to_us).min(left + plot_w);
-        if gx1 <= gx0 {
-            continue;
-        }
-        out.push_str(&format!(
-            "<rect x=\"{}\" y=\"{top}\" width=\"{}\" height=\"{plot_h}\" fill=\"url(#{hatch})\"><title>缺口/空窗：{} → {}（未采样，不连线）</title></rect>",
-            px(gx0), px(gx1 - gx0), html_escape(&tf.format_short(g.from_us)), html_escape(&tf.format_short(g.to_us))
-        ));
     }
 
     for i in 0..=4 {

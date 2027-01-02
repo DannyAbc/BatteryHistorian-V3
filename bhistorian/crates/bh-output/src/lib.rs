@@ -195,8 +195,9 @@ pub use power_window::{
     POWER_WINDOW_TOP_MAX,
 };
 pub use report::{
-    export_html, export_html_v2, export_html_with_job_pairs, export_html_with_views,
-    export_html_with_views_and_timeline, HTML_REPORT_FILE,
+    export_html, export_html_v2, export_html_v2_with_notes, export_html_with_job_pairs,
+    export_html_with_views, export_html_with_views_and_timeline,
+    export_html_with_views_and_timeline_with_notes, HTML_REPORT_FILE,
 };
 pub use report_v2::HtmlV2Extra;
 

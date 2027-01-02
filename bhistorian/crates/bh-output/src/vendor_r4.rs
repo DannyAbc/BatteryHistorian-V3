@@ -90,6 +90,13 @@ fn clock_tag(c: VendorClock) -> &'static str {
     }
 }
 
+/// 原始单位 count 只有在确实表示“事件/次数”语义时才能显示为“次”；
+/// 亮度、档位、冻结状态、使能位等 count 枚举保持原值标注，避免把 1435 亮度显示成 1435 次。
+fn count_is_event_semantics(metric: &str) -> bool {
+    let m = metric.to_ascii_lowercase();
+    m.ends_with("_count") || m.contains("cycle_count") || m.ends_with(".cc") || m.ends_with(".launch")
+}
+
 /// 循环次数孤立单点 0 毛刺检测：仅当两端都有正常正邻居时判定（边界点不判，
 /// 避免误判真实清零）。返回 (毛刺处数, 剔除毛刺后的值序列)；原始样本不改。
 fn cycle_glitch_stats(vals: &[f64]) -> (usize, Vec<f64>) {
@@ -118,43 +125,145 @@ fn fmt_cycle_val(v: f64) -> String {
     }
 }
 
+/// 窗内点桶包络抽稀：保留首末点＋每桶最小/最大点（按时间排序去重）。
+/// 返回（抽稀后点列, 窗内原始点数, 保留点数）；窗内点数 ≤ cap 时原样返回窗内点列。
+/// 确定性：桶边界由索引整除决定，不依赖浮点累加顺序。
+fn downsample_window_points(
+    pts: &[(i64, f64)],
+    from_us: i64,
+    to_us: i64,
+    cap: usize,
+) -> (Vec<(i64, f64)>, usize, usize) {
+    let win: Vec<(i64, f64)> = pts
+        .iter()
+        .copied()
+        .filter(|(t, v)| v.is_finite() && *t >= from_us && *t <= to_us)
+        .collect();
+    let raw_n = win.len();
+    let cap = cap.max(4);
+    if raw_n <= cap {
+        return (win, raw_n, raw_n);
+    }
+    let buckets = (cap / 2).max(2);
+    let mut kept: Vec<(i64, f64)> = Vec::with_capacity(cap + 2);
+    kept.push(win[0]);
+    for b in 0..buckets {
+        let lo = (b * raw_n) / buckets;
+        let hi = (((b + 1) * raw_n) / buckets).min(raw_n);
+        if hi <= lo {
+            continue;
+        }
+        let slice = &win[lo..hi];
+        let mut mn = slice[0];
+        let mut mx = slice[0];
+        for &p in slice.iter().skip(1) {
+            if p.1 < mn.1 {
+                mn = p;
+            }
+            if p.1 > mx.1 {
+                mx = p;
+            }
+        }
+        kept.push(mn);
+        if mx != mn {
+            kept.push(mx);
+        }
+    }
+    kept.push(win[raw_n - 1]);
+    kept.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    kept.dedup();
+    let kept_n = kept.len();
+    (kept, raw_n, kept_n)
+}
+
 pub fn render_vendor_r4(
     v: &VendorIngest,
     report_timezone: Option<&str>,
     drain_windows: &[(String, String, i64, i64)],
+) -> (String, String, String) {
+    render_vendor_r4_internal(v, report_timezone, drain_windows, None, false)
+}
+
+/// 字节预算入口：`max_points_per_series` 限制每个数值序列在单个窗口内进入 SVG 的
+/// 点数（桶包络抽稀，保留首末与桶内极值）。`None` 时与 `render_vendor_r4` 逐字节
+/// 一致（冻结不变式）；仅当最终 HTML 将超 16MiB 时由 report.rs 自适应闭环传入
+/// Some(cap) 收缩（缺口分段会使 envelope 按段抽稀失去总量约束，故事件触发式
+/// 大侧车需要总量预算）。抽稀发生时卡片注记显式声明渲染/窗内点数。
+pub fn render_vendor_r4_with_budget(
+    v: &VendorIngest,
+    report_timezone: Option<&str>,
+    drain_windows: &[(String, String, i64, i64)],
+    max_points_per_series: Option<usize>,
+) -> (String, String, String) {
+    let scopes_full_only = max_points_per_series.is_some();
+    render_vendor_r4_internal(v, report_timezone, drain_windows, max_points_per_series, scopes_full_only)
+}
+
+/// 仅收敛窗口 scopes（全程）而不抽稀曲线点的体积自适应入口；用于超 16MiB 时
+/// 优先保留 Timeline 与曲线分辨率，必要时再由 report.rs 传 Some(cap) 进一步抽稀。
+pub fn render_vendor_r4_compact(
+    v: &VendorIngest,
+    report_timezone: Option<&str>,
+    drain_windows: &[(String, String, i64, i64)],
+    max_points_per_series: Option<usize>,
+) -> (String, String, String) {
+    render_vendor_r4_internal(v, report_timezone, drain_windows, max_points_per_series, true)
+}
+
+fn render_vendor_r4_internal(
+    v: &VendorIngest,
+    report_timezone: Option<&str>,
+    drain_windows: &[(String, String, i64, i64)],
+    max_points_per_series: Option<usize>,
+    scopes_full_only: bool,
 ) -> (String, String, String) {
     let tf = TimeFormatter::new(report_timezone);
     let nav = "<button data-tab=\"vendor\">Vendor</button>".to_string();
 
     let mut infos: Vec<SeriesInfo<'_>> = Vec::new();
     let mut const_infos: Vec<&SeriesInfo<'_>> = Vec::new();
+    let mut single_infos: Vec<&SeriesInfo<'_>> = Vec::new();
     for s in &v.document.series {
         let mut vals: Vec<f64> = Vec::with_capacity(s.samples.len());
         for sm in &s.samples {
             vals.push(convert_vendor_value(&s.unit, sm.value).value);
         }
+        let n_samples = vals.len();
         let first_v = vals.first().copied().unwrap_or(0.0);
-        let is_const = vals.len() <= 1 || vals.iter().all(|v| (*v - first_v).abs() < 1e-12);
+        let all_equal = n_samples > 0 && vals.iter().all(|v| (*v - first_v).abs() < 1e-12);
+        let is_constant = n_samples >= 2 && all_equal;
         let dv0 = convert_vendor_value(&s.unit, 0);
-        let unit_label = dv0.unit_label.clone();
+        let mut unit_label = dv0.unit_label.clone();
         let m_lower = s.metric_name.to_ascii_lowercase();
         let is_state = vendor_state_text(&s.metric_name, &s.unit, 0).is_some();
+        if s.unit == "count" && !is_state && m_lower != "count" && !count_is_event_semantics(&s.metric_name) {
+            unit_label = "count（原始档位/计数）".to_string();
+        }
         let (group_key, group_title) = if is_state {
-            let what = if m_lower.contains("screen") {
-                "屏幕状态"
-            } else if m_lower.contains("thermal") {
-                "热等级状态"
+            let (cat_key, cat_title) = if m_lower.ends_with("screen_state") || m_lower == "screen_state" {
+                ("screen", "屏幕状态阶梯（亮屏/灭屏）")
+            } else if m_lower.ends_with("thermal_level")
+                || m_lower.ends_with("thermal.level")
+                || m_lower.ends_with("thermal.lvl")
+            {
+                ("thermal", "热等级状态阶梯（thermal_level）")
             } else {
-                "离散状态"
+                ("plug", "插拔/充电状态阶梯")
             };
             (
-                format!("state|{}", s.metric_name),
-                format!("{what}阶梯（{}）", s.unit),
+                format!("state|{cat_key}|{}", clock_tag(s.clock)),
+                cat_title.to_string(),
+            )
+        } else if m_lower.starts_with("greezer.frozen.") {
+            (
+                format!("frozen|{}", clock_tag(s.clock)),
+                "应用冻结状态（0=未冻结 / 1=冻结 · greezer）".to_string(),
             )
         } else if s.unit == "us" || s.unit == "ms" || s.unit == "s" {
+            let fam = family_of(&s.metric_name);
             (
-                format!("dur|{}", family_of(&s.metric_name)),
-                format!("时长类（ms）· {}", family_of(&s.metric_name)),
+                format!("dur|{}|{}", fam, clock_tag(s.clock)),
+                format!("时长类（ms）· {fam} 源组"),
             )
         } else {
             let seg_match = |keys: &[&str]| {
@@ -167,7 +276,15 @@ pub fn render_vendor_r4(
             let is_soc = seg_match(&[
                 "soc", "uisoc", "capacity", "ui_soc", "rsoc", "raw_soc", "mapped_soc",
             ]);
-            let kind = if unit_label == "mAh" {
+            let kind = if unit_label == "count（原始档位/计数）" {
+                if m_lower.contains("brightness") {
+                    "bright"
+                } else if m_lower.contains("_level") {
+                    "level"
+                } else {
+                    "rawcount"
+                }
+            } else if unit_label == "mAh" {
                 if m_lower == "rm" || m_lower.ends_with(".rm") {
                     "rm"
                 } else {
@@ -184,18 +301,6 @@ pub fn render_vendor_r4(
             } else {
                 "other"
             };
-            let label = match kind {
-                "rm" => "剩余电量 RM（mAh）".to_string(),
-                "cur" => "电流（mA，充电−/放电+ 约定见序列说明）".to_string(),
-                "volt" => "电压（mV）".to_string(),
-                "temp" => "温度（°C）".to_string(),
-                "pct" => "电量/健康百分比（%）".to_string(),
-                "mah" => "电量（mAh）".to_string(),
-                _ if !unit_label.is_empty() => format!("物理量（{unit_label}）"),
-                _ => "数值".to_string(),
-            };
-            // 精确尾段优先：循环次数 / BMS 满充 FCC / SOH / SOC 各自独立分组，
-            // 避免循环次数落进「物理量（次）」、SOC 与 SOH 混称「电量/健康百分比」。
             let (kind, label) = if is_cycle {
                 let t = if unit_label.is_empty() {
                     "电池循环次数（BMS）".to_string()
@@ -215,19 +320,35 @@ pub fn render_vendor_r4(
             } else if unit_label == "%" && is_soc {
                 ("soc", "剩余电量 SOC（%）".to_string())
             } else {
+                let label = match kind {
+                    "rm" => "剩余电量 RM（mAh）".to_string(),
+                    "cur" => "电流（mA，充电−/放电+；多来源同轴对比）".to_string(),
+                    "volt" => "电压（mV）".to_string(),
+                    "temp" => "温度（°C）".to_string(),
+                    "pct" => "电量/健康百分比（%）".to_string(),
+                    "mah" => "电量（mAh）".to_string(),
+                    "bright" => "屏幕亮度（原始 count）".to_string(),
+                    "level" => "档位/等级（原始 count：gpu/npu/cdsp 等）".to_string(),
+                    "rawcount" => "其他原始计数（count）".to_string(),
+                    _ if !unit_label.is_empty() => format!("数值（{unit_label}）"),
+                    _ => "数值".to_string(),
+                };
                 (kind, label)
             };
-            let fam = family_of(&s.metric_name);
+            let clock_suffix = match s.clock {
+                VendorClock::WallClock => String::new(),
+                c => format!(" · {}", clock_tag(c)),
+            };
             (
-                format!("{kind}|{fam}|{}", clock_tag(s.clock)),
-                format!("{label} · {fam} 源组"),
+                format!("{kind}|{}", clock_tag(s.clock)),
+                format!("{label}{clock_suffix}"),
             )
         };
         infos.push(SeriesInfo {
             s,
             metric_zh: vendor_metric_zh(&s.metric_name),
             unit_label,
-            is_constant: is_const,
+            is_constant,
             converted_vals: vals,
             group_key,
             group_title,
@@ -242,10 +363,15 @@ pub fn render_vendor_r4(
             const_infos.push(&infos[i]);
             continue;
         }
+        if info.s.samples.len() <= 1 {
+            single_infos.push(&infos[i]);
+            continue;
+        }
         groups.entry(info.group_key.clone()).or_default().push(i);
         group_titles.insert(info.group_key.clone(), info.group_title.clone());
     }
     const_infos.sort_by(|a, b| a.s.metric_name.cmp(&b.s.metric_name));
+    single_infos.sort_by(|a, b| a.s.metric_name.cmp(&b.s.metric_name));
 
     // 预设 scope 定义：full / 24h / 1h + 高耗电时段联动（dw:<idx>）
     struct ScopeDef {
@@ -270,7 +396,15 @@ pub fn render_vendor_r4(
             fixed_range: Some((0, 3_600_000_000i64)),
         },
     ];
-    for (i, (label, _, a, b)) in drain_windows.iter().take(8).enumerate() {
+    // 字节预算模式（仅超限时由自适应闭环启用）：窗口 scopes 精简为全程＋前 2 个
+    // 高耗电时段，降低卡片/泳道固定开销；未启用时 scopes 与旧版逐字节一致。
+    let budget_mode = max_points_per_series.is_some();
+    let scopes_compact = scopes_full_only || budget_mode;
+    if scopes_compact {
+        scopes.retain(|s| s.key == "full");
+    }
+    let dw_take = if scopes_compact { 0 } else { 8 };
+    for (i, (label, _, a, b)) in drain_windows.iter().take(dw_take).enumerate() {
         let _ = label;
         scopes.push(ScopeDef {
             key: format!("dw:{i}"),
@@ -314,9 +448,10 @@ pub fn render_vendor_r4(
             "序列总数",
             format_int_grouped(v.document.series.len() as i64),
             format!(
-                "常量折叠 {} 条 · 曲线序列 {} 条",
+                "恒值 {} 条 · 单点 {} 条 · 时间序列 {} 条",
                 const_infos.len(),
-                infos.len() - const_infos.len()
+                single_infos.len(),
+                v.document.series.len() - const_infos.len() - single_infos.len()
             ),
         ),
         (
@@ -352,26 +487,51 @@ pub fn render_vendor_r4(
     }
     h.push_str("</div>");
 
-    // 恒定参数徽章墙
-    if !const_infos.is_empty() {
-        h.push_str(&format!(
-            "<h3>全程恒定参数（{} 条已折叠为数值徽章，不占折行）</h3>\n<div class=\"pv2-kpis\">",
-            const_infos.len()
-        ));
-        for info in &const_infos {
-            let sm0 = info.s.samples.first().map(|sm| sm.value).unwrap_or(0);
-            let dv = convert_vendor_value(&info.s.unit, sm0);
+    // 常量/单点读数表（替代徽章墙）：区分“真恒值”与“仅 1 个样本的单点聚合”。
+    if !const_infos.is_empty() || !single_infos.is_empty() {
+        h.push_str("<div class=\"pv2-card\"><h3 style=\"margin-top:0\">全程恒定参数与单点读数（表格）</h3>");
+        h.push_str("<p class=\"pv2-note\"><strong>读数说明：</strong>“全程恒值”= 该序列有 ≥2 个样本且全程取值不变（配置/标定/状态读数，是水平常数而非趋势；单凭恒值不能说明耗电变化）；“单点读数/聚合”= 仅 1 个样本（采集时刻快照或时段聚合，不能证明全程不变）。真正随时间变化的价值曲线见下方趋势图；单个数值不画曲线以避免误读为趋势。电流符号约定：充电为负、放电为正（沿用厂商原始符号，未取反）。单位换算：uA→mA、uAh→mAh、uV→mV（÷1000），deci_celsius→°C（÷10），deci/centi_percent→%，count→次。</p>");
+        let render_table = |title: &str,
+                            note: &str,
+                            rows: &[&SeriesInfo<'_>],
+                            h: &mut String| {
+            if rows.is_empty() {
+                return;
+            }
             h.push_str(&format!(
-                "<div class=\"pv2-kpi\" title=\"{metric} · 声明单位 {unit} · 原始整数 {raw}\"><div class=\"pv2-kpi-label\">{zh}</div><div class=\"pv2-kpi-val\" style=\"font-size:16px\">{txt}</div><div class=\"pv2-kpi-sub\">{metric_short} · 恒值</div></div>",
-                metric = html_escape(&info.s.metric_name),
-                unit = html_escape(&info.s.unit),
-                raw = sm0,
-                zh = html_escape(&info.metric_zh),
-                txt = html_escape(&dv.text),
-                metric_short = html_escape(info.s.metric_name.split('.').next_back().unwrap_or(""))
+                "<details class=\"pv2-details\"><summary>{title}（{} 条 · 点击展开表格）</summary><p class=\"pv2-sub-note\">{note}</p><div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr><th>参数（中文名）</th><th>原始 metric</th><th>数值（已换算单位）</th><th>原始值 / 声明单位</th><th>样本数</th><th>来源族</th></tr></thead><tbody>",
+                rows.len()
             ));
-        }
-        h.push_str("</div>\n");
+            for info in rows {
+                let raw0 = info.s.samples.first().map(|sm| sm.value).unwrap_or(0);
+                let disp = vendor_state_text(&info.s.metric_name, &info.s.unit, raw0)
+                    .unwrap_or_else(|| convert_vendor_value(&info.s.unit, raw0).text);
+                h.push_str(&format!(
+                    "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{} {}</td><td>{}</td><td>{}</td></tr>",
+                    html_escape(&info.metric_zh),
+                    html_escape(&info.s.metric_name),
+                    html_escape(&disp),
+                    raw0,
+                    html_escape(&info.s.unit),
+                    info.s.samples.len(),
+                    html_escape(&family_of(&info.s.metric_name)),
+                ));
+            }
+            h.push_str("</tbody></table></div></details>");
+        };
+        render_table(
+            "全程恒值参数",
+            "有 ≥2 个样本且全程取值一致；用于核对模型参数/器件配置/状态读数，不构成趋势证据。",
+            &const_infos,
+            &mut h,
+        );
+        render_table(
+            "单点读数 / 时段聚合",
+            "仅 1 个样本：采集时刻快照或厂商时段聚合（如 smartpower 的包级 launch/top/vis 聚合）；不可据此判断随时间变化。",
+            &single_infos,
+            &mut h,
+        );
+        h.push_str("</div>");
     }
 
     // 预设工具条
@@ -406,8 +566,17 @@ pub fn render_vendor_r4(
         }
         h.push_str("</select></label>");
     }
-    h.push_str("<span class=\"pv2-note\">图例：━ vendor_reported（厂商上报·未独立校准）  ▨ 灰色斜纹＝声明缺口 PARTIAL_DATA</span></div>\n");
+    h.push_str("<span class=\"pv2-note\">图例：━ vendor_reported（厂商上报·未独立校准）  ▨ 灰色斜纹＝声明缺口 PARTIAL_DATA · 趋势图横轴为时间（非墙上时钟序列标注时钟域）</span></div>\n");
 
+    if budget_mode {
+        h.push_str(
+            "<p class=\"pv2-note\">字节预算模式：窗口 scopes 精简为全程（24h/1h/高耗电时段视图省略）；数值序列按每序列窗内点数上限桶包络抽稀（保留首末与桶内极值），各卡片注记声明渲染/窗内点数；frames 查询宽度同步收窄且 buckets 按宽度均匀抽稀（truncated=true）。完整分辨率见 vendor-extension 侧车。</p>\n",
+        );
+    } else if scopes_compact {
+        h.push_str(
+            "<p class=\"pv2-note\">体积自适应：为控制整页 HTML 体积，窗口 scopes 精简为全程（24h/1h/高耗电时段视图省略）；曲线采样点未抽稀，完整分辨率仍见 vendor-extension 侧车。</p>\n",
+        );
+    }
     // 各 scope 预渲染面板组（保留 #vendor-timeline 容器 id 兼容原样式与挂载点）
     h.push_str("<div id=\"vendor-timeline\">");
     for (si, sc) in scopes.iter().enumerate() {
@@ -441,19 +610,18 @@ pub fn render_vendor_r4(
                     if sc.key.starts_with("dw:") {
                         (fa.min(fb), if fb > fa { fb } else { fa + 60_000_000 })
                     } else {
-                        // 24h/1h 用 (fa=0, fb=窗口宽度 µs)
                         let w = fb.max(1);
                         let end = gmax;
                         (end - w, end)
                     }
                 }
             };
-            let span_us = (to_us - from_us).max(1);
 
-            // 本组样本计数
             let is_cycle_group = gkey.starts_with("cycle|");
             let mut cycle_notes: Vec<String> = Vec::new();
             let mut total_in_scope = 0usize;
+            let mut thin_raw = 0usize;
+            let mut thin_rendered = 0usize;
             let mut series_list: Vec<LineSeries> = Vec::new();
             let mut lanes: Vec<(String, Vec<StateSpan>)> = Vec::new();
             let mut gap_union: Vec<crate::svg_charts::GapSpan> = Vec::new();
@@ -497,7 +665,16 @@ pub fn render_vendor_r4(
                             text: txt,
                         });
                     }
-                    lanes.push((info.metric_zh.clone(), spans));
+                    let lane_label = if idxs.len() > 1 {
+                        format!(
+                            "{}（{}）",
+                            info.metric_zh,
+                            s.metric_name.split('.').next_back().unwrap_or("")
+                        )
+                    } else {
+                        info.metric_zh.clone()
+                    };
+                    lanes.push((lane_label, spans));
                 } else {
                     let pts: Vec<(i64, f64)> = s
                         .samples
@@ -507,6 +684,16 @@ pub fn render_vendor_r4(
                             (sm.t, val)
                         })
                         .collect();
+                    let pts = match max_points_per_series {
+                        Some(cap) => {
+                            let (thinned, raw_n, kept_n) =
+                                downsample_window_points(&pts, from_us, to_us, cap);
+                            thin_raw += raw_n;
+                            thin_rendered += kept_n;
+                            thinned
+                        }
+                        None => pts,
+                    };
                     if is_cycle_group {
                         let wvals: Vec<f64> = pts
                             .iter()
@@ -536,7 +723,8 @@ pub fn render_vendor_r4(
                     }
                     let label = if idxs.len() > 1 {
                         format!(
-                            "{}（{}）",
+                            "{} · {}（{}）",
+                            family_of(&s.metric_name),
                             info.metric_zh,
                             s.metric_name.split('.').next_back().unwrap_or("")
                         )
@@ -624,15 +812,29 @@ pub fn render_vendor_r4(
             } else {
                 format!(" · {}", cycle_notes.join(" · "))
             };
-            let _ = span_us;
+            let thin_note = if thin_raw > thin_rendered {
+                format!(
+                    " · 字节预算抽稀：渲染 {} / 窗内 {} 点（保留首末与桶内极值）",
+                    thin_rendered, thin_raw
+                )
+            } else {
+                String::new()
+            };
+            let series_note = if is_state {
+                format!(" · 状态泳道 {} 条", lanes.len())
+            } else {
+                format!(" · 曲线 {} 条", series_list.len())
+            };
 
             h.push_str(&format!(
-                "<div class=\"pv2-card\"><h3>{title}</h3><p class=\"pv2-note\">窗口 {range}（{dur}） · 窗内样本 {cnt} 点 · nature=vendor_reported{cycle_note}</p>{svg}</div>",
+                "<div class=\"pv2-card\"><h3>{title}</h3><p class=\"pv2-note\">窗口 {range}（{dur}） · 窗内样本 {cnt} 点{series_note} · nature=vendor_reported{cycle_note}{thin_note}</p>{svg}</div>",
                 title = html_escape(&gtitle),
                 range = html_escape(&tf.format_range(from_us, to_us)),
                 dur = html_escape(&format_duration_us(to_us - from_us)),
                 cnt = total_in_scope,
+                series_note = html_escape(&series_note),
                 cycle_note = html_escape(&cycle_note),
+                thin_note = html_escape(&thin_note),
                 svg = svg,
             ));
         }
@@ -644,14 +846,22 @@ pub fn render_vendor_r4(
 ",
     ); // close #vendor-timeline
 
-    // 全序列数值统计表（可读换算值）
-    h.push_str("<h3>序列数值统计（全序列 · 已换算单位）</h3>\n<div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr><th>序列（中文名 / 原 metric）</th><th>单位</th><th>点数</th><th>最新值</th><th>最小</th><th>最大</th><th>平均</th><th>有效跨度（可读）</th><th>缺口（次数/总时长）</th></tr></thead><tbody>\n");
+    // 全序列数值统计表（可读换算值，折叠并附列说明）
+    h.push_str(&format!(
+        "<details class=\"pv2-details\"><summary>序列数值统计（全序列 · 已换算单位 · {} 条 · 点击展开）</summary>",
+        infos.len()
+    ));
+    h.push_str("<p class=\"pv2-sub-note\"><strong>列说明：</strong>序列（中文名 / 原 metric）；单位=已换算单位（时长类单位列为“时长”，图表与统计以时长显示）；点数=有效样本数；最新值=按时间排序最后一个样本的换算值；最小/最大/平均=全序列换算值统计（平均为算术平均，非时间加权，不等同耗电）；有效跨度=valid_from→valid_to 对应可读时间（非墙上时钟序列单独注明时钟域）；缺口=声明 gaps 次数/总时长（PARTIAL_DATA 等，不补 0）。换算规则同上方说明；电流符号沿用厂商原值（充电−/放电+）。</p>\n");
+    h.push_str("<div class=\"pv2-table-wrap\"><table class=\"pv2-tbl\"><thead><tr><th>序列（中文名 / 原 metric）</th><th>单位</th><th>点数</th><th>最新值</th><th>最小</th><th>最大</th><th>平均</th><th>有效跨度（可读）</th><th>缺口（次数/总时长）</th></tr></thead><tbody>\n");
     for info in &infos {
         let s = info.s;
         let dv_last = s
             .samples
             .last()
-            .map(|sm| convert_vendor_value(&s.unit, sm.value).text)
+            .map(|sm| {
+                vendor_state_text(&s.metric_name, &s.unit, sm.value)
+                    .unwrap_or_else(|| convert_vendor_value(&s.unit, sm.value).text)
+            })
             .unwrap_or_else(|| "—".to_string());
         let vmin = info
             .converted_vals
@@ -668,7 +878,11 @@ pub fn render_vendor_r4(
         } else {
             f64::NAN
         };
-        let mut min_txt = if vmin.is_finite() {
+        let state_series = vendor_state_text(&s.metric_name, &s.unit, 0).is_some();
+        let mut min_txt = if state_series && vmin.is_finite() {
+            vendor_state_text(&s.metric_name, &s.unit, vmin.round() as i64)
+                .unwrap_or_else(|| format!("{}", vmin.round() as i64))
+        } else if vmin.is_finite() {
             format_converted_display(&info.unit_label, vmin)
         } else {
             "—".to_string()
@@ -684,12 +898,17 @@ pub fn render_vendor_r4(
                 }
             }
         }
-        let max_txt = if vmax.is_finite() {
+        let max_txt = if state_series && vmax.is_finite() {
+            vendor_state_text(&s.metric_name, &s.unit, vmax.round() as i64)
+                .unwrap_or_else(|| format!("{}", vmax.round() as i64))
+        } else if vmax.is_finite() {
             format_converted_display(&info.unit_label, vmax)
         } else {
             "—".to_string()
         };
-        let avg_txt = if vavg.is_finite() {
+        let avg_txt = if state_series && vavg.is_finite() {
+            format!("枚举码均值 {:.2}", vavg)
+        } else if vavg.is_finite() {
             format_converted_display(&info.unit_label, vavg)
         } else {
             "—".to_string()
@@ -713,7 +932,9 @@ pub fn render_vendor_r4(
         } else {
             format!("{} 处 / {}", s.gaps.len(), format_duration_us(gap_us))
         };
-        let unit_disp = if info.unit_label.is_empty() {
+        let unit_disp = if state_series {
+            "状态（枚举码）".to_string()
+        } else if info.unit_label.is_empty() {
             "时长".to_string()
         } else {
             info.unit_label.clone()
@@ -732,7 +953,7 @@ pub fn render_vendor_r4(
             html_escape(&gap_txt),
         ));
     }
-    h.push_str("</tbody></table></div>\n");
+    h.push_str("</tbody></table></div></details>\n");
 
     // 原始 µs / reason_code 明细折叠区（保留 p34/cli_m4 字符串与审计追溯）
     let mut raw_rows = String::new();
@@ -899,4 +1120,52 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn window_downsample_preserves_endpoints_extrema_and_cap() {
+        let pts: Vec<(i64, f64)> = (0..5000i64)
+            .map(|i| (1_700_000_000_000_000 + i * 1_000_000, (i % 97) as f64))
+            .collect();
+        let from = pts[0].0;
+        let to = pts[4999].0;
+        let (kept, raw_n, kept_n) = downsample_window_points(&pts, from, to, 200);
+        assert_eq!(raw_n, 5000);
+        assert!(kept_n <= 202, "kept={kept_n}");
+        assert_eq!(kept.first().copied(), Some(pts[0]));
+        assert_eq!(kept.last().copied(), Some(pts[4999]));
+        assert!(kept.windows(2).all(|w| w[0].0 <= w[1].0));
+        let gmin = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let gmax = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        assert!(kept.iter().any(|p| p.1 == gmin));
+        assert!(kept.iter().any(|p| p.1 == gmax));
+        let (kept2, _, _) = downsample_window_points(&pts, from, to, 200);
+        assert_eq!(kept, kept2, "deterministic");
+        let (small, raw_s, kept_s) = downsample_window_points(&pts[..10], from, to, 200);
+        assert_eq!((raw_s, kept_s), (10, 10));
+        assert_eq!(small.len(), 10);
+    }
+
+    #[test]
+    fn vendor_budget_none_byte_identical_and_some_thins_with_note() {
+        let vals: Vec<(i64, i64)> = (0..4000i64).map(|i| (i, 1000 + (i % 131) * 7)).collect();
+        let v = ingest(vec![series("board.thermal.current", "uA", &vals)]);
+        let (nav0, h0, s0) = render_vendor_r4(&v, Some("Asia/Shanghai"), &[]);
+        let (nav1, h1, s1) =
+            render_vendor_r4_with_budget(&v, Some("Asia/Shanghai"), &[], None);
+        assert_eq!(nav0, nav1, "None 预算 nav 逐字节不变");
+        assert_eq!(h0, h1, "None 预算 html 逐字节不变");
+        assert_eq!(s0, s1, "None 预算 script 逐字节不变");
+        let (_, h2, _) = render_vendor_r4_with_budget(&v, Some("Asia/Shanghai"), &[], Some(200));
+        assert!(h2.contains("字节预算抽稀：渲染"), "抽稀注记缺失");
+        assert!(h2.len() < h1.len(), "抽稀后 HTML 应更小: {} vs {}", h2.len(), h1.len());
+        let rendered = |h: &str| -> usize {
+            h.split("data-rendered-points=\"")
+                .skip(1)
+                .filter_map(|s| s.split('"').next())
+                .filter_map(|s| s.parse::<usize>().ok())
+                .sum()
+        };
+        assert!(rendered(&h2) < rendered(&h1), "渲染点数应下降");
+    }
+
 }

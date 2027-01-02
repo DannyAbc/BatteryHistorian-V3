@@ -203,6 +203,126 @@ pub struct AiPowerFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_coverage: Option<AiModelCoverage>,
     pub warnings: Vec<String>,
+    /// F1：deep doze 放电 mAh（battery.discharge total_mah_deep_doze；缺记录/字段→null，不补 0）。
+    #[serde(default)]
+    pub deep_doze_discharge_mah: Option<f64>,
+    /// F1：light doze 放电 mAh（battery.discharge total_mah_light_doze；缺记录/字段→null，不补 0）。
+    #[serde(default)]
+    pub light_doze_discharge_mah: Option<f64>,
+    /// F1：screen doze 放电 mAh（battery.discharge total_mah_screen_doze；缺记录/字段→null，不补 0）。
+    #[serde(default)]
+    pub screen_doze_discharge_mah: Option<f64>,
+    /// F1：doze 包含关系注记（deep/light/screen doze ⊂ screen_off ⊂ total，禁止相加）。
+    #[serde(default)]
+    pub doze_subset_note: Option<String>,
+    /// F2：射频/网络控制器口径事实（全部来自既有 canonical records；缺记录→null）。
+    #[serde(default)]
+    pub radio_network_facts: Option<AiRadioNetworkFacts>,
+    /// F2：口径注记（模型估算 vs 设备上报、coverage_ratio 定义与阈值等）。
+    #[serde(default)]
+    pub caliber_notes: Vec<String>,
+    /// F3：窗口端点语义注记（端点＝最后电池历史/checkin 锚点；与 dumpstate 快照存在边界差）。
+    #[serde(default)]
+    pub window_semantics: Option<AiWindowSemantics>,
+}
+
+/// F1：doze 包含关系固定注记（子集关系，禁止相加）。
+pub const DOZE_SUBSET_NOTE_ZH: &str =
+    "deep/light/screen doze ⊂ screen_off ⊂ total：doze 拆分与 screen_off 均为 discharge_total_mah 的子集，禁止相加。";
+
+/// F2：口径固定注记（模型估算 vs 设备上报；coverage_ratio 定义与阈值；窗口口径；信号口径；模型 0 值）。
+pub const CALIBER_NOTES_ZH: &[&str] = &[
+    "power.use.* 为 checkin 模型估算（pwi 口径）；控制器 rail 为设备上报口径；二者不可混加。",
+    "coverage_ratio = app_power_sum_mah / model_total_mah；POWER_MODEL_LOW_COVERAGE 阈值 <0.3。",
+    "model_total_mah = computed drain；discharge_total_mah = 窗口内 discharge step 之和；二者口径不同。",
+    "system.signal_strength 仅蜂窝；无 SIM 时 none_or_unknown=100% 不代表 WiFi 无信号。",
+    "power.use.wifi=0 等模型 0 值不等于该分量不耗电（对照 radio_network_facts 与流量）。",
+    "per-UID 流量归因以 canonical app.network（checkin nt 行）为准；CHECKIN NETSTATS 段可能仅含 uid=-1 all 聚合。",
+];
+
+/// F3：窗口端点语义固定注记（不硬编码样本数值）。
+pub const WINDOW_SEMANTICS_NOTE_ZH: &str =
+    "窗口端点＝最后电池历史/checkin 锚点，早于 dumpstate 瞬时快照（秒级边界差）；总量为窗口内 step 之和，\
+     与 human-readable dump 的瞬时读数存在边界差；checkin 与 human-readable dump 为两次独立快照\
+     （fg 等时长可有秒级差）。";
+
+/// F2：控制器耗电与 rx/tx/idle 时长（设备上报口径；缺字段→null）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiControllerFacts {
+    /// rail 耗电 mAh（power_mah，缺则 monitored_rail_charge_consumed_mah）。
+    pub rail_mah: Option<f64>,
+    pub rx_time_msec: Option<f64>,
+    /// tx 时长＝tx_*_time_msec 之和（无任一 tx 字段→null）。
+    pub tx_time_msec: Option<f64>,
+    pub idle_time_msec: Option<f64>,
+}
+
+/// F2：蓝牙控制器条目（app.bluetooth_controller 可能多条；无 idle 口径）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiBluetoothControllerFacts {
+    pub rail_mah: Option<f64>,
+    pub rx_time_msec: Option<f64>,
+    pub tx_time_msec: Option<f64>,
+}
+
+/// F2：全局网络流量 bytes（system.global_network；缺字段→null）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiGlobalNetworkFacts {
+    pub wifi_bytes_rx: Option<f64>,
+    pub wifi_bytes_tx: Option<f64>,
+    pub mobile_bytes_rx: Option<f64>,
+    pub mobile_bytes_tx: Option<f64>,
+    pub bt_bytes_rx: Option<f64>,
+    pub bt_bytes_tx: Option<f64>,
+}
+
+/// F2：信号强度时长分布 msec（蜂窝 system.signal_strength／WiFi system.wifi_signal_strength）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiSignalTimeFacts {
+    /// 蜂窝 none_or_unknown_time_msec；WiFi 记录为 none_time_msec（同位映射）。
+    pub none_or_unknown_msec: Option<f64>,
+    pub poor_msec: Option<f64>,
+    pub moderate_msec: Option<f64>,
+    pub good_msec: Option<f64>,
+    pub great_msec: Option<f64>,
+}
+
+/// F2：射频/网络控制器口径事实（缺记录→null；蓝牙缺记录→null，多条→数组）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiRadioNetworkFacts {
+    pub modem_controller: Option<AiControllerFacts>,
+    pub wifi_controller: Option<AiControllerFacts>,
+    pub bluetooth_controller: Option<Vec<AiBluetoothControllerFacts>>,
+    pub global_network: Option<AiGlobalNetworkFacts>,
+    pub cellular_signal_time: Option<AiSignalTimeFacts>,
+    pub wifi_signal_time: Option<AiSignalTimeFacts>,
+    /// F2：per-UID 流量 top 10（canonical app.network＝checkin nt 行；CHECKIN NETSTATS
+    /// 可能仅含 all 聚合，per-UID 归因以 canonical 为准）。按 WiFi rx+tx 降序。
+    #[serde(default)]
+    pub uid_traffic_top: Vec<AiUidTraffic>,
+}
+
+/// F2：单 UID 流量事实（bytes；since-charged 口径）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AiUidTraffic {
+    pub entity_key: String,
+    pub wifi_bytes_rx: f64,
+    pub wifi_bytes_tx: f64,
+    pub mobile_bytes_rx: f64,
+    pub mobile_bytes_tx: f64,
+}
+
+/// F3：窗口端点语义（语义注记＋可选窗口端点锚点 us＝window.to）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiWindowSemantics {
+    pub note_zh: String,
+    pub window_end_anchor_us: Option<i64>,
 }
 
 /// N-4：AI-context 模型低估覆盖摘要（与 power_insights::ModelCoverageView 同判据）。
@@ -246,6 +366,94 @@ fn first_numeric(records: &[bh_record::StandardRecord], metric: &str, key: &str)
         .iter()
         .find(|r| r.order_key.metric_name == metric)
         .and_then(|r| numeric(r, key))
+}
+
+/// F2：tx 时长＝记录内 tx_*_time_msec 之和（无任一 tx 字段→null，不补 0）。
+fn tx_time_msec(rec: &bh_record::StandardRecord) -> Option<f64> {
+    let mut sum: Option<f64> = None;
+    for key in rec.values.keys() {
+        if key.starts_with("tx_") && key.ends_with("_time_msec") {
+            if let Some(value) = numeric(rec, key) {
+                sum = Some(sum.unwrap_or(0.0) + value);
+            }
+        }
+    }
+    sum
+}
+
+/// F2：控制器 rail/rx/tx/idle（rail 取 power_mah，缺则 monitored_rail_charge_consumed_mah）。
+fn controller_facts(rec: &bh_record::StandardRecord) -> AiControllerFacts {
+    AiControllerFacts {
+        rail_mah: numeric(rec, "power_mah")
+            .or_else(|| numeric(rec, "monitored_rail_charge_consumed_mah")),
+        rx_time_msec: numeric(rec, "rx_time_msec"),
+        tx_time_msec: tx_time_msec(rec),
+        idle_time_msec: numeric(rec, "idle_time_msec"),
+    }
+}
+
+/// F2：信号时长分布（WiFi 记录的 none_time_msec 映射到 none_or_unknown_msec）。
+fn signal_time_facts(rec: &bh_record::StandardRecord) -> AiSignalTimeFacts {
+    AiSignalTimeFacts {
+        none_or_unknown_msec: numeric(rec, "none_or_unknown_time_msec")
+            .or_else(|| numeric(rec, "none_time_msec")),
+        poor_msec: numeric(rec, "poor_time_msec"),
+        moderate_msec: numeric(rec, "moderate_time_msec"),
+        good_msec: numeric(rec, "good_time_msec"),
+        great_msec: numeric(rec, "great_time_msec"),
+    }
+}
+
+/// F2：射频/网络口径事实（全部取自既有 canonical records；缺记录→null）。
+fn radio_network_facts(records: &[bh_record::StandardRecord]) -> AiRadioNetworkFacts {
+    let first = |metric: &str| {
+        records
+            .iter()
+            .find(|r| r.order_key.metric_name == metric)
+    };
+    let bluetooth: Vec<_> = records
+        .iter()
+        .filter(|r| r.order_key.metric_name == "app.bluetooth_controller")
+        .map(|r| AiBluetoothControllerFacts {
+            rail_mah: numeric(r, "power_mah")
+                .or_else(|| numeric(r, "monitored_rail_charge_consumed_mah")),
+            rx_time_msec: numeric(r, "rx_time_msec"),
+            tx_time_msec: tx_time_msec(r),
+        })
+        .collect();
+    let mut uid_traffic: Vec<AiUidTraffic> = records
+        .iter()
+        .filter(|r| r.order_key.metric_name == "app.network")
+        .map(|r| AiUidTraffic {
+            entity_key: r.order_key.entity_key.0.clone(),
+            wifi_bytes_rx: numeric(r, "wifi_bytes_rx").unwrap_or(0.0),
+            wifi_bytes_tx: numeric(r, "wifi_bytes_tx").unwrap_or(0.0),
+            mobile_bytes_rx: numeric(r, "mobile_bytes_rx").unwrap_or(0.0),
+            mobile_bytes_tx: numeric(r, "mobile_bytes_tx").unwrap_or(0.0),
+        })
+        .collect();
+    uid_traffic.sort_by(|a, b| {
+        (b.wifi_bytes_rx + b.wifi_bytes_tx)
+            .total_cmp(&(a.wifi_bytes_rx + a.wifi_bytes_tx))
+            .then_with(|| a.entity_key.cmp(&b.entity_key))
+    });
+    uid_traffic.truncate(10);
+    AiRadioNetworkFacts {
+        uid_traffic_top: uid_traffic,
+        modem_controller: first("system.modem_controller").map(controller_facts),
+        wifi_controller: first("system.wifi_controller").map(controller_facts),
+        bluetooth_controller: (!bluetooth.is_empty()).then_some(bluetooth),
+        global_network: first("system.global_network").map(|r| AiGlobalNetworkFacts {
+            wifi_bytes_rx: numeric(r, "wifi_bytes_rx"),
+            wifi_bytes_tx: numeric(r, "wifi_bytes_tx"),
+            mobile_bytes_rx: numeric(r, "mobile_bytes_rx"),
+            mobile_bytes_tx: numeric(r, "mobile_bytes_tx"),
+            bt_bytes_rx: numeric(r, "bt_bytes_rx"),
+            bt_bytes_tx: numeric(r, "bt_bytes_tx"),
+        }),
+        cellular_signal_time: first("system.signal_strength").map(signal_time_facts),
+        wifi_signal_time: first("system.wifi_signal_strength").map(signal_time_facts),
+    }
 }
 
 fn top_metric_rows(
@@ -946,7 +1154,7 @@ fn detail_summary_v2(
 /// 派生 ai-context（确定性；预算截断按固定顺序）。显式 job-pairs 缺席时读取 case 封存副本。
 pub fn derive_power_facts(
     records: &[bh_record::StandardRecord],
-    _window: &SummaryWindow,
+    window: &SummaryWindow,
 ) -> PowerFacts {
     let model_total_mah = first_numeric(records, "power.summary", "computed_power_mah");
     let discharge_total_mah = first_numeric(records, "battery.discharge", "total_mah");
@@ -1030,6 +1238,28 @@ pub fn derive_power_facts(
         vendor_current_audit: None,
         model_coverage,
         warnings,
+        deep_doze_discharge_mah: first_numeric(
+            records,
+            "battery.discharge",
+            "total_mah_deep_doze",
+        ),
+        light_doze_discharge_mah: first_numeric(
+            records,
+            "battery.discharge",
+            "total_mah_light_doze",
+        ),
+        screen_doze_discharge_mah: first_numeric(
+            records,
+            "battery.discharge",
+            "total_mah_screen_doze",
+        ),
+        doze_subset_note: Some(DOZE_SUBSET_NOTE_ZH.to_string()),
+        radio_network_facts: Some(radio_network_facts(records)),
+        caliber_notes: CALIBER_NOTES_ZH.iter().map(|note| note.to_string()).collect(),
+        window_semantics: Some(AiWindowSemantics {
+            note_zh: WINDOW_SEMANTICS_NOTE_ZH.to_string(),
+            window_end_anchor_us: window.to,
+        }),
     }
 }
 
@@ -1896,5 +2126,228 @@ mod tests {
         assert!(derive_power_facts(&missing, &window)
             .model_coverage
             .is_none());
+    }
+
+    fn empty_window() -> SummaryWindow {
+        SummaryWindow {
+            from: None,
+            to: None,
+            axis: None,
+        }
+    }
+
+    #[test]
+    fn power_facts_doze_split_subset_note_and_zero_preserved() {
+        let records = vec![metric_record(
+            "battery.discharge",
+            None,
+            &[
+                ("total_mah", 1596.0),
+                ("total_mah_deep_doze", 809.0),
+                ("total_mah_light_doze", 0.0),
+                ("total_mah_screen_doze", 0.0),
+                ("total_mah_screen_off", 915.0),
+            ],
+        )];
+        let facts = derive_power_facts(&records, &empty_window());
+        assert_eq!(facts.deep_doze_discharge_mah, Some(809.0));
+        // 记录内真实 0 值保留为 0（区别于缺记录的 null）。
+        assert_eq!(facts.light_doze_discharge_mah, Some(0.0));
+        assert_eq!(facts.screen_doze_discharge_mah, Some(0.0));
+        assert_eq!(facts.screen_off_discharge_mah, Some(915.0));
+        let note = facts.doze_subset_note.as_deref().unwrap();
+        assert!(note.contains("⊂"), "{note}");
+        assert!(note.contains("禁止相加"), "{note}");
+    }
+
+    #[test]
+    fn power_facts_missing_records_yield_null_not_zero() {
+        let facts = derive_power_facts(&[], &empty_window());
+        assert_eq!(facts.deep_doze_discharge_mah, None);
+        assert_eq!(facts.light_doze_discharge_mah, None);
+        assert_eq!(facts.screen_doze_discharge_mah, None);
+        let radio = facts.radio_network_facts.as_ref().unwrap();
+        assert_eq!(radio.modem_controller, None);
+        assert_eq!(radio.wifi_controller, None);
+        assert_eq!(radio.bluetooth_controller, None);
+        assert_eq!(radio.global_network, None);
+        assert_eq!(radio.cellular_signal_time, None);
+        assert_eq!(radio.wifi_signal_time, None);
+        assert_eq!(
+            facts.window_semantics.as_ref().unwrap().window_end_anchor_us,
+            None
+        );
+        // battery.discharge 存在但缺 doze 字段 → 仍 null，不补 0。
+        let partial = vec![metric_record(
+            "battery.discharge",
+            None,
+            &[("total_mah", 100.0)],
+        )];
+        let facts = derive_power_facts(&partial, &empty_window());
+        assert_eq!(facts.deep_doze_discharge_mah, None);
+        assert_eq!(facts.light_doze_discharge_mah, None);
+        assert_eq!(facts.screen_doze_discharge_mah, None);
+    }
+
+    #[test]
+    fn power_facts_radio_network_facts_map_canonical_records() {
+        let records = vec![
+            metric_record(
+                "system.modem_controller",
+                None,
+                &[
+                    ("power_mah", 0.0),
+                    ("rx_time_msec", 3361007.0),
+                    ("tx_0_time_msec", 0.0),
+                    ("tx_1_time_msec", 12.0),
+                    ("idle_time_msec", 982051.0),
+                ],
+            ),
+            metric_record(
+                "system.wifi_controller",
+                None,
+                &[
+                    ("monitored_rail_charge_consumed_mah", 14.0),
+                    ("rx_time_msec", 220487.0),
+                    ("tx_0_time_msec", 49212.0),
+                    ("idle_time_msec", 2323479.0),
+                ],
+            ),
+            metric_record(
+                "app.bluetooth_controller",
+                None,
+                &[
+                    ("power_mah", 0.0),
+                    ("rx_time_msec", 3276.0),
+                    ("tx_0_time_msec", 2769.0),
+                ],
+            ),
+            metric_record(
+                "app.bluetooth_controller",
+                None,
+                &[("power_mah", 1.0), ("rx_time_msec", 3249.0)],
+            ),
+            metric_record(
+                "system.global_network",
+                None,
+                &[
+                    ("wifi_bytes_rx", 6550937987.0),
+                    ("wifi_bytes_tx", 950750451.0),
+                    ("mobile_bytes_rx", 0.0),
+                    ("mobile_bytes_tx", 0.0),
+                    ("bt_bytes_rx", 24071.0),
+                    ("bt_bytes_tx", 25854.0),
+                ],
+            ),
+            metric_record(
+                "system.signal_strength",
+                None,
+                &[
+                    ("none_or_unknown_time_msec", 156888402.0),
+                    ("poor_time_msec", 0.0),
+                    ("moderate_time_msec", 0.0),
+                    ("good_time_msec", 0.0),
+                    ("great_time_msec", 0.0),
+                ],
+            ),
+            metric_record(
+                "system.wifi_signal_strength",
+                None,
+                &[
+                    ("none_time_msec", 0.0),
+                    ("poor_time_msec", 94347086.0),
+                    ("moderate_time_msec", 261652.0),
+                    ("good_time_msec", 12077882.0),
+                    ("great_time_msec", 50201782.0),
+                ],
+            ),
+        ];
+        let facts = derive_power_facts(&records, &empty_window());
+        let radio = facts.radio_network_facts.as_ref().unwrap();
+        let modem = radio.modem_controller.as_ref().unwrap();
+        assert_eq!(modem.rail_mah, Some(0.0));
+        assert_eq!(modem.rx_time_msec, Some(3361007.0));
+        // tx＝tx_*_time_msec 之和。
+        assert_eq!(modem.tx_time_msec, Some(12.0));
+        assert_eq!(modem.idle_time_msec, Some(982051.0));
+        let wifi = radio.wifi_controller.as_ref().unwrap();
+        // power_mah 缺失时回退 monitored_rail_charge_consumed_mah。
+        assert_eq!(wifi.rail_mah, Some(14.0));
+        assert_eq!(wifi.tx_time_msec, Some(49212.0));
+        let bt = radio.bluetooth_controller.as_ref().unwrap();
+        assert_eq!(bt.len(), 2);
+        assert_eq!(bt[0].rx_time_msec, Some(3276.0));
+        assert_eq!(bt[0].tx_time_msec, Some(2769.0));
+        // 第二条缺 tx 字段 → null，不补 0。
+        assert_eq!(bt[1].rail_mah, Some(1.0));
+        assert_eq!(bt[1].tx_time_msec, None);
+        let net = radio.global_network.as_ref().unwrap();
+        assert_eq!(net.wifi_bytes_rx, Some(6550937987.0));
+        assert_eq!(net.mobile_bytes_rx, Some(0.0));
+        assert_eq!(net.bt_bytes_tx, Some(25854.0));
+        let cellular = radio.cellular_signal_time.as_ref().unwrap();
+        assert_eq!(cellular.none_or_unknown_msec, Some(156888402.0));
+        let wifi_signal = radio.wifi_signal_time.as_ref().unwrap();
+        // WiFi 记录 none_time_msec → none_or_unknown_msec 同位映射。
+        assert_eq!(wifi_signal.none_or_unknown_msec, Some(0.0));
+        assert_eq!(wifi_signal.poor_msec, Some(94347086.0));
+        assert_eq!(wifi_signal.great_msec, Some(50201782.0));
+    }
+
+    #[test]
+    fn power_facts_caliber_notes_and_window_semantics() {
+        let window = SummaryWindow {
+            from: Some(0),
+            to: Some(1798860030484000),
+            axis: Some("wall_clock".into()),
+        };
+        let facts = derive_power_facts(&[], &window);
+        assert_eq!(facts.caliber_notes.len(), CALIBER_NOTES_ZH.len());
+        assert!(facts
+            .caliber_notes
+            .iter()
+            .any(|note| note.contains("app_power_sum_mah / model_total_mah")));
+        assert!(facts.caliber_notes.iter().any(|note| note.contains("<0.3")));
+        assert!(facts.caliber_notes.iter().any(|note| note.contains("仅蜂窝")));
+        let semantics = facts.window_semantics.as_ref().unwrap();
+        assert_eq!(semantics.window_end_anchor_us, Some(1798860030484000));
+        assert!(semantics.note_zh.contains("锚点"), "{}", semantics.note_zh);
+        assert!(semantics.note_zh.contains("独立快照"), "{}", semantics.note_zh);
+    }
+
+    #[test]
+    fn power_facts_legacy_json_without_new_fields_deserializes() {
+        let legacy = serde_json::json!({
+            "model_total_mah": null,
+            "battery_capacity_mah": null,
+            "discharge_total_mah": null,
+            "app_power_sum_mah": null,
+            "coverage_ratio": null,
+            "discharge_window": null,
+            "screen_on_realtime_msec": null,
+            "screen_off_realtime_msec": null,
+            "screen_doze_time_msec": null,
+            "screen_on_discharge_mah": null,
+            "screen_off_discharge_mah": null,
+            "screen_on_drain_rate_mah_per_hour": null,
+            "screen_off_drain_rate_mah_per_hour": null,
+            "screen_on_drain_rate_pct_per_hour": null,
+            "screen_off_drain_rate_pct_per_hour": null,
+            "warnings": []
+        });
+        let facts: PowerFacts = serde_json::from_value(legacy).unwrap();
+        assert_eq!(facts.deep_doze_discharge_mah, None);
+        assert_eq!(facts.radio_network_facts, None);
+        assert!(facts.caliber_notes.is_empty());
+        assert_eq!(facts.window_semantics, None);
+        // 新字段序列化恒在（缺记录→显式 null），且既有字段顺序保持前缀不变。
+        let text = serde_json::to_string(&facts).unwrap();
+        let pos = |key: &str| text.find(&format!("\"{key}\":")).unwrap();
+        assert!(pos("model_total_mah") < pos("screen_off_drain_rate_pct_per_hour"));
+        assert!(pos("screen_off_drain_rate_pct_per_hour") < pos("warnings"));
+        assert!(pos("warnings") < pos("deep_doze_discharge_mah"));
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(json.get("deep_doze_discharge_mah").unwrap().is_null());
+        assert!(json.get("radio_network_facts").unwrap().is_null());
     }
 }

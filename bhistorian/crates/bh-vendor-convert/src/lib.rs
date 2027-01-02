@@ -1,8 +1,12 @@
 //! 契约外参考转换器：独立于主引擎，通过子进程调用。
 //!
-//! 把厂商私有数据转换为 `vendor-extension/v1` sidecar。当前实现一个格式族：
-//! 小米 MCA `charge_logger`（CSV + charge_log + mca_log），输入是 bugreport 内的
-//! `charge_logger.tar`。独立二进制：不被 `bh` 内核链接；产物只是一份不可信数据，
+//! 把厂商私有数据转换为 `vendor-extension/v1` sidecar。已实现格式族：
+//! 小米 MCA `charge_logger`（CSV + charge_log + mca_log，输入 `charge_logger.tar`）、
+//! 板级日志 `xiaomi.board`（`dumpstate_board.txt` 内 THERMAL DUMP LOG 时序＋
+//! Charger 电源快照）、`thermal_log.tar` 内热日志 CSV（`xiaomi.thermal_csv`）、
+//! 主 bugreport 文本内 smartpower UsageStats 与 greezer 冻结历史
+//! （`xiaomi.smartpower` / `xiaomi.greezer`，输入装载时流式截取 dumpsys 段）。
+//! 独立二进制：不被 `bh` 内核链接；产物只是一份不可信数据，
 //! 写盘前经 [`bh_vendor::ingest_bytes`] 自检，进入 case 时仍由通用 `vendor-input`
 //! 适配器按既有规则重新校验。
 //!

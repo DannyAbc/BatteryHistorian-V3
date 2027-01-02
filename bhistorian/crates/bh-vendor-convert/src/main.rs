@@ -1,16 +1,21 @@
 //! `bh-vendor-convert`：契约外参考转换器的命令行入口（07 §8）。
 //!
 //! ```text
-//! bh-vendor-convert probe   <input> [--max-uncompressed-mb <N>]
+//! bh-vendor-convert probe   <input> [--extra <path>]… [--max-uncompressed-mb <N>]
 //! bh-vendor-convert convert <input> --out <sidecar.json> --report <report.json>
 //!                           --sample-origin <id> [--timezone <IANA>] [--collected-at <UTC>]
-//!                           [--max-uncompressed-mb <N>]
+//!                           [--extra <path>]… [--max-uncompressed-mb <N>]
 //! ```
 //!
-//! `<input>`：bugreport zip、`charge_logger.tar` 或解包目录。
+//! `<input>`：bugreport zip、`charge_logger.tar`、`thermal_log.tar`、
+//! `dumpstate_board.txt`、主 bugreport 文本或解包目录。
+//! `--extra <path>`：可重复；把额外输入（板级文本/主文本/tar/目录）的成员并入
+//! 主输入一起探测与解码（重名保留先出现者）。
 //! `--max-uncompressed-mb`：目标 section 读取总预算（MiB，1..=8192，默认 8192），
 //! 只计实际读取的目标成员字节；CSV 主 section 优先读取，超预算不拒绝，
 //! 被跳过的成员与超预算情况显式记入报告。
+//! 一次 convert 解码全部命中的格式族并合并为一份 sidecar（metric 名各族互不
+//! 重叠；单族命中时产物与逐族解码完全一致）。
 //! 退出码：0 成功或未发现格式族；2 用法/IO/缺参数/超硬上限；3 发现格式族但无可解码数据；
 //! 4 契约自检失败。stdout 只输出 JSON，人可读消息走 stderr。
 
@@ -30,7 +35,7 @@ use bh_vendor_convert::report::{
 };
 use bh_vendor_convert::CONVERTER_VERSION;
 
-const USAGE: &str = "用法:\n  bh-vendor-convert probe <input> [--max-uncompressed-mb <N>]\n  bh-vendor-convert convert <input> --out <sidecar.json> --report <report.json> --sample-origin <id> [--timezone <IANA>] [--collected-at <YYYY-MM-DDTHH:MM:SSZ>] [--max-uncompressed-mb <N>]\n\n<input>: bugreport zip、charge_logger.tar 或解包目录\n--max-uncompressed-mb <N>: 目标 section 读取总预算（MiB，1..=8192，默认 8192）。只计实际读取的目标成员（charge_logger_a*.csv、charge_log_*.log / mca_log_*.log、MIUI power 资产及嵌套 zip 内目标成员）字节；无关大成员直接跳过不计预算。CSV 主 section 始终优先读取，超预算不拒绝装载：预算不足的非 CSV 目标成员被跳过并记入报告 truncated/warnings；sidecar 超过 8 MiB 时按时间桶降采样并以 PARTIAL_DATA 标记。单成员/容器防爆硬上限不变。";
+const USAGE: &str = "用法:\n  bh-vendor-convert probe <input> [--extra <path>]... [--max-uncompressed-mb <N>]\n  bh-vendor-convert convert <input> --out <sidecar.json> --report <report.json> --sample-origin <id> [--timezone <IANA>] [--collected-at <YYYY-MM-DDTHH:MM:SSZ>] [--extra <path>]... [--max-uncompressed-mb <N>]\n\n<input>: bugreport zip、charge_logger.tar、thermal_log.tar、dumpstate_board.txt、主 bugreport 文本或解包目录\n--extra <path>: 可重复；把额外输入的成员并入主输入一起探测/解码\n--max-uncompressed-mb <N>: 目标 section 读取总预算（MiB，1..=8192，默认 8192）。只计实际读取的目标成员（charge_logger_a*.csv、charge_log_*.log / mca_log_*.log、thermal_log_*.csv、dumpstate_board.txt、主文本内 smartpower/greezer 段、MIUI power 资产及嵌套 zip 内目标成员）字节；无关大成员直接跳过不计预算，主文本整文件流式扫描只截取目标段。CSV 主 section 始终优先读取，超预算不拒绝装载：预算不足的非 CSV 目标成员被跳过并记入报告 truncated/warnings；sidecar 超过 8 MiB 时按时间桶降采样并以 PARTIAL_DATA 标记。单成员/容器防爆硬上限不变。";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -152,11 +157,39 @@ fn budget_from_opts(opts: &Options) -> Result<LoadBudget, ConvertError> {
     Ok(LoadBudget::from_uncompressed_mb(mb))
 }
 
-fn cmd_probe(args: &[String]) -> Result<i32, ConvertError> {
-    let opts = parse_options(args, &["max-uncompressed-mb"])?;
-    let budget = budget_from_opts(&opts)?;
+/// 装载主输入并并入全部 `--extra` 输入；返回（合并 bundle，extra 标签列表）。
+fn load_with_extras(
+    opts: &Options,
+    budget: LoadBudget,
+) -> Result<(bh_vendor_convert::input::InputBundle, Vec<String>), ConvertError> {
     let bundle = load_input_with_budget(Path::new(opts.input()?), budget)?;
+    let extra_paths: Vec<&str> = opts
+        .flags
+        .iter()
+        .filter(|(k, _)| k == "extra")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if extra_paths.is_empty() {
+        return Ok((bundle, Vec::new()));
+    }
+    let mut extras = Vec::new();
+    let mut labels = Vec::new();
+    for p in extra_paths {
+        let b = load_input_with_budget(Path::new(p), budget)?;
+        labels.push(b.label.clone());
+        extras.push(b);
+    }
+    let merged = bh_vendor_convert::input::merge_bundles(bundle, extras)?;
+    Ok((merged, labels))
+}
+
+fn cmd_probe(args: &[String]) -> Result<i32, ConvertError> {
+    let opts = parse_options(args, &["max-uncompressed-mb", "extra"])?;
+    let budget = budget_from_opts(&opts)?;
+    let (bundle, extras) = load_with_extras(&opts, budget)?;
     let hits = probe_all(&bundle);
+    let mut input = InputReport::new(&bundle);
+    input.extras = extras;
     let out = ProbeOutput {
         format: PROBE_FORMAT,
         converter_version: CONVERTER_VERSION,
@@ -165,7 +198,7 @@ fn cmd_probe(args: &[String]) -> Result<i32, ConvertError> {
         } else {
             "probed"
         },
-        input: InputReport::new(&bundle),
+        input,
         families: hits.iter().map(FamilyReport::from).collect(),
     };
     println!("{}", to_json(&out)?);
@@ -223,10 +256,10 @@ fn cmd_convert(args: &[String]) -> Result<i32, ConvertError> {
             "sample-origin",
             "collected-at",
             "max-uncompressed-mb",
+            "extra",
         ],
     )?;
     let budget = budget_from_opts(&opts)?;
-    let input = opts.input()?;
     let out_path = PathBuf::from(opts.flag_required("out")?);
     let report_path = PathBuf::from(opts.flag_required("report")?);
     let sample_origin = opts.flag_required("sample-origin")?;
@@ -237,7 +270,7 @@ fn cmd_convert(args: &[String]) -> Result<i32, ConvertError> {
         validate_collected_at(c)?;
     }
     let zone = opts.flag("timezone").map(Zone::parse).transpose()?;
-    let bundle = load_input_with_budget(Path::new(input), budget)?;
+    let (bundle, extra_labels) = load_with_extras(&opts, budget)?;
     let hits = probe_all(&bundle);
     if hits.is_empty() {
         let out = ProbeOutput {
@@ -251,35 +284,77 @@ fn cmd_convert(args: &[String]) -> Result<i32, ConvertError> {
         eprintln!("未发现可识别的格式族: {}", bundle.label);
         return Ok(exit_code::OK);
     }
-    if hits[0].status == bh_vendor_convert::probe::FamilyStatus::Unsupported {
-        return Err(ConvertError::undecodable(format!(
-            "{} 资产已发现，但没有已取证的解码器；不生成 mAh 归因",
-            hits[0].family
-        )));
+    let matched: Vec<&bh_vendor_convert::probe::FamilyHit> = hits
+        .iter()
+        .filter(|h| h.status == bh_vendor_convert::probe::FamilyStatus::Matched)
+        .collect();
+    if matched.is_empty() {
+        if let Some(h) = hits
+            .iter()
+            .find(|h| h.status == bh_vendor_convert::probe::FamilyStatus::Unsupported)
+        {
+            return Err(ConvertError::undecodable(format!(
+                "{} 资产已发现，但没有已取证的解码器；不生成 mAh 归因",
+                h.family
+            )));
+        }
     }
-    let family = hits[0].family;
-    let Some(decoder) = decoders().into_iter().find(|d| d.family() == family) else {
-        return Err(ConvertError::self_check(format!(
-            "格式族 {family} 没有已注册的解码器"
-        )));
+    // 无 matched 时退回首个命中族（header_mismatch），由其 decode 产出失败报告。
+    let decode_families: Vec<&str> = if matched.is_empty() {
+        vec![hits[0].family]
+    } else {
+        matched.iter().map(|h| h.family).collect()
     };
+    let all_decoders = decoders();
+    let mut selected: Vec<&Box<dyn bh_vendor_convert::registry::Decoder>> = Vec::new();
+    for family in &decode_families {
+        let Some(decoder) = all_decoders.iter().find(|d| d.family() == *family) else {
+            return Err(ConvertError::self_check(format!(
+                "格式族 {family} 没有已注册的解码器"
+            )));
+        };
+        selected.push(decoder);
+    }
+    let vendor_id = selected[0].vendor_id();
+    if selected.iter().any(|d| d.vendor_id() != vendor_id) {
+        return Err(ConvertError::self_check(
+            "命中的格式族 vendor_id 不一致，无法合并为一份 sidecar".to_string(),
+        ));
+    }
     let mut assumptions = Assumptions {
-        vendor_id: decoder.vendor_id().to_string(),
+        vendor_id: vendor_id.to_string(),
         sample_origin: sample_origin.to_string(),
         timezone: zone.as_ref().map(|z| z.name.clone()),
         timezone_origin: zone.as_ref().map(|_| "cli"),
         collected_at: None,
         collected_at_origin: None,
     };
-    let ir = match decoder.decode(&bundle, zone.as_ref()) {
-        Ok(ir) => ir,
-        Err(e) => return on_decode_error(&bundle, &hits, assumptions, &report_path, e),
-    };
+    let mut ir = bh_vendor_convert::ir::IrBundle::new(selected[0].family());
+    for decoder in &selected {
+        let part = match decoder.decode(&bundle, zone.as_ref()) {
+            Ok(ir) => ir,
+            Err(e) => return on_decode_error(&bundle, &hits, assumptions, &report_path, e),
+        };
+        ir.series.extend(part.series);
+        ir.not_emitted.extend(part.not_emitted);
+        ir.skipped.extend(part.skipped);
+        ir.warnings.extend(part.warnings);
+    }
+    // 单族命中：section_name 与该族一致（旧样本字节不变）；多族：按注册序拼接。
+    let mut sections: Vec<&str> = Vec::new();
+    for d in &selected {
+        let s = d.section_name();
+        if !sections.contains(&s) {
+            sections.push(s);
+        }
+    }
+    let section_name = sections.join("+");
+    let family = decode_families.join(",");
     let spec = ProvenanceSpec {
-        vendor_id: decoder.vendor_id(),
+        vendor_id,
         sample_origin,
         collected_at: opts.flag("collected-at"),
-        section_name: decoder.section_name(),
+        section_name: &section_name,
     };
     let assembled = match assemble(&ir, &spec) {
         Ok(a) => a,
@@ -335,7 +410,19 @@ fn cmd_convert(args: &[String]) -> Result<i32, ConvertError> {
             bh_vendor::VENDOR_MAX_FILE_BYTES
         ));
     }
-    let report = ConvertReport::success(
+    if selected.len() > 1 {
+        extra_warnings.push(format!(
+            "多格式族合并解码：{}（sections: {}）",
+            family, section_name
+        ));
+    }
+    if !extra_labels.is_empty() {
+        extra_warnings.push(format!(
+            "--extra 输入已并入主输入：{}",
+            extra_labels.join("、")
+        ));
+    }
+    let mut report = ConvertReport::success(
         &bundle,
         &hits,
         assumptions,
@@ -344,6 +431,7 @@ fn cmd_convert(args: &[String]) -> Result<i32, ConvertError> {
         extra_warnings,
         sidecar.clone(),
     );
+    report.input.extras = extra_labels;
     write_json(&report_path, &report)?;
     println!(
         "{}",

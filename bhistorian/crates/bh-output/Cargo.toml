@@ -12,6 +12,7 @@ bh-history-events = { workspace = true }
 bh-query = { workspace = true }
 bh-record = { workspace = true }
 bh-store = { workspace = true }
+bh-timelines = { workspace = true }
 bh-vendor = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }

@@ -94,10 +94,28 @@ pub fn assemble(bundle: &IrBundle, prov: &ProvenanceSpec) -> Result<Assembled, C
         series,
     };
     // 先按契约体量与 sidecar 预算降采样，再自检：超体量不拒写（N-2）。
-    let (document, sampled) = fit_document_budget(document)?;
+    let mut thresholds: std::collections::BTreeMap<String, u64> = outcomes
+        .iter()
+        .map(|o| (o.metric_name.clone(), o.gap_threshold_s))
+        .collect();
+    let (document, sampled) = fit_document_budget(document, &mut thresholds)?;
     document
         .validate()
         .map_err(|e| ConvertError::self_check(format!("契约自检失败: {e}")))?;
+    // 报告口径与最终侧车一致：降采样后的采样数/缺口数/实际阈值。
+    let outcomes = outcomes
+        .into_iter()
+        .map(|mut o| {
+            if let Some(s) = document.series.iter().find(|s| s.metric_name == o.metric_name) {
+                o.samples = s.samples.len();
+                o.gaps = s.gaps.len();
+                if let Some(&thr) = thresholds.get(&o.metric_name) {
+                    o.gap_threshold_s = thr;
+                }
+            }
+            o
+        })
+        .collect();
     let collected_at = document.provenance.collected_at.clone();
     Ok(Assembled {
         document,
@@ -109,8 +127,22 @@ pub fn assemble(bundle: &IrBundle, prov: &ProvenanceSpec) -> Result<Assembled, C
     })
 }
 
+/// 降采样后按该 series 的缺口阈值重算缺口（阈值翻倍至上限），
+/// 使缺口声明始终描述「实际发射的采样」而非原始采样；返回实际使用的阈值。
+fn regaps(series: &mut VendorSeries, threshold: u64) -> u64 {
+    let mut threshold = threshold.max(1);
+    let mut gaps = compute_gaps(&series.samples, threshold);
+    while gaps.len() > GAP_CAP && threshold < MAX_GAP_THRESHOLD_S {
+        threshold = threshold.saturating_mul(2).min(MAX_GAP_THRESHOLD_S);
+        gaps = compute_gaps(&series.samples, threshold);
+    }
+    series.gaps = gaps;
+    threshold
+}
+
 fn fit_document_budget(
     mut document: VendorExtension,
+    thresholds: &mut std::collections::BTreeMap<String, u64>,
 ) -> Result<(VendorExtension, bool), ConvertError> {
     let encoded = |doc: &VendorExtension| {
         serde_json::to_vec(doc)
@@ -129,6 +161,12 @@ fn fit_document_budget(
                 bh_vendor::VENDOR_MAX_SAMPLES_PER_SERIES,
             );
             series.reason_code = "PARTIAL_DATA".to_string();
+            let thr0 = thresholds
+                .get(&series.metric_name)
+                .copied()
+                .unwrap_or(MAX_GAP_THRESHOLD_S);
+            let thr = regaps(series, thr0);
+            thresholds.insert(series.metric_name.clone(), thr);
             sampled = true;
         }
     }
@@ -140,6 +178,12 @@ fn fit_document_budget(
             if target < series.samples.len() {
                 series.samples = downsample_time_buckets(&series.samples, target);
                 series.reason_code = "PARTIAL_DATA".to_string();
+                let thr0 = thresholds
+                .get(&series.metric_name)
+                .copied()
+                .unwrap_or(MAX_GAP_THRESHOLD_S);
+            let thr = regaps(series, thr0);
+            thresholds.insert(series.metric_name.clone(), thr);
                 sampled = true;
             }
         }
@@ -150,6 +194,12 @@ fn fit_document_budget(
                 if series.samples.len() > per {
                     series.samples = downsample_time_buckets(&series.samples, per);
                     series.reason_code = "PARTIAL_DATA".to_string();
+                    let thr0 = thresholds
+                .get(&series.metric_name)
+                .copied()
+                .unwrap_or(MAX_GAP_THRESHOLD_S);
+            let thr = regaps(series, thr0);
+            thresholds.insert(series.metric_name.clone(), thr);
                     sampled = true;
                 }
             }
@@ -168,6 +218,12 @@ fn fit_document_budget(
             if target < series.samples.len() {
                 series.samples = downsample_time_buckets(&series.samples, target);
                 series.reason_code = "PARTIAL_DATA".to_string();
+                let thr0 = thresholds
+                .get(&series.metric_name)
+                .copied()
+                .unwrap_or(MAX_GAP_THRESHOLD_S);
+            let thr = regaps(series, thr0);
+            thresholds.insert(series.metric_name.clone(), thr);
                 reduced = true;
             }
         }
@@ -186,7 +242,12 @@ fn fit_document_budget(
             series.samples = vec![series.samples[0], series.samples[series.samples.len() - 1]];
             series.reason_code = "PARTIAL_DATA".to_string();
         }
-        series.gaps = compute_gaps(&series.samples, MAX_GAP_THRESHOLD_S);
+        let thr0 = thresholds
+            .get(&series.metric_name)
+            .copied()
+            .unwrap_or(MAX_GAP_THRESHOLD_S);
+        let thr = regaps(series, thr0);
+        thresholds.insert(series.metric_name.clone(), thr);
     }
     if encoded(&last_resort)?.len() as u64 <= bh_vendor::VENDOR_MAX_FILE_BYTES {
         last_resort
@@ -200,6 +261,9 @@ fn fit_document_budget(
     )))
 }
 
+/// 时间桶降采样：首末值保留；目标配额按「非空时间桶」分配（事件触发式数据
+/// 集中在少数时段，均匀时间桶会把大部分配额浪费在空桶上、导致保留率远低于
+/// 目标），桶内按秩等距抽取。均匀采样数据下与逐桶取中点等价。
 fn downsample_time_buckets(
     samples: &[bh_vendor::VendorSample],
     target: usize,
@@ -214,15 +278,51 @@ fn downsample_time_buckets(
     let last = samples[samples.len() - 1];
     let span = (last.t - first.t).max(1);
     let buckets = target - 1;
-    let mut out = Vec::with_capacity(target);
-    out.push(first);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     for bucket in 1..buckets {
         let from = first.t + span * (bucket as i64) / buckets as i64;
         let to = first.t + span * (bucket as i64 + 1) / buckets as i64;
         let start = samples.partition_point(|sample| sample.t < from);
         let end = samples.partition_point(|sample| sample.t < to);
         if start < end {
-            out.push(samples[start + (end - start - 1) / 2]);
+            ranges.push((start, end));
+        }
+    }
+    let mut out = Vec::with_capacity(target);
+    out.push(first);
+    if !ranges.is_empty() {
+        let quota_total = target - 2;
+        let base = quota_total / ranges.len();
+        let rem = quota_total % ranges.len();
+        let occ: Vec<usize> = ranges.iter().map(|&(s, e)| e - s).collect();
+        let mut quota: Vec<usize> = occ
+            .iter()
+            .enumerate()
+            .map(|(i, &o)| (base + usize::from(i < rem)).min(o))
+            .collect();
+        // 小桶容量截断后的余量再分配给仍有容量的桶（按剩余容量降序，确定性）。
+        let mut leftover = quota_total - quota.iter().sum::<usize>();
+        let mut spare: Vec<usize> = (0..ranges.len()).filter(|&i| occ[i] > quota[i]).collect();
+        spare.sort_by_key(|&i| std::cmp::Reverse(occ[i] - quota[i]));
+        for i in spare {
+            if leftover == 0 {
+                break;
+            }
+            let add = (occ[i] - quota[i]).min(leftover);
+            quota[i] += add;
+            leftover -= add;
+        }
+        for (i, &(start, end)) in ranges.iter().enumerate() {
+            let quota = quota[i];
+            let n = end - start;
+            for k in 0..quota {
+                let idx = if quota == 1 {
+                    start + (n - 1) / 2
+                } else {
+                    start + k * n / quota
+                };
+                out.push(samples[idx]);
+            }
         }
     }
     out.push(last);
@@ -433,6 +533,57 @@ mod tests {
         assert_eq!(built.reason_code, "PARTIAL_DATA");
         assert_eq!(built.samples.first().unwrap().t, base());
         assert_eq!(built.samples.last().unwrap().t, base() + 119_999_000_000);
+    }
+
+    #[test]
+    fn bursty_series_downsample_retains_target_quota() {
+        // 事件触发式数据：10 个密集 burst 散布在 30 天里。降采样到 5000 时
+        // 配额按非空桶分配，保留率应接近目标（旧均匀时间桶会丢到 <10%）。
+        let mut samples: Vec<bh_vendor::VendorSample> = Vec::new();
+        let mut t = base();
+        for _ in 0..10 {
+            for i in 0..2000 {
+                samples.push(bh_vendor::VendorSample { t, value: i });
+                t += 1_000_000;
+            }
+            t += 3 * 86_400 * 1_000_000;
+        }
+        let out = downsample_time_buckets(&samples, 5000);
+        assert!(out.len() >= 4900, "保留 {} / 5000", out.len());
+        assert_eq!(out.first().unwrap().t, samples.first().unwrap().t);
+        assert_eq!(out.last().unwrap().t, samples.last().unwrap().t);
+        assert!(out.windows(2).all(|w| w[0].t <= w[1].t));
+    }
+
+    #[test]
+    fn downsampled_gaps_describe_emitted_samples_not_originals() {
+        // 4×90k 采样（超 8 MiB 字节预算）＋每 1000 个采样一次 10 天跳变：
+        // 降采样后缺口必须按实际发射的采样重算（端点 ∈ 发射采样时刻）。
+        let mut bundle = IrBundle::new("xiaomi.mca");
+        for index in 0..4 {
+            let mut s = series(&format!("current.{index}"), 1, 60, &[]);
+            let mut t = base();
+            for i in 0..90_000i64 {
+                s.push(t, i % 101 - 50);
+                t += if i % 1000 == 999 {
+                    10 * 86_400 * 1_000_000
+                } else {
+                    1_000_000
+                };
+            }
+            bundle.series.push(s);
+        }
+        let assembled = assemble(&bundle, &prov()).unwrap();
+        assert!(assembled.sampled);
+        for s in &assembled.document.series {
+            assert_eq!(s.reason_code, "PARTIAL_DATA");
+            assert!(!s.gaps.is_empty(), "跳变缺口应保留");
+            let ts: std::collections::BTreeSet<i64> = s.samples.iter().map(|p| p.t).collect();
+            for g in &s.gaps {
+                assert!(ts.contains(&g.from), "gap.from 必须是发射采样时刻");
+                assert!(ts.contains(&g.to), "gap.to 必须是发射采样时刻");
+            }
+        }
     }
 
     #[test]

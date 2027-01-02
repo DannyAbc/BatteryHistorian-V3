@@ -50,6 +50,19 @@ def main() -> None:
         rows.append(f"| {label} | {kind} | {mb:.2f} MB |")
     asset_table = "| File / 文件 | Package / 类型 | Size / 大小 |\n|---|---|---|\n" + "\n".join(rows)
     checksums_url = f"{base_url}/SHA256SUMS.txt"
+    win_label = args.asset_label or args.version
+    win_zip = f"BH-V3-{win_label}-windows-x64.zip"
+    win_zip_link = f"`{win_zip}` (test artifact)" if is_test else f"[{win_zip}]({base_url}/{win_zip})"
+    win_sidecar_link = f"`{win_zip}.sha256`" if is_test else f"[{win_zip}.sha256]({base_url}/{win_zip}.sha256)"
+    win_info_link = f"`BUILD-INFO-windows.json`" if is_test else f"[BUILD-INFO-windows.json]({base_url}/BUILD-INFO-windows.json)"
+    win_sums_link = f"`SHA256SUMS-windows.txt`" if is_test else f"[SHA256SUMS-windows.txt]({base_url}/SHA256SUMS-windows.txt)"
+    windows_assets = (
+        "| File / 文件 | Package / 类型 |\n|---|---|\n"
+        f"| {win_zip_link} | Windows 10/11 x64 desktop package / Windows 桌面版压缩包 |\n"
+        f"| {win_sums_link} | Windows checksums / Windows 校验文件 |\n"
+        f"| {win_info_link} | Build metadata / 构建信息 |\n"
+        f"| {win_sidecar_link} | ZIP SHA256 sidecar / ZIP 校验文件 |\n"
+    )
 
     if notarized:
         gatekeeper_en = (
@@ -81,9 +94,9 @@ def main() -> None:
             "2. **系统设置**：先尝试打开一次应用，然后进入 **系统设置 → 隐私与安全性**，在「安全性」区域点击 **「仍要打开」**。"
         )
 
-    notes = f"""# BH-V3 {args.tag} (macOS)
+    notes = f"""# BH-V3 {args.tag} (macOS & Windows)
 
-BH-V3 is a native macOS desktop build of the Android bugreport power and background-activity analyzer (AppKit shell + embedded WKWebView reports + bundled Rust CLI). All analysis runs locally on your Mac. Source archives are also available from GitHub's automatic `Source code (zip / tar.gz)` assets.
+BH-V3 is a desktop build of the Android bugreport power and background-activity analyzer (native macOS app with AppKit shell + embedded WKWebView reports; Windows desktop launcher with Edge app window; bundled Rust CLI on both platforms). All analysis runs locally on your computer. Source archives are also available from GitHub's automatic `Source code (zip / tar.gz)` assets.
 
 BH-V3 是面向 Android bugreport 功耗与后台行为分析工具的 macOS 原生桌面版本（AppKit 原生外壳 + 内嵌 WKWebView 报告视图 + 内置 Rust CLI）。全部分析均在本机离线完成。习惯阅读源码或自行编译的用户也可使用 GitHub 自动生成的 `Source code (zip / tar.gz)`。
 
@@ -94,9 +107,18 @@ BH-V3 是面向 Android bugreport 功耗与后台行为分析工具的 macOS 原
 
 ## Downloads / 下载二进制
 
+### macOS (Universal 2)
+
 {asset_table}
 
 Checksums / 校验文件：[SHA256SUMS.txt]({checksums_url}) (or `shasum -a 256 -c SHA256SUMS.txt`)
+
+### Windows (x64)
+
+{windows_assets}
+
+Windows package contains the `bh-desktop.exe` desktop launcher, `bhistorian.exe`, and `bh-vendor-convert.exe`. Unzip and run `bh-desktop.exe`; data is stored under `%LOCALAPPDATA%\\BH-V3`.
+Windows 压缩包包含 `bh-desktop.exe` 桌面启动器、`bhistorian.exe` 与 `bh-vendor-convert.exe`。解压后双击 `bh-desktop.exe`；数据保存在 `%LOCALAPPDATA%\\BH-V3`。
 
 ---
 
@@ -134,7 +156,7 @@ Checksums / 校验文件：[SHA256SUMS.txt]({checksums_url}) (or `shasum -a 256 
 
 ### Other platforms, licenses, and privacy
 
-- Binary assets in this release target **macOS only**. Windows users can use the existing Windows preview release: {args.windows_release_url}
+- This release includes both **macOS** (Universal 2 app/DMG/ZIP) and **Windows 10/11 x64** (desktop launcher package) preview binaries built from the same source commit and version `{args.version}`.
 - Licensed under **Apache License 2.0**. `LICENSE`, `NOTICE`, and collected `THIRD-PARTY-LICENSES.txt` are bundled inside the app (and alongside it in the DMG).
 - Reports and raw bugreports may contain device models, package names, and wakelock names. All processing stays on your machine; review reports for sensitive data before sharing them.
 
@@ -174,7 +196,7 @@ Checksums / 校验文件：[SHA256SUMS.txt]({checksums_url}) (or `shasum -a 256 
 
 ### 其他平台、许可证与隐私
 
-- 本 Release 的二进制资产仅面向 **macOS**。Windows 用户可继续使用已有预览包：{args.windows_release_url}
+- 本 Release 同时提供 **macOS**（Universal 2 应用/DMG/ZIP）与 **Windows 10/11 x64**（桌面启动器压缩包）预览二进制，两者来自同一源码提交、版本号均为 `{args.version}`。
 - 项目采用 **Apache License 2.0**。App 内部（及 DMG 外层）附带 `LICENSE`、`NOTICE` 和收集好的 `THIRD-PARTY-LICENSES.txt`。
 - 报告和原始 bugreport 可能包含设备型号、包名、唤醒锁名称等信息。所有处理均在你的电脑上离线完成，对外分享报告前请自行确认是否需要脱敏。
 """

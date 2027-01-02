@@ -17,6 +17,7 @@
 //!   判定，与 analyze 同口径）；5 内部错误；64 用法错误。
 
 mod bh_report_feed;
+mod history_window;
 mod pipeline;
 mod serve;
 mod serve_workbench;
@@ -68,6 +69,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "history-parse" => cmd_history_parse(&args[1..]),
         "history-events" => cmd_history_events(&args[1..]),
         "history-records" => cmd_history_records(&args[1..]),
+        "history-window" => cmd_history_window(&args[1..]),
         "history-findings" => cmd_history_findings(&args[1..]),
         "checkin-compare" => cmd_checkin_compare(&args[1..]),
         "power-monitor" => cmd_power_monitor(&args[1..]),
@@ -157,7 +159,7 @@ stdout：diff-report/v1 单行 JSON。同会话多快照 mAh 差分可用 power-
     },
     CmdHelp {
         name: "export",
-        usage: "bhistorian export --case <case-dir> --out <dir> [--format ndjson|html] [--open] [--job-pairs-input <path>] [--history-input <path>] [--jbc-diagnostics-input <path>] [--ctf-input <path>] [--gcf-input <path>] [--awl-input <path>] [--fgs-input <path>] [--wmct-input <path>] [--power-monitor-input <file>] [--kernel-trace-input <trace> --kernel-device <device>] [--ui-v2] [--insights-input <path>] [--power-snapshot <path>] [--display-timezone <IANA>] [--max-uncompressed-mb <N>]",
+        usage: "bhistorian export --case <case-dir> --out <dir> [--format ndjson|html] [--open] [--job-pairs-input <path>] [--history-input <path>] [--jbc-diagnostics-input <path>] [--ctf-input <path>] [--gcf-input <path>] [--awl-input <path>] [--fgs-input <path>] [--wmct-input <path>] [--suspend-chain-input <path>] [--connectivity-input <path>] [--power-monitor-input <file>] [--kernel-trace-input <trace> --kernel-device <device>] [--ui-v2] [--insights-input <path>] [--power-snapshot <path>] [--display-timezone <IANA>] [--max-uncompressed-mb <N>]",
         summary: "导出 records.ndjson 或离线自包含 report.html（支持 read-time 与 v2 UI）",
         details: r#"--case 与 --out 必填；--format 默认 ndjson（取值 ndjson|html）。
 互斥与配对规则（违反时写盘前 fail-closed，exit 64/2）：
@@ -198,10 +200,11 @@ case records_sha256 含两条容器注记记录与条目名派生 record id，ZI
     },
     CmdHelp {
         name: "ai-context",
-        usage: "bhistorian ai-context --case <case-dir> [--format json] [--max-bytes <N>] [--max-job-rows <N>] [--max-uncompressed-mb <N>] [--vendor-window-start-us <US> --vendor-window-end-us <US>] [--job-pairs-input <path>] [--history-input <path>] [--jbc-diagnostics-input <path>] [--ctf-input <path>] [--gcf-input <path>] [--awl-input <path>] [--fgs-input <path>] [--wmct-input <path>]",
+        usage: "bhistorian ai-context --case <case-dir> [--format json] [--max-bytes <N>] [--max-job-rows <N>] [--max-uncompressed-mb <N>] [--vendor-window-start-us <US> --vendor-window-end-us <US>] [--job-pairs-input <path>] [--history-input <path>] [--jbc-diagnostics-input <path>] [--ctf-input <path>] [--gcf-input <path>] [--awl-input <path>] [--fgs-input <path>] [--wmct-input <path>] [--suspend-chain-input <path>] [--connectivity-input <path>]",
         summary: "输出有界脱敏的 AI 上下文包（ai-context/v1）",
         details: r#"--case 必填；--format 仅 json（默认）；--max-bytes 取 1..=65536（默认 65536）。
-支持 8 个 read-time 输入旗标（job-pairs / history / jbc / ctf / gcf / awl / fgs / wmct；不支持 power-monitor/kernel-trace 与 --ui-v2/--power-snapshot/--insights-input）。
+支持 10 个 read-time 输入旗标（job-pairs / history / jbc / ctf / gcf / awl / fgs / wmct / suspend-chain / connectivity；不支持 power-monitor/kernel-trace 与 --ui-v2/--power-snapshot/--insights-input）。
+--suspend-chain-input / --connectivity-input 给出时在顶层追加 suspend_chain_facts / connectivity_facts 有界摘要（top N）；未给时输出字节不变。
 所有 read-time 输入与 case 身份不符时 exit 2，stdout 空。
 stdout：≤ --max-bytes 的 ai-context/v1 JSON（含 findings 有界摘要与 evidence 引用）。"#,
     },
@@ -286,6 +289,15 @@ stdout：history-events 四行型 NDJSON（逐行 JSON，非整份单 JSON 对�
         summary: "输出 history 的 records/v1 投影（门 35..=36）",
         details: r#"输入用 --input 或单一位置参数；版本门 35..=36（不符 exit 3）。
 stdout：records/v1 envelope 流；stderr：投影统计摘要。"#,
+    },
+    CmdHelp {
+        name: "history-window",
+        usage: "bhistorian history-window [--input <bugreport>] [<bugreport>] [--from-ms <epoch_ms> --to-ms <epoch_ms>] [--top-apps <N>] [--top-windows <N>] [--max-uncompressed-mb <N>]",
+        summary: "重放 history 事件流输出时间窗（或自动最高放电窗）事实摘要（history-window/v1，门 35..=36）",
+        details: r#"输入用 --input 或单一位置参数；版本门 35..=36（不符 exit 3）。
+状态（Bl/Bcc/screen/top/state video/camera）从 history 起点重放，因此任意窗口起点都带初始状态；不给 --from-ms/--to-ms 时，按 Bcc 放电段（采样间隔 <=20min、时长 >=5min、掉电 >=10mAh，按平均放电电流降序）自动选最高窗；--from-ms/--to-ms 必须成对且 from<to（epoch 毫秒）。--top-apps 取 1..=50（默认 10），--top-windows 取 1..=20（默认 3）。
+输出只做 L1/L2 客观聚合：窗口电量（Bcc/Bl 起止与差值）、亮屏时长/占比、前台应用时长 top、state=video/camera 活跃时长（按 UID）、自动候选放电窗口与 notes；不做因果断言。
+stdout：history-window/v1 JSON；成功 stderr 空。"#,
     },
     CmdHelp {
         name: "history-findings",
@@ -629,6 +641,8 @@ struct M19Opts {
     awl_input: Option<PathBuf>,
     fgs_input: Option<PathBuf>,
     wmct_input: Option<PathBuf>,
+    suspend_chain_input: Option<PathBuf>,
+    connectivity_input: Option<PathBuf>,
     vendor_window_start_us: Option<i64>,
     vendor_window_end_us: Option<i64>,
     power_monitor_input: Option<PathBuf>,
@@ -866,6 +880,18 @@ fn parse_m19(args: &[String], allowed: &[&str]) -> Result<M19Opts, bh_output::Ou
                 }
                 o.wmct_input = Some(PathBuf::from(val));
             }
+            "--suspend-chain-input" => {
+                if o.suspend_chain_input.is_some() {
+                    return Err(dup());
+                }
+                o.suspend_chain_input = Some(PathBuf::from(val));
+            }
+            "--connectivity-input" => {
+                if o.connectivity_input.is_some() {
+                    return Err(dup());
+                }
+                o.connectivity_input = Some(PathBuf::from(val));
+            }
             other => return Err(output_usage_error(format!("未知选项 {other:?}"))),
         }
         i += 1;
@@ -994,12 +1020,13 @@ fn cmd_diff(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn cmd_export(args: &[String]) -> Result<ExitCode, String> {
-    cmd_export_with_source_budget(args, &bh_engine::SourceBudget::default())
+    cmd_export_with_source_budget(args, &bh_engine::SourceBudget::default(), &mut Vec::new())
 }
 
 fn cmd_export_with_source_budget(
     args: &[String],
     source_budget: &bh_engine::SourceBudget,
+    export_notes: &mut Vec<String>,
 ) -> Result<ExitCode, String> {
     let budget_args = match extract_budget_args(args) {
         Ok(value) => value,
@@ -1032,6 +1059,8 @@ fn cmd_export_with_source_budget(
             "--awl-input",
             "--fgs-input",
             "--wmct-input",
+            "--suspend-chain-input",
+            "--connectivity-input",
         ],
     ) {
         Ok(v) => v,
@@ -1114,6 +1143,16 @@ fn cmd_export_with_source_budget(
                     "export --format ndjson 不支持 --wmct-input（read-time wmct 呈现仅 html）",
                 )));
             }
+            if opts.suspend_chain_input.is_some() {
+                return Ok(output_error_exit(&output_usage_error(
+                    "export --format ndjson 不支持 --suspend-chain-input（read-time suspend-chain 呈现仅 html）",
+                )));
+            }
+            if opts.connectivity_input.is_some() {
+                return Ok(output_error_exit(&output_usage_error(
+                    "export --format ndjson 不支持 --connectivity-input（read-time connectivity 呈现仅 html）",
+                )));
+            }
             match bh_output::export_ndjson(&case, &out) {
                 Ok(manifest) => Ok(print_m19(&manifest)),
                 Err(e) => Ok(output_error_exit(&e)),
@@ -1133,6 +1172,8 @@ fn cmd_export_with_source_budget(
                     awl: opts.awl_input,
                     fgs: opts.fgs_input,
                     wmct: opts.wmct_input,
+                    suspend_chain: opts.suspend_chain_input,
+                    connectivity: opts.connectivity_input,
                 };
                 let r = run_v2_export_html(case, out.clone(), &v2_flags, dedicated, source_budget);
                 if v2_flags.open && matches!(r, Ok(c) if c == ExitCode::from(0)) {
@@ -1235,7 +1276,7 @@ fn cmd_export_with_source_budget(
                     .map(|m| String::from_utf8_lossy(&m.bytes).into_owned())
             });
             let overview_raw_str = overview_raw.as_deref();
-            let res = match bh_output::export_html_with_views_and_timeline(
+            let res = match bh_output::export_html_with_views_and_timeline_with_notes(
                 &case,
                 &out,
                 view.as_ref(),
@@ -1249,7 +1290,10 @@ fn cmd_export_with_source_budget(
                 history.as_ref().map(|h| &h.1),
                 overview_raw_str,
             ) {
-                Ok(manifest) => Ok(print_m19(&manifest)),
+                Ok((manifest, notes)) => {
+                    export_notes.extend(notes);
+                    Ok(print_m19(&manifest))
+                }
                 Err(e) => Ok(output_error_exit(&e)),
             };
             if v2_flags.open && matches!(res, Ok(c) if c == ExitCode::from(0)) {
@@ -1287,6 +1331,8 @@ fn cmd_ai_context(args: &[String]) -> Result<ExitCode, String> {
             "--awl-input",
             "--fgs-input",
             "--wmct-input",
+            "--suspend-chain-input",
+            "--connectivity-input",
             "--vendor-window-start-us",
             "--vendor-window-end-us",
         ],
@@ -1368,6 +1414,20 @@ fn cmd_ai_context(args: &[String]) -> Result<ExitCode, String> {
         },
         None => None,
     };
+    let suspend_chain = match opts.suspend_chain_input.as_deref() {
+        Some(input) => match prepare_suspend_chain_view(input, source_budget) {
+            Ok(v) => Some(v),
+            Err(e) => return Ok(job_pairs_prepare_error_exit(&e)),
+        },
+        None => None,
+    };
+    let connectivity = match opts.connectivity_input.as_deref() {
+        Some(input) => match prepare_connectivity_view(input, source_budget) {
+            Ok(v) => Some(v),
+            Err(e) => return Ok(job_pairs_prepare_error_exit(&e)),
+        },
+        None => None,
+    };
     let vendor_window = match (opts.vendor_window_start_us, opts.vendor_window_end_us) {
         (Some(from), Some(to)) if from >= 0 && to > from => Some((from, to)),
         (None, None) => None,
@@ -1392,7 +1452,28 @@ fn cmd_ai_context(args: &[String]) -> Result<ExitCode, String> {
             .unwrap_or(bh_output::job_pairs::JOB_PAIRS_AI_LIMIT),
         vendor_window,
     ) {
-        Ok(ctx) => Ok(print_m19(&ctx)),
+        Ok(ctx) => {
+            // read-time 新数据面有界摘要（top N 跟随既有 selection_rules 风格）；
+            // 无旗标时输出字节不变（不新增键）。
+            if suspend_chain.is_none() && connectivity.is_none() {
+                return Ok(print_m19(&ctx));
+            }
+            let mut val = match serde_json::to_value(&ctx) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok(output_error_exit(&bh_output::OutputError::Internal(format!(
+                        "ai-context serialize: {e}"
+                    ))))
+                }
+            };
+            if let Some(v) = suspend_chain.as_ref() {
+                val["suspend_chain_facts"] = bh_timelines::suspend_chain::ai_summary(v, 10);
+            }
+            if let Some(v) = connectivity.as_ref() {
+                val["connectivity_facts"] = bh_timelines::connectivity_facts::ai_summary(v, 10);
+            }
+            Ok(print_m19(&val))
+        }
         Err(e) => Ok(output_error_exit(&e)),
     }
 }
@@ -2635,6 +2716,104 @@ fn prepare_wmct_view(
     )
 }
 
+/// read-time 新数据面同源门：source_id 与 history 同口径（CHECKIN 切片内容哈希派生），
+/// 供 report.rs 身份谓词校验（case checkin.meta source_id 须恰为 1 且相等）。
+fn readtime_face_source_id(
+    input: &Path,
+    budget: &bh_engine::SourceBudget,
+) -> Result<String, JobPairsPrepareError> {
+    let entry = bh_source::read_history_entry_bytes(input, budget)
+        .map_err(|e| JobPairsPrepareError::Engine(bh_engine::EngineError::Source(e)))?;
+    Ok(bh_provenance::source::source_id_from_content(&entry.sha256).to_hex())
+}
+
+/// suspend_chain 只读 view（read-time；主 bugreport 原始文本，threadtime 解析器独立于 dmesg 面）。
+fn prepare_suspend_chain_view(
+    input: &Path,
+    budget: &bh_engine::SourceBudget,
+) -> Result<bh_timelines::suspend_chain::SuspendChainView, JobPairsPrepareError> {
+    let source_id = readtime_face_source_id(input, budget)?;
+    let main = bh_source::read_main_entry_bytes(input, budget)
+        .map_err(|e| JobPairsPrepareError::Engine(bh_engine::EngineError::Source(e)))?;
+    let text = String::from_utf8_lossy(&main.bytes);
+    Ok(bh_timelines::suspend_chain::build_view(&text, &source_id))
+}
+
+/// 复用 bh-history-events 从 CHECKIN 切片派生 phone_scanning 区间与观测窗口跨度。
+/// 解析/版本门失败时降级为空区间（connectivity 其它事实照常展示）。
+fn derive_scanning_intervals(
+    checkin_text: &str,
+    source_id: &str,
+) -> (Vec<bh_timelines::connectivity_facts::ScanningInterval>, Option<i64>) {
+    let lines = match bh_history_events::build_history_events(checkin_text, source_id) {
+        Ok(l) => l,
+        Err(_) => return (Vec::new(), None),
+    };
+    let mut intervals = Vec::new();
+    let mut start: Option<i64> = None;
+    let mut first_ms: Option<i64> = None;
+    let mut last_ms: Option<i64> = None;
+    for line in &lines {
+        let bh_history_events::HistoryEventsLine::Event(e) = line else {
+            continue;
+        };
+        let Some(t) = e.time_ms else { continue };
+        first_ms.get_or_insert(t);
+        last_ms = Some(t);
+        for tok in &e.tokens {
+            if tok.key != "Psc" {
+                continue;
+            }
+            match tok.tr.as_str() {
+                "+" => {
+                    start.get_or_insert(t);
+                }
+                "-" => {
+                    if let Some(s) = start.take() {
+                        intervals.push(bh_timelines::connectivity_facts::ScanningInterval {
+                            start_ms: s,
+                            end_ms: t.max(s),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let (Some(s), Some(end)) = (start, last_ms) {
+        intervals.push(bh_timelines::connectivity_facts::ScanningInterval {
+            start_ms: s,
+            end_ms: end.max(s),
+        });
+    }
+    let span = match (first_ms, last_ms) {
+        (Some(a), Some(b)) if b > a => Some(b - a),
+        _ => None,
+    };
+    (intervals, span)
+}
+
+/// connectivity_facts 只读 view（read-time；SIM/注册/BT/NETSTATS/USAGESTATS/PROCSTATS＋scanning）。
+fn prepare_connectivity_view(
+    input: &Path,
+    budget: &bh_engine::SourceBudget,
+) -> Result<bh_timelines::connectivity_facts::ConnectivityFactsView, JobPairsPrepareError> {
+    let entry = bh_source::read_history_entry_bytes(input, budget)
+        .map_err(|e| JobPairsPrepareError::Engine(bh_engine::EngineError::Source(e)))?;
+    let source_id = bh_provenance::source::source_id_from_content(&entry.sha256).to_hex();
+    let checkin_text = String::from_utf8_lossy(&entry.bytes);
+    let (scanning, span) = derive_scanning_intervals(&checkin_text, &source_id);
+    let main = bh_source::read_main_entry_bytes(input, budget)
+        .map_err(|e| JobPairsPrepareError::Engine(bh_engine::EngineError::Source(e)))?;
+    let text = String::from_utf8_lossy(&main.bytes);
+    Ok(bh_timelines::connectivity_facts::build_view(
+        &text,
+        &source_id,
+        scanning,
+        span,
+    ))
+}
+
 fn job_pairs_prepare_error_exit(e: &JobPairsPrepareError) -> ExitCode {
     match e {
         JobPairsPrepareError::Engine(e) => {
@@ -3670,6 +3849,121 @@ fn cmd_history_records(args: &[String]) -> Result<ExitCode, String> {
     eprintln!("{}", serde_json::to_string_pretty(&summary).unwrap());
     let envelope = bh_record::Envelope::new(content_sha.clone(), proj.records);
     match envelope.to_json() {
+        Ok(json) => {
+            println!("{json}");
+            Ok(ExitCode::from(0))
+        }
+        Err(e) => {
+            eprintln!("{}", internal_error_object(e.to_string()));
+            Ok(ExitCode::from(5))
+        }
+    }
+}
+
+/// `history-window`：从 history-events/v1 事件流重放状态，输出指定窗口（或自动
+/// 最高放电窗）的客观行为/电量事实摘要；不做因果结论。
+fn cmd_history_window(args: &[String]) -> Result<ExitCode, String> {
+    let budget_args = extract_budget_args(args)?;
+    let args = budget_args.args.as_slice();
+    let mut input: Option<PathBuf> = None;
+    let mut from_ms: Option<i64> = None;
+    let mut to_ms: Option<i64> = None;
+    let mut top_apps: usize = 10;
+    let mut top_windows: usize = 3;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| format!("--input 缺少值\n{}", usage()))?;
+                if input.replace(PathBuf::from(v)).is_some() {
+                    return Err(format!("history-window 只接受一个输入\n{}", usage()));
+                }
+            }
+            "--from-ms" | "--to-ms" => {
+                let flag = args[i].clone();
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| format!("{flag} 缺少值\n{}", usage()))?;
+                let n: i64 = v.parse().map_err(|_| {
+                    format!("{flag} 需要 epoch 毫秒整数，收到 {v:?}\n{}", usage())
+                })?;
+                let slot = if flag == "--from-ms" {
+                    &mut from_ms
+                } else {
+                    &mut to_ms
+                };
+                if slot.replace(n).is_some() {
+                    return Err(format!("重复的 {flag}\n{}", usage()));
+                }
+            }
+            "--top-apps" | "--top-windows" => {
+                let flag = args[i].clone();
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| format!("{flag} 缺少值\n{}", usage()))?;
+                let max = if flag == "--top-apps" { 50 } else { 20 };
+                let n: usize = v.parse().map_err(|_| {
+                    format!("{flag} 需要 1..={max} 的整数，收到 {v:?}\n{}", usage())
+                })?;
+                if !(1..=max).contains(&n) {
+                    return Err(format!(
+                        "{flag} 需要 1..={max} 的整数，收到 {v:?}\n{}",
+                        usage()
+                    ));
+                }
+                if flag == "--top-apps" {
+                    top_apps = n;
+                } else {
+                    top_windows = n;
+                }
+            }
+            other if !other.starts_with('-') => {
+                if input.replace(PathBuf::from(other)).is_some() {
+                    return Err(format!("history-window 只接受一个输入\n{}", usage()));
+                }
+            }
+            other => return Err(format!("未知选项 {other:?}\n{}", usage())),
+        }
+        i += 1;
+    }
+    if from_ms.is_some() != to_ms.is_some() {
+        return Err(format!("--from-ms 与 --to-ms 必须同时给出\n{}", usage()));
+    }
+    if let (Some(a), Some(b)) = (from_ms, to_ms) {
+        if a >= b {
+            return Err(format!("--from-ms 必须小于 --to-ms\n{}", usage()));
+        }
+    }
+    let input = input.ok_or_else(|| format!("history-window 需要 --input\n{}", usage()))?;
+    let (text, source_id, _, _) = match read_history_input_with_budget(&input, &budget_args.budget)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let (exit, obj) = error_object(&e);
+            eprintln!("{}", serde_json::to_string(&obj).unwrap());
+            return Ok(ExitCode::from(exit));
+        }
+    };
+    let lines = match bh_history_events::build_history_events(&text, &source_id) {
+        Ok(v) => v,
+        Err(e) => return Ok(history_error_exit(&e)),
+    };
+    let view = history_window::derive_history_window(
+        &lines,
+        &source_id,
+        &history_window::HistoryWindowOptions {
+            from_ms,
+            to_ms,
+            top_apps,
+            top_windows,
+        },
+    );
+    match serde_json::to_string_pretty(&view) {
         Ok(json) => {
             println!("{json}");
             Ok(ExitCode::from(0))
@@ -5458,6 +5752,8 @@ struct DedicatedExportInputs {
     awl: Option<PathBuf>,
     fgs: Option<PathBuf>,
     wmct: Option<PathBuf>,
+    suspend_chain: Option<PathBuf>,
+    connectivity: Option<PathBuf>,
 }
 
 fn extract_v2_export_flags(args: &[String]) -> Result<V2ExportFlags, bh_output::OutputError> {
@@ -5590,7 +5886,7 @@ fn run_v2_export_html(
     d: DedicatedExportInputs,
     source_budget: &bh_engine::SourceBudget,
 ) -> Result<ExitCode, String> {
-    match run_v2_export_html_inner(&case, &out_dir, v2f, &d, source_budget) {
+    match run_v2_export_html_inner(&case, &out_dir, v2f, &d, source_budget, &mut Vec::new()) {
         Ok(manifest) => Ok(print_m19(&manifest)),
         Err(V2ExportFailure::Output(e)) => Ok(output_error_exit(&e)),
         Err(V2ExportFailure::History(e)) => Ok(history_presentation_error_exit(&e)),
@@ -5606,6 +5902,7 @@ fn run_v2_export_html_inner(
     v2f: &V2ExportFlags,
     d: &DedicatedExportInputs,
     source_budget: &bh_engine::SourceBudget,
+    export_notes: &mut Vec<String>,
 ) -> Result<bh_output::ExportManifest, V2ExportFailure> {
     if d.kt.is_some() != d.kdev.is_some() {
         return Err(V2ExportFailure::Output(output_usage_error(
@@ -5894,6 +6191,43 @@ fn run_v2_export_html_inner(
         }
     }
 
+    // read-time 新数据面（suspend_chain / connectivity_facts）：v2-only，自动降级。
+    // 不参与 pure_auto 判定（不影响既有 ctf/gcf/awl/fgs/wmct 自动聚合）；prepare 失败仅记
+    // panel_notes 跳过，身份门仍由 report.rs 写盘前 fail-closed。report/serve 流水线以主输入
+    // 自动派生（与 history 同模式），export 显式旗标走同一路径。
+    let mut suspend_chain_view: Option<bh_timelines::suspend_chain::SuspendChainView> = None;
+    let mut connectivity_view: Option<bh_timelines::connectivity_facts::ConnectivityFactsView> = None;
+    if let Some(p) = d.suspend_chain.as_deref() {
+        match prepare_suspend_chain_view(p, source_budget) {
+            Ok(v) => suspend_chain_view = Some(v),
+            Err(e) => {
+                let msg = match &e {
+                    JobPairsPrepareError::Engine(ee) => error_object(ee).1.message,
+                    JobPairsPrepareError::Output(oe) => oe.message().to_string(),
+                };
+                panel_notes.push((
+                    "Suspend Chain".to_string(),
+                    format!("自动模式面板构建跳过（{msg}），不影响报告其它部分"),
+                ));
+            }
+        }
+    }
+    if let Some(p) = d.connectivity.as_deref() {
+        match prepare_connectivity_view(p, source_budget) {
+            Ok(v) => connectivity_view = Some(v),
+            Err(e) => {
+                let msg = match &e {
+                    JobPairsPrepareError::Engine(ee) => error_object(ee).1.message,
+                    JobPairsPrepareError::Output(oe) => oe.message().to_string(),
+                };
+                panel_notes.push((
+                    "Connectivity Facts".to_string(),
+                    format!("自动模式面板构建跳过（{msg}），不影响报告其它部分"),
+                ));
+            }
+        }
+    }
+
     // 身份防混算：power_insights 内组合 raw pwi、history 事件、case vendor sidecar 前核来源一致性
     let case_reader_opt = bh_store::CaseReader::open(case).ok();
     let case_source_hex = case_reader_opt
@@ -5971,6 +6305,36 @@ fn run_v2_export_html_inner(
         .unwrap_or_else(|| "v2-export".to_string());
     let finding_windows: Vec<(String, i64, i64)> = Vec::new();
 
+    // 总览信息（设备/ROM/配置/内存/存储/循环）需要完整主文本片段，而不能只用
+    // CHECKIN BATTERYSTATS 切片；同时从完整主文本抽取 Estimated power use 文本段。
+    let (overview_excerpt, estimated_section) = match main_in.as_deref() {
+        Some(mp) => match bh_source::read_main_entry_bytes(mp, source_budget) {
+            Ok(m) => {
+                let full = String::from_utf8_lossy(&m.bytes);
+                (
+                    Some(bh_output::report_overview::build_overview_excerpt(&full)),
+                    Some(bh_output::report_overview::extract_estimated_power_sections(&full)),
+                )
+            }
+            Err(_) => (None, None),
+        },
+        None => (None, None),
+    };
+    if let Some(est) = estimated_section {
+        if !est.is_empty() {
+            match power_raw_text.as_mut() {
+                Some(pt) => {
+                    pt.push('\n');
+                    pt.push_str(&est);
+                }
+                None => power_raw_text = Some(est),
+            }
+        }
+    }
+    let overview_raw: Option<&str> = overview_excerpt
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(power_raw_text.as_deref());
     let power_view = bh_output::build_power_insights(
         &bh_output::PowerInsightsInput {
             raw_records: raw_for_power,
@@ -5991,8 +6355,7 @@ fn run_v2_export_html_inner(
         &bh_output::PowerInsightsConfig::default(),
     );
 
-    let overview_raw: Option<&str> = power_raw_text.as_deref();
-    match bh_output::export_html_v2(
+    match bh_output::export_html_v2_with_notes(
         case,
         out_dir,
         job_pairs_view.as_ref(),
@@ -6014,9 +6377,14 @@ fn run_v2_export_html_inner(
             } else {
                 None
             },
+            suspend_chain: suspend_chain_view.as_ref(),
+            connectivity: connectivity_view.as_ref(),
         },
     ) {
-        Ok(manifest) => Ok(manifest),
+        Ok((manifest, notes)) => {
+            export_notes.extend(notes);
+            Ok(manifest)
+        }
         Err(e) if is_history_identity_error(&e) => Err(V2ExportFailure::HistoryIdentity(e)),
         Err(e) => Err(V2ExportFailure::Output(e)),
     }
@@ -6074,6 +6442,8 @@ mod cli_help_tests {
                 "--awl-input",
                 "--fgs-input",
                 "--wmct-input",
+                "--suspend-chain-input",
+                "--connectivity-input",
                 "--power-monitor-input",
                 "--kernel-trace-input",
                 "--kernel-device",
@@ -6114,6 +6484,8 @@ mod cli_help_tests {
                 "--awl-input",
                 "--fgs-input",
                 "--wmct-input",
+                "--suspend-chain-input",
+                "--connectivity-input",
             ],
             "findings" => &["--case", "--format", "--rules-config", "--max-findings"],
             "attribute" => &["--input", "--top", "--format", "--max-uncompressed-mb"],
@@ -6133,6 +6505,14 @@ mod cli_help_tests {
                 "--rules-config",
                 "--max-uncompressed-mb",
                 "--max-findings",
+            ],
+            "history-window" => &[
+                "--input",
+                "--from-ms",
+                "--to-ms",
+                "--top-apps",
+                "--top-windows",
+                "--max-uncompressed-mb",
             ],
             "power-monitor" | "broadcasts" | "dmesg" | "wearable" => &["--input"],
             "history-parse" => &[
@@ -6218,8 +6598,8 @@ mod cli_help_tests {
         }
         assert_eq!(
             dispatch_names.len(),
-            29,
-            "expected 29 subcommands: {dispatch_names:?}"
+            30,
+            "expected 30 subcommands: {dispatch_names:?}"
         );
 
         let mut table_names = BTreeSet::new();

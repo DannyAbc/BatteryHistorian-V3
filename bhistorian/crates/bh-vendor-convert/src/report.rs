@@ -40,6 +40,9 @@ pub struct InputReport {
     pub section_budget_bytes: u64,
     /// 因预算不足被跳过的目标成员（显式截断声明）。
     pub truncated: Vec<crate::input::TruncatedMember>,
+    /// `--extra` 并入的输入标签（无 extra 时省略，保持旧报告字节不变）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extras: Vec<String>,
 }
 
 impl InputReport {
@@ -52,6 +55,7 @@ impl InputReport {
             sha256: bundle.sha256.clone(),
             section_budget_bytes: bundle.budget.max_section_bytes,
             truncated: bundle.truncated.clone(),
+            extras: Vec::new(),
         }
     }
 }
@@ -122,7 +126,7 @@ pub struct Assumptions {
 pub struct SeriesReport {
     pub metric_name: String,
     pub source: &'static str,
-    pub entity_ref: &'static str,
+    pub entity_ref: String,
     pub unit: &'static str,
     pub scale: i64,
     pub samples: usize,
@@ -269,7 +273,7 @@ pub fn series_reports(ir: &IrBundle, outcomes: &[SeriesOutcome]) -> Vec<SeriesRe
             SeriesReport {
                 metric_name: s.metric_name.clone(),
                 source: s.source,
-                entity_ref: s.entity_ref,
+                entity_ref: s.entity_ref.clone(),
                 unit: s.unit,
                 scale: s.scale,
                 samples,

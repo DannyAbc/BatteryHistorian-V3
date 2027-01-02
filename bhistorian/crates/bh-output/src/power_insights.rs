@@ -295,8 +295,8 @@ pub struct PowerInsightsView {
     /// N-4：模型总 mAh 对实测放电 mAh 的覆盖视图（加性；实测/模型缺失时 None，不补假 0）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_coverage: Option<ModelCoverageView>,
-    /// UI-2：电流曲线交互点序列（t_us, mA；放电正/充电负，与 overview_current_svg 的
-    /// curr_best 同源）。仅 v2 面板交互消费，`skip_serializing` 保证 JSON 字节/schema 不变。
+    /// UI-2：电流曲线交互点序列（t_us, mA；放电正/充电负，与 overview_current_svg 同源，
+    /// 已裁剪至报告观测窗口）。仅 v2 面板交互消费，`skip_serializing` 保证 JSON 字节/schema 不变。
     #[serde(skip_serializing)]
     pub overview_current_points: Vec<(i64, f64)>,
     /// UI-2：电流曲线来源说明（curr_best metric 名＋符号约定；无序列时为空）。
@@ -3375,6 +3375,11 @@ pub fn build_power_insights(
         tf.format_short(obs_to_us),
         format_duration_us(obs_to_us - obs_from_us)
     );
+    let overview_current_points_window: Vec<(i64, f64)> = overview_current_points
+        .iter()
+        .copied()
+        .filter(|p| p.0 >= obs_from_us && p.0 <= obs_to_us)
+        .collect();
 
     let domain_end_us = obs_to_us;
     let raw_state_ivs = input.raw_text.and_then(|t| {
@@ -4510,7 +4515,8 @@ pub fn build_power_insights(
         }
     }
 
-    // 总览 SVG（剩余电量方向 mAh；厂商 RM 各自独立 SVG 避免 nature 混轴；电流与 SOC 各自独立单位 SVG）
+    // 总览 SVG（剩余电量方向 mAh；厂商 RM 各自独立 SVG 避免 nature 混轴；电流与 SOC 各自独立单位 SVG）。
+    // 所有子图统一使用报告观测窗口 [obs_from_us, obs_to_us]，不把窗口外厂商历史采样铺进横轴。
     let primary_plot_pts: Vec<(i64, f64)> = pc.points.clone();
     let p_color = nature_color(&pc.nature).to_string();
     let overview_series = vec![LineSeries {
@@ -4553,33 +4559,45 @@ pub fn build_power_insights(
     );
 
     let mut overview_vendor_rm_svg = String::new();
-    for (vi, (_, vrm)) in vendor_rm.iter().take(2).enumerate() {
+    let mut rm_drawn = 0usize;
+    for (_, vrm) in vendor_rm.iter() {
+        let in_window = vrm
+            .points
+            .partition_point(|p| p.0 <= obs_to_us)
+            .saturating_sub(vrm.points.partition_point(|p| p.0 < obs_from_us));
+        if in_window < 2 {
+            continue;
+        }
         let series = vec![LineSeries {
             label: format!("{}（vendor_reported 未校准）", vrm.label),
             points: vrm.points.clone(),
             color: "#8b5cf6".to_string(),
-            dashed: vi == 1,
+            dashed: rm_drawn == 1,
         }];
         overview_vendor_rm_svg.push_str(&line_chart_svg(
-            &format!("ov-rm-{vi}"),
+            &format!("ov-rm-{rm_drawn}"),
             &format!("厂商 RM 曲线 · {}", vrm.metric_name),
             "mAh",
             &series,
-            vrm.points.first().map(|p| p.0).unwrap_or(obs_from_us),
-            vrm.points.last().map(|p| p.0).unwrap_or(obs_to_us),
+            obs_from_us,
+            obs_to_us,
             &vrm.gaps,
             &overview_bands,
             &tf,
-            740,
-            190,
+            1100,
+            200,
         ));
+        rm_drawn += 1;
+        if rm_drawn >= 2 {
+            break;
+        }
     }
 
     let overview_current_svg = match curr_best {
-        Some(vc) if vc.points.len() >= 2 => {
+        Some(vc) if overview_current_points_window.len() >= 2 => {
             let cs = vec![LineSeries {
                 label: format!("{}（放电正/充电负，vendor_reported）", vc.metric_name),
-                points: vc.points.clone(),
+                points: overview_current_points_window.clone(),
                 color: "#0d9488".to_string(),
                 dashed: false,
             }];
@@ -4588,13 +4606,13 @@ pub fn build_power_insights(
                 "电池电流曲线（mca.* 电池电流约定：放电正/充电负）",
                 "mA",
                 &cs,
-                vc.points[0].0,
-                vc.points[vc.points.len() - 1].0,
+                obs_from_us,
+                obs_to_us,
                 &vc.gaps,
                 &overview_bands,
                 &tf,
-                740,
-                190,
+                1100,
+                200,
             )
         }
         _ => String::new(),
@@ -4680,11 +4698,15 @@ pub fn build_power_insights(
     for (_, vrm) in vendor_rm.iter().take(2) {
         let mut vdts: Vec<i64> = positive_dts(&vrm.points);
         let med = median_i64(&mut vdts).max(60_000_000);
+        let in_window = vrm
+            .points
+            .partition_point(|p| p.0 <= obs_to_us)
+            .saturating_sub(vrm.points.partition_point(|p| p.0 < obs_from_us));
         tracks.push(CoverageTrack {
             label: format!("RM {}", vrm.metric_name),
             intervals: runs_from_points(&vrm.points, (10 * med).max(MIN10_US)),
             gaps: vrm.gaps.iter().map(|g| (g.from_us, g.to_us)).collect(),
-            note: format!("{} 点（vendor）", vrm.points.len()),
+            note: format!("窗口内 {} / 总 {} 点", in_window, vrm.points.len()),
         });
     }
     let mut w_ejb_times: Vec<(i64, f64)> = Vec::new();
@@ -4726,24 +4748,12 @@ pub fn build_power_insights(
             note: format!("{} 桶", dcpu.buckets.len()),
         });
     }
-    let g_from = tracks
-        .iter()
-        .flat_map(|t| t.intervals.iter().map(|iv| iv.0))
-        .min()
-        .unwrap_or(obs_from_us)
-        .min(obs_from_us);
-    let g_to = tracks
-        .iter()
-        .flat_map(|t| t.intervals.iter().map(|iv| iv.1))
-        .max()
-        .unwrap_or(obs_to_us)
-        .max(obs_to_us);
     let coverage_svg = coverage_gantt_svg(
         "power-coverage",
         "各数据源有效观测覆盖（蓝=有效采样，灰斜纹=声明/检出空窗）",
         &tracks,
-        g_from,
-        g_to.max(g_from + MIN_US),
+        obs_from_us,
+        obs_to_us.max(obs_from_us + MIN_US),
         &tf,
         1200,
     );
@@ -4842,7 +4852,7 @@ pub fn build_power_insights(
         snapshot_notes,
         lock_facts: lock_facts_owned,
         model_coverage,
-        overview_current_points,
+        overview_current_points: overview_current_points_window,
         overview_current_source_label,
         summary_vendor_long_series,
         summary_battery_status,
@@ -5853,6 +5863,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn overview_vendor_rm_and_current_are_clipped_to_observation_window() {
+        let m = MIN_US;
+        let hist: Vec<_> = (0..=40).map(|i| bcc_pt(T0 + i * m, 7200 - i * 2)).collect();
+        let pre = T0 - 24 * 60 * m;
+        let rm = mk_vendor_series(
+            "mca.charge_log.rm",
+            "mAh",
+            bh_vendor::VendorClock::WallClock,
+            vec![
+                (pre, 9999),
+                (T0, 7500),
+                (T0 + 20 * m, 7480),
+                (T0 + 40 * m, 7460),
+            ],
+            vec![(pre, T0 - 60 * m)],
+        );
+        let curr = mk_vendor_series(
+            "mca.charge_log.curr",
+            "mA",
+            bh_vendor::VendorClock::WallClock,
+            vec![
+                (pre, 7777),
+                (T0, -300),
+                (T0 + 20 * m, -320),
+                (T0 + 40 * m, 180),
+            ],
+            vec![(pre, T0 - 60 * m)],
+        );
+        let vendor = VendorIngest {
+            document: VendorExtension {
+                format: "vendor-extension/v1".to_string(),
+                schema_fingerprint: "0".repeat(64),
+                vendor_id: "synthetic".to_string(),
+                adapter_version: "1".to_string(),
+                provenance: VendorProvenance {
+                    source_form: bh_vendor::SourceForm::SidecarFile,
+                    sample_origin: "synthetic_sanitized".to_string(),
+                    collected_at: "2026-12-26T00:00:00Z".to_string(),
+                    section_name: None,
+                },
+                nature: VendorNature::VendorReported,
+                calibrated: false,
+                series: vec![rm, curr],
+            },
+            source_id: "synthetic-vendor-source".to_string(),
+        };
+        let mut inp = base_input(&[], &hist);
+        inp.vendor = Some(&vendor);
+        let view = build_power_insights(&inp, &PowerInsightsConfig::default());
+        assert!(view.span_text.contains("（40m 0s）") || view.span_text.contains("40m"));
+        assert!(
+            view.overview_vendor_rm_svg
+                .contains("data-raw-points=\"3\""),
+            "pre-window vendor RM samples must not enter the plot: {}",
+            view.overview_vendor_rm_svg
+        );
+        assert!(!view.overview_vendor_rm_svg.contains("9999"));
+        assert_eq!(view.overview_current_points.len(), 3);
+        assert!(view.overview_current_points.iter().all(|p| p.0 >= T0 && p.0 <= T0 + 40 * m));
+        assert!(view.overview_current_svg.contains("data-raw-points=\"3\""));
+        assert!(view.coverage_svg.contains("窗口内 3 / 总 4 点"));
     }
 
     #[test]

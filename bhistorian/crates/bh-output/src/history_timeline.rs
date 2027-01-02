@@ -16,6 +16,14 @@ pub const MAX_TABLE_ROWS: usize = 2_000;
 pub const MAX_TIMELINE_JSON_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_HTML_WITH_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 pub const TIMELINE_JSON_RESERVE_BYTES: usize = 1024 * 1024;
+// 自适应预算规则（冻结不变式）：默认 JSON 预算＝MAX_TIMELINE_JSON_BYTES −
+// TIMELINE_JSON_RESERVE_BYTES（7MiB），view 构建与面板 pct 采样共用。仅当最终
+// HTML（v1+timeline 或 v2 assemble 后）将超 MAX_HTML_WITH_HISTORY_BYTES 时，
+// report.rs export_html_inner 以 feedback 闭环（≤4 轮）把面板预算收缩到
+// target = 当前 timeline-data JSON 实际长度 − 超出量 − 256KiB 安全余量，
+// clamp 到 [512KiB, 默认预算]；未超限输入走原路径、原预算、原字节（v1 整页
+// SHA 冻结；Timeline 内部块 v1/v2 同源逐字节继承）。收缩到下限仍超限时保留
+// ResourceLimit fail-closed。
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -2232,7 +2240,53 @@ fn serialize_timeline_payload(
     source_events: &[TimelineSourceEvent],
     pre: &PrecomputedPayloadTables,
 ) -> Result<String, crate::OutputError> {
+    serialize_timeline_payload_with_compact(
+        view,
+        meta,
+        curves,
+        lanes,
+        source_events,
+        pre,
+        false,
+    )
+}
+
+/// 紧凑载荷：仅超 16MiB 自适应路径使用（默认路径逐字节不变）。
+/// 去掉 JS 未读取的 `groups.rows` 载重，并对与 `history_tables` 行内容完全相同的
+/// `rust_tables` 去重（History Stats 仍保留同名同内容表），显著降低固定表体积、
+/// 把字节预算让给 lanes/curves/source_events 采样，避免时间轴被误抽稀到最低档。
+#[allow(clippy::too_many_arguments)]
+fn serialize_timeline_payload_with_compact(
+    view: &HistoryTimelineView,
+    meta: &TimelineMeta,
+    curves: &[TimelineCurve],
+    lanes: &[BhLane],
+    source_events: &[TimelineSourceEvent],
+    pre: &PrecomputedPayloadTables,
+    compact: bool,
+) -> Result<String, crate::OutputError> {
     let report_realtime = report_realtime_ms_meta(meta, &pre.groups);
+    let empty_groups: Vec<StatGroup> = Vec::new();
+    let dedup_rust: Vec<SystemTable> = if compact {
+        pre.rust_tables
+            .iter()
+            .filter(|rt| {
+                !pre
+                    .history_tables
+                    .iter()
+                    .any(|ht| ht.title == rt.title && ht.rows == rt.rows)
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let groups_ref: &[StatGroup] = if compact { &empty_groups } else { &pre.groups };
+    let rust_ref: &[SystemTable] = if compact {
+        &dedup_rust
+    } else {
+        &pre.rust_tables
+    };
     let payload = TimelinePayload {
         face: &view.face,
         source_mode: &view.source_mode,
@@ -2248,10 +2302,10 @@ fn serialize_timeline_payload(
         lanes,
         source_events,
         apps: &pre.app_stats,
-        groups: &pre.groups,
+        groups: groups_ref,
         system_tables: &pre.system_tables,
         history_tables: &pre.history_tables,
-        rust_tables: &pre.rust_tables,
+        rust_tables: rust_ref,
         table_analytics: &pre.table_analytics,
         app_sort_options: &pre.options,
         event_log_start_ms: view.event_log_start_ms,
@@ -2558,9 +2612,19 @@ pub fn build_history_timeline_view_with_context(
 
     let build_parts =
         |lane_cap: usize, curve_cap: usize, src_cap: usize, byte_limited: bool| -> SampledParts {
+            // 默认可见泳道（cpu_running / kernel_uptime / job 等）优先保留细节：
+            // 预算紧张时只按全局 pct 压缩隐藏/事件类泳道与源明细，避免时间轴可视
+            // 轨道被均匀抽稀成稀疏频点；默认泳道仍受每泳道 2000 上限约束。
             let lanes: Vec<BhLane> = full_lanes
                 .iter()
-                .map(|l| lane_with_item_cap(l, lane_cap))
+                .map(|l| {
+                    let cap = if l.default_visible {
+                        lane_cap.max(2_000)
+                    } else {
+                        lane_cap
+                    };
+                    lane_with_item_cap(l, cap)
+                })
                 .collect();
             let curves: Vec<TimelineCurve> = full_curves
                 .iter()
@@ -2586,10 +2650,14 @@ pub fn build_history_timeline_view_with_context(
         let curve_cap = ((4_000 * pct) / 100).max(200);
         let src_cap = ((MAX_SOURCE_ROWS * pct) / 100).max(1_000);
         let parts = build_parts(lane_cap, curve_cap, src_cap, pct < 100);
-        let len =
-            serialize_timeline_payload(&base_view, &parts.3, &parts.1, &parts.0, &parts.2, &pre)
-                .map(|j| j.len())
-                .unwrap_or(usize::MAX);
+        // 采样预算按紧凑载荷计量（groups 不参与 UI、重复 rust_tables 去重），
+        // 避免固定表占用预算而把 lanes/curves/source 抽稀到过低档；最终是否
+        // 使用紧凑载荷由 report.rs 在超 16MiB 时决定（默认输出仍逐字节不变）。
+        let len = serialize_timeline_payload_with_compact(
+            &base_view, &parts.3, &parts.1, &parts.0, &parts.2, &pre, true,
+        )
+        .map(|j| j.len())
+        .unwrap_or(usize::MAX);
         if len <= budget {
             chosen = Some(parts);
             break;
@@ -4499,8 +4567,64 @@ pub fn timeline_panel_with_job_pairs(
     groups: &[StatGroup],
     job_pairs: Option<&crate::job_pairs::JobPairsView>,
 ) -> Result<TimelinePanel, crate::OutputError> {
+    timeline_panel_with_job_pairs_and_budget(
+        view,
+        groups,
+        job_pairs,
+        MAX_TIMELINE_JSON_BYTES.saturating_sub(TIMELINE_JSON_RESERVE_BYTES),
+    )
+}
+
+/// 自适应预算入口：`max_json_bytes` 覆盖 pct 采样循环的 JSON 字节预算。
+/// 传默认预算（`MAX_TIMELINE_JSON_BYTES - TIMELINE_JSON_RESERVE_BYTES`）时与
+/// `timeline_panel_with_job_pairs` 逐字节一致；仅当最终 HTML 将超
+/// `MAX_HTML_WITH_HISTORY_BYTES` 时由 `report.rs` feedback 闭环传入更小预算
+/// （下限 512KiB，≤4 轮）。v1+timeline 与 v2 共用本构建路径（同源逐字节继承）；
+/// 采样 meta 的 sampled/ByteLimit 语义沿用 `update_sampled_meta`。
+pub fn timeline_panel_with_job_pairs_and_budget(
+    view: &HistoryTimelineView,
+    groups: &[StatGroup],
+    job_pairs: Option<&crate::job_pairs::JobPairsView>,
+    max_json_bytes: usize,
+) -> Result<TimelinePanel, crate::OutputError> {
+    timeline_panel_with_job_pairs_budget_opts(
+        view,
+        groups,
+        job_pairs,
+        max_json_bytes,
+        false,
+    )
+}
+
+/// 带紧凑载荷开关的预算入口（仅 report.rs 超 16MiB 自适应路径传 compact=true）。
+/// compact 时固定表去重/精简，采样预算只约束可抽样部分（下限 256KiB），避免
+/// 固定表占满预算导致 lanes/curves/source 被压到最低档；compact=false 与旧路径
+/// 逐字节一致。
+#[allow(clippy::too_many_arguments)]
+pub fn timeline_panel_with_job_pairs_budget_compact(
+    view: &HistoryTimelineView,
+    groups: &[StatGroup],
+    job_pairs: Option<&crate::job_pairs::JobPairsView>,
+    max_json_bytes: usize,
+) -> Result<TimelinePanel, crate::OutputError> {
+    timeline_panel_with_job_pairs_budget_opts(
+        view,
+        groups,
+        job_pairs,
+        max_json_bytes,
+        true,
+    )
+}
+
+fn timeline_panel_with_job_pairs_budget_opts(
+    view: &HistoryTimelineView,
+    groups: &[StatGroup],
+    job_pairs: Option<&crate::job_pairs::JobPairsView>,
+    max_json_bytes: usize,
+    compact: bool,
+) -> Result<TimelinePanel, crate::OutputError> {
+    const COMPACT_SAMPLE_FLOOR_BYTES: usize = 256 * 1024;
     let pre = precompute_payload_tables(view, groups.to_vec(), job_pairs);
-    let budget = MAX_TIMELINE_JSON_BYTES.saturating_sub(TIMELINE_JSON_RESERVE_BYTES);
     let mut sorted_refs: Vec<&TimelineSourceEvent> = view.source_events.iter().collect();
     sorted_refs.sort_by(|a, b| {
         (a.start_ms, a.end_ms, &a.source, &a.metric)
@@ -4513,16 +4637,47 @@ pub fn timeline_panel_with_job_pairs(
         .map(|(i, _)| i)
         .unwrap_or(0);
 
+    // compact 模式下预算以“固定载荷 + 可抽样下限”为有效下限；旧行为（compact=false）
+    // 保持对总 JSON 字节的严格预算与 serialize_min_payload 回退。
+    let effective_budget = if compact {
+        let empty_meta = update_sampled_meta(&view.meta, &[], &[], &[], true, true);
+        let fixed_len = serialize_timeline_payload_with_compact(
+            view,
+            &empty_meta,
+            &[],
+            &[],
+            &[],
+            &pre,
+            true,
+        )?
+        .len();
+        max_json_bytes.max(fixed_len.saturating_add(COMPACT_SAMPLE_FLOOR_BYTES))
+    } else {
+        max_json_bytes
+    };
+
     let mut pct: usize = 100;
     let mut chosen: Option<(TimelineMeta, String)> = None;
+    let (min_lane_cap, min_curve_cap, min_src_cap) = if compact {
+        (24usize, 32usize, 128usize)
+    } else {
+        (120usize, 200usize, 1_000usize)
+    };
     for _ in 0..24 {
-        let lane_cap = ((2_000 * pct) / 100).max(120);
-        let curve_cap = ((4_000 * pct) / 100).max(200);
-        let src_cap = ((MAX_SOURCE_ROWS * pct) / 100).max(1_000);
+        let lane_cap = ((2_000 * pct) / 100).max(min_lane_cap);
+        let curve_cap = ((4_000 * pct) / 100).max(min_curve_cap);
+        let src_cap = ((MAX_SOURCE_ROWS * pct) / 100).max(min_src_cap);
         let lanes: Vec<BhLane> = view
             .lanes
             .iter()
-            .map(|l| lane_with_item_cap(l, lane_cap))
+            .map(|l| {
+                let cap = if compact && l.default_visible {
+                    lane_cap.max(2_000)
+                } else {
+                    lane_cap
+                };
+                lane_with_item_cap(l, cap)
+            })
             .collect();
         let curves: Vec<TimelineCurve> = view
             .curves
@@ -4539,8 +4694,10 @@ pub fn timeline_panel_with_job_pairs(
             src_sampled,
             pct < 100 || view.meta.source_reason == TruncateReason::ByteLimit,
         );
-        let json = serialize_timeline_payload(view, &meta, &curves, &lanes, &src_ev, &pre)?;
-        if json.len() <= budget {
+        let json = serialize_timeline_payload_with_compact(
+            view, &meta, &curves, &lanes, &src_ev, &pre, compact,
+        )?;
+        if json.len() <= effective_budget {
             chosen = Some((meta, json));
             break;
         }
@@ -4552,7 +4709,13 @@ pub fn timeline_panel_with_job_pairs(
     }
     let (fit_meta, json) = match chosen {
         Some(pair) => pair,
-        None => serialize_min_payload(view, &pre)?,
+        None => {
+            if compact {
+                serialize_compact_min_payload(view, &pre)?
+            } else {
+                serialize_min_payload(view, &pre)?
+            }
+        }
     };
     let block = TIMELINE_BLOCK
         .replace(
@@ -4587,6 +4750,31 @@ pub fn timeline_panel_with_job_pairs(
         script: format!("{bh_extra_script}<script>{TIMELINE_JS}</script>"),
         block,
     })
+}
+
+fn serialize_compact_min_payload(
+    view: &HistoryTimelineView,
+    pre: &PrecomputedPayloadTables,
+) -> Result<(TimelineMeta, String), crate::OutputError> {
+    let lanes: Vec<BhLane> = view
+        .lanes
+        .iter()
+        .map(|l| lane_with_item_cap(l, 24))
+        .collect();
+    let curves: Vec<TimelineCurve> = view
+        .curves
+        .iter()
+        .map(|c| curve_with_point_cap(c, 32))
+        .collect();
+    let src_ev: Vec<TimelineSourceEvent> = uniform_indices(view.source_events.len(), 128)
+        .into_iter()
+        .map(|i| view.source_events[i].clone())
+        .collect();
+    let meta = update_sampled_meta(&view.meta, &lanes, &curves, &src_ev, true, true);
+    let json = serialize_timeline_payload_with_compact(
+        view, &meta, &curves, &lanes, &src_ev, pre, true,
+    )?;
+    Ok((meta, json))
 }
 
 fn serialize_min_payload(
@@ -7568,6 +7756,64 @@ mod tests {
             .block
             .contains("tl-archive-details\" class=\"tl-accordion\" open"));
         assert!(panel.data_script.len() <= MAX_TIMELINE_JSON_BYTES);
+    }
+
+    /// 自适应预算 override：极小预算下 JSON ≤ 预算且 meta sampled/ByteLimit；
+    /// 传默认预算时与原 `timeline_panel_with_job_pairs` 逐字节一致（冻结不变式）。
+    #[test]
+    fn panel_budget_override_shrinks_json_and_default_delegation_byte_identical() {
+        let mut ctx = TimelineContext::default();
+        let big_val = "x".repeat(400);
+        for i in 0..40_000i64 {
+            ctx.source_events.push(TimelineSourceEvent {
+                source: "Event".into(),
+                metric: "Activity Manager Proc".into(),
+                event_type: "service".into(),
+                start_ms: 1_700_000_000_000 + i * 1000,
+                end_ms: 1_700_000_000_000 + i * 1000 + 500,
+                value: format!("{big_val}-{i}"),
+                opt: "10001".into(),
+                wire_index: i as u64,
+            });
+        }
+        let mut lines = vec![header()];
+        for seq in 0..30_000u64 {
+            let mut e = ev(seq, vec![tok("Bl", "", None, Some(80))]);
+            if let HistoryEventsLine::Event(ev) = &mut e {
+                ev.time_ms = Some(1_700_000_000_000 + (seq as i64) * 100);
+            }
+            lines.push(e);
+        }
+        lines.push(summary(&lines));
+        let v = build_history_timeline_view_with_context(&lines, "src", 35, &ctx);
+        let groups = build_stat_groups(&[]);
+        let default_budget = MAX_TIMELINE_JSON_BYTES - TIMELINE_JSON_RESERVE_BYTES;
+
+        let p_default = timeline_panel_with_job_pairs(&v, &groups, None).unwrap();
+        let p_override =
+            timeline_panel_with_job_pairs_and_budget(&v, &groups, None, default_budget).unwrap();
+        assert_eq!(p_default.css, p_override.css);
+        assert_eq!(p_default.data_script, p_override.data_script);
+        assert_eq!(p_default.script, p_override.script);
+        assert_eq!(p_default.block, p_override.block);
+
+        let tiny = 512 * 1024;
+        let p_tiny = timeline_panel_with_job_pairs_and_budget(&v, &groups, None, tiny).unwrap();
+        let marker = "<script id=\"timeline-data\" type=\"application/json\">";
+        let start = p_tiny.data_script.find(marker).unwrap() + marker.len();
+        let end = p_tiny.data_script[start..].find("</script>").unwrap() + start;
+        let json = &p_tiny.data_script[start..end];
+        assert!(json.len() <= tiny, "json={} tiny={}", json.len(), tiny);
+        let payload: serde_json::Value =
+            serde_json::from_str(&json.replace("\\u003c", "<")).unwrap();
+        assert_eq!(payload["meta"]["reason"], "byte_limit");
+        assert_eq!(payload["meta"]["source_reason"], "byte_limit");
+        assert_eq!(payload["meta"]["source_sampled"], true);
+        assert_eq!(payload["meta"]["truncated"], true);
+        assert!(payload["meta"]["omitted_events"].as_u64().unwrap() > 0);
+        assert!(payload["meta"]["omitted_source_rows"].as_u64().unwrap() > 0);
+        assert!(p_tiny.block.contains("tl-sampling-note"));
+        assert!(p_tiny.data_script.len() < p_default.data_script.len());
     }
 
     #[test]

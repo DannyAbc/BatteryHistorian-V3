@@ -54,7 +54,10 @@ impl Decoder for XiaomiMca {
         }
         for f in mca_log::find(bundle) {
             let e = mca_log::evidence(f);
-            evidence.push(format!("{}: {} 行 fg_update_status:3151", e.name, e.rows));
+            evidence.push(format!(
+                "{}: {} 行 fg_update_status:3151/3375",
+                e.name, e.rows
+            ));
             sources.push(e);
         }
         FamilyHit {

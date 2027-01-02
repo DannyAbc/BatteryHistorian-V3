@@ -447,6 +447,137 @@ fn scan_v2_battery_cycle(text: Option<&str>) -> Option<u64> {
         .or(miui_stats)
 }
 
+/// 从完整 bugreport 主文本中抽取总览所需片段（头部前 300 行、getprop 键、
+/// bootconfig DDR/UFS、meminfo、dumpsys battery 段、循环次数行、df 段）。
+/// 结果供 `scan_raw`/`scan_v2_battery_cycle` 扫描，避免只拿到 CHECKIN 片段时
+/// 设备/ROM/配置/内存/存储/循环信息全部缺失；确定性、保持原始行序。
+pub fn build_overview_excerpt(text: &str) -> String {
+    let mut out = String::with_capacity(64 * 1024);
+    let mut in_battery_service = false;
+    let mut in_df = false;
+    for (idx, line) in text.lines().enumerate() {
+        let raw = line.trim_end_matches('\r');
+        if raw.len() > 1_000_000 {
+            // CHECKIN 巨行不含总览所需字段，避免误拷贝整行。
+            in_battery_service = false;
+            in_df = false;
+            continue;
+        }
+        let trimmed = raw.trim();
+        let mut keep = idx < 300;
+
+        if !keep {
+            if trimmed.starts_with("[ro.")
+                || trimmed.starts_with("[persist.")
+                || trimmed.starts_with("[vendor.smc.soh")
+            {
+                if let Some(cb) = trimmed.find("]: [") {
+                    keep = trimmed.ends_with(']') && cb > 1;
+                }
+            }
+        }
+        if !keep {
+            keep = trimmed.starts_with("Linux version ")
+                || trimmed.starts_with("Kernel: ")
+                || trimmed.starts_with("androidboot.hardware.ddr")
+                || trimmed.starts_with("androidboot.hardware.ufs")
+                || trimmed.starts_with("MemTotal:")
+                || trimmed.starts_with("MemAvailable:")
+                || trimmed.starts_with("MemFree:")
+                || trimmed.starts_with("SwapTotal:")
+                || trimmed.starts_with("Used RAM:")
+                || trimmed.starts_with("Free RAM:");
+        }
+        if !keep && raw.contains("BatteryCycleCount") {
+            keep = true;
+        }
+        if !keep && raw.contains("batteryCycleCount") {
+            keep = true;
+        }
+        if !keep && (raw.contains("currentCycleCount") || raw.contains("mLastBatteryCycleCount")) {
+            keep = true;
+        }
+
+        if trimmed.starts_with("DUMP OF SERVICE battery:") {
+            in_battery_service = true;
+        } else if in_battery_service
+            && ((trimmed.starts_with("DUMP OF SERVICE ")
+                && !trimmed.starts_with("DUMP OF SERVICE battery:"))
+                || trimmed.starts_with("--------- "))
+        {
+            in_battery_service = false;
+        }
+        if in_battery_service {
+            keep = true;
+        }
+
+        if trimmed.contains("FILESYSTEMS & FREE SPACE")
+            || (trimmed.starts_with("Filesystem") && trimmed.contains("Mounted on"))
+        {
+            in_df = true;
+            keep = true;
+        } else if in_df && (trimmed.starts_with("------ ") || trimmed.starts_with("--------- ")) {
+            keep = true;
+            in_df = false;
+        } else if in_df {
+            keep = true;
+        }
+
+        if keep {
+            out.push_str(raw);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// 从完整 bugreport 主文本中抽取 `Estimated power use (mAh):` 文本段（含 Global 与 UID
+/// 子块），追加到 CHECKIN 片段后供 power_insights 解析；保留原始缩进/行序。
+/// 段界：下一行非空且缩进 ≤ 标题缩进且不是 `UID ...` 行（例如 `All kernel wake locks:`）。
+pub fn extract_estimated_power_sections(text: &str) -> String {
+    const HEADER: &str = "Estimated power use (mAh):";
+    let mut out = String::new();
+    let mut capturing = false;
+    let mut header_indent = 0usize;
+    let mut captured_lines = 0usize;
+    for line in text.lines() {
+        let raw = line.trim_end_matches('\r');
+        if !capturing {
+            if raw.trim() == HEADER {
+                capturing = true;
+                header_indent = raw.len() - raw.trim_start().len();
+                captured_lines = 0;
+                out.push_str(raw);
+                out.push('\n');
+            }
+            continue;
+        }
+        let trimmed = raw.trim();
+        let indent = raw.len() - raw.trim_start().len();
+        if !trimmed.is_empty()
+            && indent <= header_indent
+            && !trimmed.starts_with("UID ")
+        {
+            capturing = false;
+            if raw.trim() == HEADER {
+                capturing = true;
+                header_indent = indent;
+                captured_lines = 0;
+                out.push_str(raw);
+                out.push('\n');
+            }
+            continue;
+        }
+        out.push_str(raw);
+        out.push('\n');
+        captured_lines += 1;
+        if captured_lines > 4000 {
+            capturing = false;
+        }
+    }
+    out
+}
+
 fn health_text(code: u64) -> String {
     let (cn, en) = match code {
         1 => ("未知", "Unknown"),

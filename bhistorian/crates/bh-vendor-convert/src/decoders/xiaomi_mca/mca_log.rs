@@ -1,6 +1,13 @@
 //! `mca_log/mca_log_NN_YYMMDD_HHMMSS.log`：行格式
 //! `[HH:MM:SS:mmm-L][pid][module]func:line key:value …`，本地时间、无日期；
 //! 日期由文件名锚定并按单调推进处理跨午夜（05 A.4、06 §2.3）。
+//!
+//! 帧行号随固件版本漂移：madrid OS4.0.261215 用 `fg_update_status:3375/3378`
+//! 取代早期版本的 `3151/3154`，键集与值语义逐字相同（UISOC/CURRENT/RSOC/
+//! VOLTAGE/VCELL/TEMP/PVBAT/PIBAT/PTBAT/HEALTH 与 CC/S/RM/F/RAWSOC/DODCOUNT/
+//! TERMV/MVBAT/MIBAT），且 CURRENT 与 charge_log Curr、CSV current_now 同秒
+//! 交叉同号同量级；两组行号按同一帧类型解码。`3380`（RSOC_E/RM_E/FCC_E/
+//! calculating_vacc/vacc_value）语义未取证，不投影。
 
 use bh_domain::time::days_from_civil;
 
@@ -19,9 +26,15 @@ const FG_MODULE: &str = "mca_strategy_fg";
 const SMOOTH_MODULE: &str = "mca_soc_smooth";
 const FG_3151: &str = "fg_update_status:3151";
 const FG_3154: &str = "fg_update_status:3154";
+/// madrid OS4.0.261215 的等价帧行号（键集与 3151/3154 逐字相同）。
+const FG_3375: &str = "fg_update_status:3375";
+const FG_3378: &str = "fg_update_status:3378";
 const MAPPED: &str = "fg_update_mapped_soc:316";
-/// 内容签名行。
-const SIGNATURE: &str = "[mca_strategy_fg]fg_update_status:3151 UISOC:";
+/// 内容签名行（两个固件版本的帧行号）。
+const SIGNATURES: &[&str] = &[
+    "[mca_strategy_fg]fg_update_status:3151 UISOC:",
+    "[mca_strategy_fg]fg_update_status:3375 UISOC:",
+];
 
 // series 下标。
 const UI_SOC: usize = 0;
@@ -128,6 +141,11 @@ const SKIP: &[(&str, &str, &str)] = &[
         "calculated_vacc / vacc_value，语义未确认",
     ),
     (
+        "fg_update_status:3380",
+        "code_table_unknown",
+        "RSOC_E / RM_E / FCC_E / calculating_vacc / vacc_value，语义未确认",
+    ),
+    (
         "fg_update_new_soc_smooth:204 raw_soc",
         "duplicate_column",
         "与 3154 的 RAWSOC 同源同值",
@@ -138,7 +156,7 @@ const SKIP: &[(&str, &str, &str)] = &[
         "平滑标志位，语义未确认",
     ),
     (
-        "fg_ui_soc_smooth:451/458",
+        "fg_ui_soc_smooth:451/458/461",
         "string_value",
         "UI 平滑过程记录（ui_soc=88->88.98 形态）",
     ),
@@ -295,7 +313,10 @@ impl DayAnchor {
 
 pub fn evidence(file: &SourceFile) -> SourceEvidence {
     let text = text(&file.bytes);
-    let rows = text.split('\n').filter(|l| l.contains(SIGNATURE)).count();
+    let rows = text
+        .split('\n')
+        .filter(|l| SIGNATURES.iter().any(|s| l.contains(s)))
+        .count();
     SourceEvidence {
         name: file.name.clone(),
         kind: KIND,
@@ -326,7 +347,7 @@ pub fn decode(file: &SourceFile, zone: &Zone, out: &mut IrBundle) -> Result<(), 
         };
         // (series 下标, 契约单位下的整数值)；n 为本行类型实际产出的对数。
         let (values, n): ([(usize, Option<i64>); 5], usize) = match (module, func) {
-            (FG_MODULE, FG_3151) => (
+            (FG_MODULE, FG_3151 | FG_3375) => (
                 [
                     (UI_SOC, value_of(payload, "UISOC").and_then(parse_i64)),
                     (CURRENT, value_of(payload, "CURRENT").and_then(parse_i64)),
@@ -336,7 +357,7 @@ pub fn decode(file: &SourceFile, zone: &Zone, out: &mut IrBundle) -> Result<(), 
                 ],
                 5,
             ),
-            (FG_MODULE, FG_3154) => (
+            (FG_MODULE, FG_3154 | FG_3378) => (
                 [
                     (CC, value_of(payload, "CC").and_then(parse_i64)),
                     (RM, value_of(payload, "RM").and_then(parse_i64)),
@@ -475,6 +496,38 @@ mod tests {
         // 首行早于文件名 6 s（05 A.4：mca_log_04 首行比文件名早 6 s）→ 同一天。
         let mut b = DayAnchor::new(Civil::new(2026, 12, 25, 18, 54, 56, 0));
         assert_eq!(b.resolve(18 * 3600 + 54 * 60 + 50), 0);
+    }
+
+    #[test]
+    fn madrid_3375_3378_frames_decode_like_3151_3154() {
+        // madrid OS4.0.261215：帧行号漂移，键集相同（真机取证）。
+        let text = concat!(
+            "[11:07:19:381-I][8408][mca_strategy_fg]fg_update_status:3375 UISOC:84 CURRENT:511000 RSOC:85 VOLTAGE:4239 VCELL:4239 TEMP:322 PVBAT:0 PIBAT:0 PTBAT:0 HEALTH:1\n",
+            "[11:07:19:381-I][8408][mca_strategy_fg]fg_update_status:3378 CC:17 S:100 RM:6951000 F:8240000 RAWSOC:8211, DODCOUNT:9, TERMV:2850, MVBAT:4241, MIBAT:370800\n",
+            "[11:07:19:381-I][8408][mca_strategy_fg]fg_update_status:3380 RSOC_E:82 RM_E:2508000 FCC_E:3075000 calculating_vacc:0 vacc_value:0\n",
+            "[11:07:19:382-I][8408][mca_soc_smooth]fg_update_mapped_soc:316 is_eu_model=0, en_smooth_full=0, mapped_soc=84.80\n",
+        );
+        let f = SourceFile {
+            name: "mca_log/mca_log_08_270102_110729.log".into(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        let ev = evidence(&f);
+        assert!(ev.header_ok, "3375 签名必须被识别");
+        assert_eq!(ev.rows, 1);
+        let mut out = IrBundle::new("xiaomi.mca");
+        decode(&f, &zone(), &mut out).unwrap();
+        assert!(out.skipped.is_empty(), "3380 行按未知帧类型忽略，不计跳过");
+        let get = |name: &str| out.series.iter().find(|s| s.metric_name == name).unwrap();
+        assert_eq!(get("mca.fg.current").samples[0].v, 511000);
+        assert_eq!(get("mca.fg.ui_soc").samples[0].v, 84);
+        assert_eq!(get("mca.fg.cc").samples[0].v, 17);
+        assert_eq!(get("mca.fg.rm").samples[0].v, 6951000);
+        assert_eq!(get("mca.fg.mapped_soc").samples[0].v, 8480);
+        assert!(out.series.iter().all(|s| !s.metric_name.contains("rsoc_e")));
+        assert!(out
+            .not_emitted
+            .iter()
+            .any(|n| n.field == "fg_update_status:3380"));
     }
 
     #[test]

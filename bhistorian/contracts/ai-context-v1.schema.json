@@ -212,6 +212,34 @@
         }
       ]
     },
+    "AiBluetoothControllerFacts": {
+      "description": "F2：蓝牙控制器条目（app.bluetooth_controller 可能多条；无 idle 口径）。",
+      "type": "object",
+      "properties": {
+        "rail_mah": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "rx_time_msec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "tx_time_msec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "additionalProperties": false
+    },
     "AiContextAggregatedWakelock": {
       "description": "AI-context 加性可选 awl（恰 9 键：canonical 前缀行＋total/selected/omitted 计数）。",
       "type": "object",
@@ -845,6 +873,92 @@
       },
       "additionalProperties": false
     },
+    "AiControllerFacts": {
+      "description": "F2：控制器耗电与 rx/tx/idle 时长（设备上报口径；缺字段→null）。",
+      "type": "object",
+      "properties": {
+        "idle_time_msec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "rail_mah": {
+          "description": "rail 耗电 mAh（power_mah，缺则 monitored_rail_charge_consumed_mah）。",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "rx_time_msec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "tx_time_msec": {
+          "description": "tx 时长＝tx_*_time_msec 之和（无任一 tx 字段→null）。",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AiGlobalNetworkFacts": {
+      "description": "F2：全局网络流量 bytes（system.global_network；缺字段→null）。",
+      "type": "object",
+      "properties": {
+        "bt_bytes_rx": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "bt_bytes_tx": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "mobile_bytes_rx": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "mobile_bytes_tx": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "wifi_bytes_rx": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "wifi_bytes_tx": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "additionalProperties": false
+    },
     "AiMetricRow": {
       "type": "object",
       "required": [
@@ -938,7 +1052,24 @@
           ],
           "format": "double"
         },
+        "caliber_notes": {
+          "description": "F2：口径注记（模型估算 vs 设备上报、coverage_ratio 定义与阈值等）。",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "coverage_ratio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "deep_doze_discharge_mah": {
+          "description": "F1：deep doze 放电 mAh（battery.discharge total_mah_deep_doze；缺记录/字段→null，不补 0）。",
+          "default": null,
           "type": [
             "number",
             "null"
@@ -962,6 +1093,23 @@
             }
           ]
         },
+        "doze_subset_note": {
+          "description": "F1：doze 包含关系注记（deep/light/screen doze ⊂ screen_off ⊂ total，禁止相加）。",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "light_doze_discharge_mah": {
+          "description": "F1：light doze 放电 mAh（battery.discharge total_mah_light_doze；缺记录/字段→null，不补 0）。",
+          "default": null,
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "model_coverage": {
           "description": "N-4：模型总 mAh 显著低于实测放电 mAh 时的覆盖摘要（仅 underestimated=true 时出现；覆盖充足/缺失不序列化，默认 ai-context 字节不变）。",
           "anyOf": [
@@ -974,6 +1122,27 @@
           ]
         },
         "model_total_mah": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "radio_network_facts": {
+          "description": "F2：射频/网络控制器口径事实（全部来自既有 canonical records；缺记录→null）。",
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AiRadioNetworkFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "screen_doze_discharge_mah": {
+          "description": "F1：screen doze 放电 mAh（battery.discharge total_mah_screen_doze；缺记录/字段→null，不补 0）。",
+          "default": null,
           "type": [
             "number",
             "null"
@@ -1058,9 +1227,170 @@
           "items": {
             "type": "string"
           }
+        },
+        "window_semantics": {
+          "description": "F3：窗口端点语义注记（端点＝最后电池历史/checkin 锚点；与 dumpstate 快照存在边界差）。",
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AiWindowSemantics"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
+    },
+    "AiRadioNetworkFacts": {
+      "description": "F2：射频/网络控制器口径事实（缺记录→null；蓝牙缺记录→null，多条→数组）。",
+      "type": "object",
+      "properties": {
+        "bluetooth_controller": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/AiBluetoothControllerFacts"
+          }
+        },
+        "cellular_signal_time": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AiSignalTimeFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "global_network": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AiGlobalNetworkFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "modem_controller": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AiControllerFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "uid_traffic_top": {
+          "description": "F2：per-UID 流量 top 10（canonical app.network＝checkin nt 行；CHECKIN NETSTATS 可能仅含 all 聚合，per-UID 归因以 canonical 为准）。按 WiFi rx+tx 降序。",
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AiUidTraffic"
+          }
+        },
+        "wifi_controller": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AiControllerFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wifi_signal_time": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AiSignalTimeFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "AiSignalTimeFacts": {
+      "description": "F2：信号强度时长分布 msec（蜂窝 system.signal_strength／WiFi system.wifi_signal_strength）。",
+      "type": "object",
+      "properties": {
+        "good_msec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "great_msec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "moderate_msec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "none_or_unknown_msec": {
+          "description": "蜂窝 none_or_unknown_time_msec；WiFi 记录为 none_time_msec（同位映射）。",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "poor_msec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AiUidTraffic": {
+      "description": "F2：单 UID 流量事实（bytes；since-charged 口径）。",
+      "type": "object",
+      "required": [
+        "entity_key",
+        "mobile_bytes_rx",
+        "mobile_bytes_tx",
+        "wifi_bytes_rx",
+        "wifi_bytes_tx"
+      ],
+      "properties": {
+        "entity_key": {
+          "type": "string"
+        },
+        "mobile_bytes_rx": {
+          "type": "number",
+          "format": "double"
+        },
+        "mobile_bytes_tx": {
+          "type": "number",
+          "format": "double"
+        },
+        "wifi_bytes_rx": {
+          "type": "number",
+          "format": "double"
+        },
+        "wifi_bytes_tx": {
+          "type": "number",
+          "format": "double"
+        }
+      }
     },
     "AiVendorCurrentAudit": {
       "type": "object",
@@ -1417,6 +1747,26 @@
         },
         "vendor_id": {
           "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AiWindowSemantics": {
+      "description": "F3：窗口端点语义（语义注记＋可选窗口端点锚点 us＝window.to）。",
+      "type": "object",
+      "required": [
+        "note_zh"
+      ],
+      "properties": {
+        "note_zh": {
+          "type": "string"
+        },
+        "window_end_anchor_us": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
         }
       },
       "additionalProperties": false

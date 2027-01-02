@@ -1,0 +1,282 @@
+# Copyright 2026 CXL
+# SPDX-License-Identifier: Apache-2.0
+name: Release Windows (BH-V3)
+
+'on':
+  push:
+    tags:
+      - 'v*-preview'
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: '测试构建的分支或 commit（publish=false 时生效）'
+        required: false
+        default: 'develop'
+      tag:
+        description: '正式发布的已有 tag（publish=true 时必填，须已推送且已合入 main）'
+        required: false
+        default: ''
+      publish:
+        description: '正式发布到 GitHub Releases（false = 仅构建测试产物，不修改 Releases）'
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bhv3-windows-manual-${{ inputs.tag || inputs.source_ref || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      DO_PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+      SOURCE_REF: ${{ !inputs.publish && inputs.source_ref || '' }}
+      EVENT_SHA: ${{ github.sha }}
+
+    steps:
+      - name: Download source archive and verify release ancestry via REST API
+        shell: bash
+        env:
+          GH_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, re, shutil, tarfile, time, urllib.error, urllib.parse, urllib.request
+          from pathlib import Path, PurePosixPath
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_API_TOKEN"]
+          do_publish = os.environ["DO_PUBLISH"] == "true"
+          tag = os.environ["RELEASE_TAG"]
+          source_ref = os.environ["SOURCE_REF"]
+          event_sha = os.environ["EVENT_SHA"]
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+
+          if do_publish and not re.fullmatch(r"v[A-Za-z0-9._-]+", tag or ""):
+              raise SystemExit(f"Invalid release tag format: {tag!r}")
+
+          def api_get(path):
+              req = urllib.request.Request(
+                  "https://api.github.com" + path,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "User-Agent": "BH-V3-source-fetcher",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as resp:
+                          return json.loads(resp.read().decode("utf-8"))
+                  except urllib.error.HTTPError as exc:
+                      if exc.code in (500, 502, 503, 504) and attempt < 3:
+                          time.sleep(3 * (attempt + 1))
+                          continue
+                      raise SystemExit(f"GitHub API GET {path} failed HTTP {exc.code}: {exc.read()[:400].decode('utf-8', 'replace')}")
+                  except Exception:
+                      if attempt < 3:
+                          time.sleep(3 * (attempt + 1))
+                          continue
+                      raise
+
+          if do_publish:
+              commit = api_get(f"/repos/{repo}/commits/{urllib.parse.quote(tag, safe='')}")["sha"]
+              cmp = api_get(f"/repos/{repo}/compare/{commit}...main")
+              mb = cmp.get("merge_base_commit", {}).get("sha")
+              if cmp.get("status") not in ("ahead", "identical") or mb != commit:
+                  raise SystemExit(f"Release tag {tag} ({commit}) is not an ancestor of main (status={cmp.get('status')}, merge_base={mb})")
+              print(f"Verified tag {tag} commit {commit} is merged into main")
+          else:
+              ref = source_ref or event_sha
+              commit = api_get(f"/repos/{repo}/commits/{urllib.parse.quote(ref, safe='')}")["sha"]
+              print(f"Test build mode (DO_PUBLISH=false): source commit {commit} from {ref}")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"BHV3_GIT_COMMIT={commit}\n")
+
+          tar_path = runner_temp / "source.tar.gz"
+          for attempt in range(4):
+              try:
+                  req = urllib.request.Request(
+                      f"https://codeload.github.com/{repo}/tar.gz/{commit}",
+                      headers={"User-Agent": "BH-V3-source-fetcher"},
+                  )
+                  with urllib.request.urlopen(req, timeout=180) as resp, open(tar_path, "wb") as out:
+                      shutil.copyfileobj(resp, out)
+                  break
+              except Exception as exc:
+                  if attempt < 3:
+                      time.sleep(3 * (attempt + 1))
+                      continue
+                  raise SystemExit(f"Failed to download source archive: {type(exc).__name__}: {exc}")
+
+          extract_root = runner_temp / "source-extract"
+          if extract_root.exists():
+              shutil.rmtree(extract_root)
+          extract_root.mkdir(parents=True)
+
+          with tarfile.open(tar_path, "r:gz") as tf:
+              members = tf.getmembers()
+              tops = {PurePosixPath(m.name).parts[0] for m in members if PurePosixPath(m.name).parts}
+              if len(tops) != 1:
+                  raise SystemExit(f"Unexpected archive root entries: {tops}")
+              top = next(iter(tops))
+              for m in members:
+                  parts = PurePosixPath(m.name).parts
+                  if not parts or parts[0] != top or ".." in parts or PurePosixPath(m.name).is_absolute():
+                      raise SystemExit(f"Unsafe archive member path: {m.name}")
+                  if (m.issym() or m.islnk()) and (".." in PurePosixPath(m.linkname).parts or PurePosixPath(m.linkname).is_absolute()):
+                      raise SystemExit(f"Unsafe link target in archive: {m.name} -> {m.linkname}")
+              tf.extractall(extract_root)
+
+          src_dir = extract_root / top
+          workspace.mkdir(parents=True, exist_ok=True)
+          for child in list(workspace.iterdir()):
+              if child.name.lower() == ".git":
+                  continue
+              if child.is_dir() and not child.is_symlink():
+                  shutil.rmtree(child)
+              else:
+                  child.unlink()
+          for child in src_dir.iterdir():
+              dest = workspace / child.name
+              if child.is_dir() and not child.is_symlink():
+                  shutil.copytree(child, dest, symlinks=True)
+              else:
+                  shutil.copy2(child, dest, follow_symlinks=False)
+          print(f"Extracted source for {commit} into {workspace} ({len(list(workspace.iterdir()))} top-level entries)")
+          PY
+
+      - name: Prepare Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          rustup show active-toolchain
+
+      - name: Run unit tests
+        shell: bash
+        working-directory: bhistorian
+        run: |
+          set -euo pipefail
+          cargo test -p bh-cli
+
+      - name: Build release binaries and package Windows desktop zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -m1 '^version = ' bhistorian/Cargo.toml | cut -d'"' -f2)"
+          if [ "${DO_PUBLISH}" = "true" ]; then
+            LABEL="${RELEASE_TAG#v}"
+            case "${RELEASE_TAG}" in
+              "v${VERSION}"|"v${VERSION}-"*) ;;
+              *) echo "::error::Tag ${RELEASE_TAG} does not match Cargo version ${VERSION}"; exit 1 ;;
+            esac
+          else
+            LABEL="test"
+          fi
+          echo "BHV3_VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "BHV3_ASSET_LABEL=${LABEL}" >> "${GITHUB_ENV}"
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/build_windows_desktop.ps1 \
+            -Label "${LABEL}" -Commit "${BHV3_GIT_COMMIT}"
+
+      - name: Smoke test release deliverables
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="dist/windows/BH-V3"
+          "$APP/bhistorian.exe" --version
+          "$APP/bh-vendor-convert.exe" --help >/dev/null
+          test -f "$APP/bh-desktop.exe"
+          test -s "$APP/LICENSE"
+          test -s "$APP/NOTICE"
+          test -s "$APP/BUILD-INFO.json"
+          test -s "$APP/SHA256SUMS.txt"
+          python - <<'PY'
+          import hashlib, json, os, zipfile
+          from pathlib import Path
+          app = Path("dist/windows/BH-V3")
+          info = json.loads((app / "BUILD-INFO.json").read_text(encoding="utf-8"))
+          expected = os.environ["BHV3_VERSION"]
+          if info.get("version") != expected:
+              raise SystemExit(f"BUILD-INFO version mismatch: {info.get('version')} != {expected}")
+          for line in (app / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              if not line.strip():
+                  continue
+              digest, name = line.split("  ", 1)
+              if hashlib.sha256((app / name).read_bytes()).hexdigest() != digest:
+                  raise SystemExit(f"checksum mismatch: {name}")
+          smoke = Path(os.environ["RUNNER_TEMP"]) / "bhv3-smoke"
+          smoke.mkdir(parents=True, exist_ok=True)
+          txt = smoke / "bugreport-smoke.txt"
+          txt.write_text("""== dumpstate: 2026-12-26 23:20:00
+          Build fingerprint: 'google/hammerhead/hammerhead:13/TQ3A.230805.001/10316531:user/release-keys'
+          [persist.sys.timezone]: [UTC]
+          ------ CHECKIN BATTERYSTATS (dumpsys batterystats --checkin) ------
+          9,0,i,vers,35,216,DP11.261016.003,DP11.261016.003
+          9,0,l,bt,0,32135904,1848142,35165931,4878169,1793685561228,31683239,1395478,4598,4580000,4588000,0
+          9,0,l,zzz,1,2,3
+          9,h,0:RESET:TIME:1793685501228
+          9,h,5000,+s
+          9,h,10000,-s
+          ------ SECTION DUMPSYS ------
+          smoke dump content
+          """, encoding="utf-8")
+          with zipfile.ZipFile(smoke / "bugreport-smoke.zip", "w", compression=zipfile.ZIP_DEFLATED) as z:
+              z.write(txt, txt.name)
+          label = os.environ["BHV3_ASSET_LABEL"]
+          zip_path = Path("dist/windows") / f"BH-V3-{label}-windows-x64.zip"
+          if not zip_path.is_file():
+              raise SystemExit(f"missing zip: {zip_path}")
+          sidecar = Path(str(zip_path) + ".sha256").read_text(encoding="ascii").strip().split()
+          if sidecar[0] != hashlib.sha256(zip_path.read_bytes()).hexdigest():
+              raise SystemExit("zip sidecar checksum mismatch")
+          with zipfile.ZipFile(zip_path) as zf:
+              if zf.testzip() is not None:
+                  raise SystemExit("zip CRC test failed")
+          print(json.dumps({"smoke": "ok", "version": expected, "zip": zip_path.name}))
+          PY
+          SMOKE_DIR="${RUNNER_TEMP}/bhv3-smoke"
+          "$APP/bhistorian.exe" report --input "${SMOKE_DIR}/bugreport-smoke.zip" --out "${SMOKE_DIR}/out"
+          test -s "${SMOKE_DIR}/out/html/report.html"
+
+      - name: Publish to GitHub Releases via REST API
+        if: env.DO_PUBLISH == 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python tools/github_release.py \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "${RELEASE_TAG}" \
+            --prerelease true \
+            --attach-only \
+            --wait-seconds 2700 \
+            --commit-sha "${BHV3_GIT_COMMIT}" \
+            --asset "dist/windows/BH-V3-${BHV3_ASSET_LABEL}-windows-x64.zip" \
+            --asset "dist/windows/BH-V3-${BHV3_ASSET_LABEL}-windows-x64.zip.sha256" \
+            --asset dist/windows/BUILD-INFO-windows.json \
+            --asset dist/windows/SHA256SUMS-windows.txt
+
+      - name: Upload test build artifacts (publish=false)
+        if: env.DO_PUBLISH != 'true'
+        uses: actions/upload-artifact@v5
+        with:
+          name: BH-V3-windows-x64-test-${{ github.run_number }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/windows/BH-V3-test-windows-x64.zip
+            dist/windows/BH-V3-test-windows-x64.zip.sha256
+            dist/windows/BUILD-INFO-windows.json
+            dist/windows/SHA256SUMS-windows.txt

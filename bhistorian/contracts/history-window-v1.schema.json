@@ -1,0 +1,164 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "HistoryWindow",
+  "description": "history-window/v1：从 history-events/v1 状态重放得到的窗口 L1/L2 事实摘要（不做因果断言）。",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "history_face",
+    "source_id",
+    "report_version",
+    "window",
+    "event_time_span",
+    "battery",
+    "screen",
+    "foreground_top",
+    "activity",
+    "drain_windows",
+    "notes"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "enum": ["history-window/v1"] },
+    "history_face": { "type": "string", "enum": ["history-events/v1"] },
+    "source_id": { "type": "string" },
+    "report_version": { "type": "integer" },
+    "window": {
+      "type": "object",
+      "required": ["kind", "from_ms", "to_ms", "duration_ms"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["explicit", "auto_top_drain", "full_history", "empty"] },
+        "from_ms": { "type": "integer" },
+        "to_ms": { "type": "integer" },
+        "duration_ms": { "type": "integer" }
+      },
+      "additionalProperties": false
+    },
+    "event_time_span": {
+      "type": "object",
+      "required": ["from_ms", "to_ms"],
+      "properties": {
+        "from_ms": { "type": ["integer", "null"] },
+        "to_ms": { "type": ["integer", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "battery": {
+      "type": "object",
+      "required": [
+        "charge_start_mah",
+        "charge_start_ms",
+        "charge_end_mah",
+        "charge_end_ms",
+        "charge_delta_mah",
+        "charge_samples_in_window",
+        "level_start_pct",
+        "level_start_ms",
+        "level_end_pct",
+        "level_end_ms",
+        "level_delta_pct",
+        "level_samples_in_window"
+      ],
+      "properties": {
+        "charge_start_mah": { "type": ["integer", "null"] },
+        "charge_start_ms": { "type": ["integer", "null"] },
+        "charge_end_mah": { "type": ["integer", "null"] },
+        "charge_end_ms": { "type": ["integer", "null"] },
+        "charge_delta_mah": { "type": ["integer", "null"] },
+        "charge_samples_in_window": { "type": "integer", "minimum": 0 },
+        "level_start_pct": { "type": ["integer", "null"] },
+        "level_start_ms": { "type": ["integer", "null"] },
+        "level_end_pct": { "type": ["integer", "null"] },
+        "level_end_ms": { "type": ["integer", "null"] },
+        "level_delta_pct": { "type": ["integer", "null"] },
+        "level_samples_in_window": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "screen": {
+      "type": "object",
+      "required": ["on_ms", "window_ms", "on_ratio_pct"],
+      "properties": {
+        "on_ms": { "type": ["integer", "null"] },
+        "window_ms": { "type": "integer" },
+        "on_ratio_pct": { "type": ["number", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "foreground_top": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "uid", "foreground_ms", "share_pct"],
+        "properties": {
+          "name": { "type": "string" },
+          "uid": { "type": ["integer", "null"] },
+          "foreground_ms": { "type": "integer" },
+          "share_pct": { "type": "number" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "activity": {
+      "type": "object",
+      "required": ["video_state_top", "camera_ms", "camera_by_uid"],
+      "properties": {
+        "video_state_top": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["uid", "name", "video_ms", "share_pct"],
+            "properties": {
+              "uid": { "type": "integer" },
+              "name": { "type": "string" },
+              "video_ms": { "type": "integer" },
+              "share_pct": { "type": "number" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "camera_ms": { "type": ["integer", "null"] },
+        "camera_by_uid": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["uid", "name", "camera_ms"],
+            "properties": {
+              "uid": { "type": "integer" },
+              "name": { "type": "string" },
+              "camera_ms": { "type": "integer" }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "drain_windows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "from_ms",
+          "to_ms",
+          "duration_ms",
+          "start_charge_mah",
+          "end_charge_mah",
+          "drop_mah",
+          "avg_drain_ma"
+        ],
+        "properties": {
+          "from_ms": { "type": "integer" },
+          "to_ms": { "type": "integer" },
+          "duration_ms": { "type": "integer" },
+          "start_charge_mah": { "type": "integer" },
+          "end_charge_mah": { "type": "integer" },
+          "drop_mah": { "type": "integer" },
+          "avg_drain_ma": { "type": "number" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "notes": { "type": "array", "items": { "type": "string" } }
+  },
+  "additionalProperties": false
+}
